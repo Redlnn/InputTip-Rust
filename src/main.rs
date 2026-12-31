@@ -1,0 +1,577 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod caret;
+mod config;
+mod guard;
+mod hooks;
+mod ime;
+mod logger;
+mod overlay;
+mod settings_ui;
+mod state_machine;
+mod tray;
+
+use caret::{
+    CaretWorkerHandle, ProbeRequest, WM_APP_SNAPSHOT_READY, WorkerGuardConfig, spawn_caret_worker,
+};
+use config::{
+    AppConfig, BadgeTheme, DAEMON_MUTEX_NAME, DAEMON_WINDOW_CLASS, msg_preview_badge,
+    msg_reload_config,
+};
+use hooks::{
+    RawInputAction, WM_APP_WIN_FOCUS_EVENT, WinEventHookGuard, decode_raw_input,
+    register_raw_input, unregister_raw_input,
+};
+use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
+use state_machine::{InputStatus, StateAction, Win8StateMachine};
+use std::cell::RefCell;
+use std::env;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW,
+    KillTimer, MSG, PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW,
+};
+use windows::core::{PCWSTR, w};
+
+const TIMER_ID_FOCUS_DEBOUNCE: usize = 0x3001;
+const TIMER_ID_MODE_PROBE_FAST: usize = 0x3002;
+const TIMER_ID_MODE_PROBE_LATE: usize = 0x3003;
+const TIMER_ID_MOUSE_CHECK: usize = 0x3004;
+const TIMER_ID_MODE_PROBE_FINAL: usize = 0x3005;
+const TIMER_ID_ANTICHEAT_CHECK: usize = 0x3006;
+const TIMER_ID_KVM_MODE_SYNC: usize = 0x3007;
+const TIMER_ID_CARET_FOLLOW: usize = 0x3008;
+
+struct DaemonContext {
+    hwnd: HWND,
+    cfg: AppConfig,
+    worker_guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
+    hook_guard: Option<WinEventHookGuard>,
+    raw_input_registered: bool,
+    anticheat_stopped_by: Option<String>,
+    last_ac_scan: Instant,
+    state_machine: Win8StateMachine,
+    overlay: BadgeOverlay,
+    worker: CaretWorkerHandle,
+    tray: tray::TrayIcon,
+    last_mouse_click: Option<(i32, i32, Instant)>,
+    msg_reload: u32,
+    msg_preview: u32,
+}
+
+impl DaemonContext {
+    fn is_monitoring_active(&self) -> bool {
+        self.cfg.enabled && self.anticheat_stopped_by.is_none()
+    }
+
+    fn kill_probe_timers(&self) {
+        unsafe {
+            for tid in [
+                TIMER_ID_FOCUS_DEBOUNCE,
+                TIMER_ID_MODE_PROBE_FAST,
+                TIMER_ID_MODE_PROBE_LATE,
+                TIMER_ID_MODE_PROBE_FINAL,
+                TIMER_ID_MOUSE_CHECK,
+                TIMER_ID_CARET_FOLLOW,
+            ] {
+                let _ = KillTimer(Some(self.hwnd), tid);
+            }
+        }
+    }
+
+    /// Scans running processes for anti-cheats (throttled unless `force_ac_scan` is true),
+    /// unloads or restores all hooks/RawInput/UIA handlers accordingly, and returns `true`
+    /// if the daemon should terminate immediately (`exit_on_anticheat`).
+    fn sync_runtime_hooks_and_anticheat(&mut self, force_ac_scan: bool) -> bool {
+        if self.cfg.enabled && self.cfg.stop_on_anticheat {
+            if force_ac_scan || self.last_ac_scan.elapsed() >= Duration::from_millis(800) {
+                self.last_ac_scan = Instant::now();
+                let prev = self.anticheat_stopped_by.clone();
+                self.anticheat_stopped_by =
+                    guard::detect_running_anticheat(&self.cfg.anticheat_processes);
+
+                if self.anticheat_stopped_by != prev && logger::is_enabled() {
+                    logger::log_event(
+                        "anticheat",
+                        &format!("state changed: {:?} -> {:?}", prev, self.anticheat_stopped_by),
+                    );
+                }
+
+                if self.anticheat_stopped_by.is_some() && self.cfg.exit_on_anticheat {
+                    self.hook_guard = None;
+                    if self.raw_input_registered {
+                        let _ = unregister_raw_input();
+                        self.raw_input_registered = false;
+                    }
+                    let _ = self.worker.req_tx.send(ProbeRequest::SetSuspended(true));
+                    self.kill_probe_timers();
+                    self.overlay.hide_immediate(self.hwnd);
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                    return true;
+                }
+            }
+        } else {
+            self.anticheat_stopped_by = None;
+        }
+
+        if self.is_monitoring_active() {
+            let mut newly_resumed = false;
+            if self.hook_guard.is_none() {
+                self.hook_guard = Some(WinEventHookGuard::install(self.hwnd));
+                newly_resumed = true;
+            }
+            if !self.raw_input_registered {
+                if register_raw_input(self.hwnd).is_ok() {
+                    self.raw_input_registered = true;
+                }
+                newly_resumed = true;
+            }
+            if newly_resumed {
+                let _ = self.worker.req_tx.send(ProbeRequest::SetSuspended(false));
+                let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+            }
+        } else {
+            if self.hook_guard.is_some() {
+                self.hook_guard = None;
+            }
+            if self.raw_input_registered {
+                let _ = unregister_raw_input();
+                self.raw_input_registered = false;
+            }
+            let _ = self.worker.req_tx.send(ProbeRequest::SetSuspended(true));
+            self.kill_probe_timers();
+            self.state_machine.reset();
+            self.overlay.hide_immediate(self.hwnd);
+        }
+
+        update_daemon_window_title(self.hwnd, self.anticheat_stopped_by.as_deref());
+        self.tray.add_or_update(
+            false,
+            self.cfg.enabled,
+            self.anticheat_stopped_by.as_deref(),
+        );
+        false
+    }
+}
+
+fn update_daemon_window_title(hwnd: HWND, anticheat_hit: Option<&str>) {
+    let title = match anticheat_hit {
+        Some(ac) => format!("InputTipRsDaemon|AC:{ac}"),
+        None => "InputTipRsDaemon".to_string(),
+    };
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+thread_local! {
+    static DAEMON_CTX: RefCell<Option<DaemonContext>> = const { RefCell::new(None) };
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let args: Vec<String> = env::args().collect();
+    logger::init_if_requested(&args);
+    if args.iter().any(|a| a == "--settings") {
+        settings_ui::run_settings_window();
+        return;
+    }
+
+    run_daemon();
+}
+
+fn run_daemon() {
+    unsafe {
+        let mutex = CreateMutexW(None, false, DAEMON_MUTEX_NAME).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Daemon is already running in tray: conveniently open settings panel instead!
+            tray::spawn_settings_subprocess();
+            if let Some(h) = mutex {
+                let _ = CloseHandle(h);
+            }
+            return;
+        }
+
+        let hinstance = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(daemon_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: DAEMON_WINDOW_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            DAEMON_WINDOW_CLASS,
+            w!("InputTipRsDaemon"),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        ) else {
+            return;
+        };
+
+        let cfg = AppConfig::load();
+        let initial_ac = if cfg.enabled && cfg.stop_on_anticheat {
+            guard::detect_running_anticheat(&cfg.anticheat_processes)
+        } else {
+            None
+        };
+        if initial_ac.is_some() && cfg.exit_on_anticheat {
+            if let Some(h) = mutex {
+                let _ = CloseHandle(h);
+            }
+            return;
+        }
+
+        let Ok((overlay, _overlay_hwnd)) = BadgeOverlay::new(hwnd) else {
+            return;
+        };
+        let worker_guard_cfg = Arc::new(RwLock::new(WorkerGuardConfig::from_app_config(&cfg)));
+        let start_suspended = !cfg.enabled || initial_ac.is_some();
+        let worker = spawn_caret_worker(hwnd, worker_guard_cfg.clone(), start_suspended);
+        let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
+
+        let (hook_guard, raw_input_registered) = if !start_suspended {
+            let hg = Some(WinEventHookGuard::install(hwnd));
+            let ri = register_raw_input(hwnd).is_ok();
+            let _ = worker.req_tx.send(ProbeRequest::FocusChanged);
+            (hg, ri)
+        } else {
+            (None, false)
+        };
+        update_daemon_window_title(hwnd, initial_ac.as_deref());
+
+        // Periodic lightweight process-name snapshot check (zero OpenProcess calls)
+        let _ = SetTimer(Some(hwnd), TIMER_ID_ANTICHEAT_CHECK, 2500, None);
+        // Zero-hook software-KVM (Deskflow/Synergy/OSK) & taskbar IME click status sync while an editor is active
+        let _ = SetTimer(Some(hwnd), TIMER_ID_KVM_MODE_SYNC, 220, None);
+
+        let ctx = DaemonContext {
+            hwnd,
+            cfg,
+            worker_guard_cfg,
+            hook_guard,
+            raw_input_registered,
+            anticheat_stopped_by: initial_ac,
+            last_ac_scan: Instant::now(),
+            state_machine: Win8StateMachine::new(),
+            overlay,
+            worker,
+            tray,
+            last_mouse_click: None,
+            msg_reload: msg_reload_config(),
+            msg_preview: msg_preview_badge(),
+        };
+
+        DAEMON_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(ctx);
+        });
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        DAEMON_CTX.with(|cell| {
+            if let Some(ctx) = cell.borrow_mut().take() {
+                let _ = ctx.worker.req_tx.send(ProbeRequest::Shutdown);
+            }
+        });
+
+        if let Some(h) = mutex {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+unsafe extern "system" fn daemon_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut show_tray_menu_info: Option<(AppConfig, Option<String>)> = None;
+
+    let handled = DAEMON_CTX.with(|cell| -> Option<LRESULT> {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let ctx = borrow.as_mut()?;
+
+        if msg == ctx.msg_reload {
+            ctx.cfg = AppConfig::load();
+            if let Ok(mut wg) = ctx.worker_guard_cfg.write() {
+                *wg = WorkerGuardConfig::from_app_config(&ctx.cfg);
+            }
+            let _ = ctx.sync_runtime_hooks_and_anticheat(true);
+            return Some(LRESULT(0));
+        }
+
+        if msg == ctx.msg_preview {
+            let forced = match wparam.0 {
+                1 => Some(InputStatus::ChineseNative),
+                2 => Some(if ctx.cfg.distinguish_us_keyboard {
+                    InputStatus::EnglishLayout
+                } else {
+                    InputStatus::ChineseAscii
+                }),
+                3 => Some(InputStatus::JapaneseHiragana),
+                4 => Some(InputStatus::KoreanHangul),
+                5 => Some(InputStatus::CapsLock),
+                _ => None,
+            };
+            let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(forced));
+            return Some(LRESULT(0));
+        }
+
+        if msg == ctx.tray.msg_taskbar_created && ctx.tray.msg_taskbar_created != 0 {
+            ctx.tray.add_or_update(
+                true,
+                ctx.cfg.enabled,
+                ctx.anticheat_stopped_by.as_deref(),
+            );
+            return Some(LRESULT(0));
+        }
+
+        match msg {
+            WM_APP_WIN_FOCUS_EVENT => {
+                if wparam.0 == EVENT_SYSTEM_FOREGROUND as usize
+                    && ctx.sync_runtime_hooks_and_anticheat(false)
+                {
+                    return Some(LRESULT(0));
+                }
+                if ctx.is_monitoring_active() {
+                    unsafe {
+                        let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 16, None);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_INPUT => {
+                if ctx.is_monitoring_active() {
+                    match decode_raw_input(lparam) {
+                        RawInputAction::TypingKey => {
+                            if matches!(
+                                ctx.state_machine.on_typing_key(&ctx.cfg),
+                                StateAction::FadeOutFast
+                            ) {
+                                ctx.overlay.fade_out_fast(ctx.hwnd);
+                            }
+                        }
+                        RawInputAction::ModeSwitchTrigger => unsafe {
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FAST, 24, None);
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_LATE, 95, None);
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FINAL, 190, None);
+                        },
+                        RawInputAction::FocusFollowUp => unsafe {
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 35, None);
+                        },
+                        RawInputAction::MouseLeftUp(x, y) => unsafe {
+                            ctx.last_mouse_click = Some((x, y, Instant::now()));
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_CHECK, 45, None);
+                        },
+                        RawInputAction::None => {}
+                    }
+                }
+                None // Let DefWindowProcW clean up WM_INPUT
+            }
+            WM_TIMER => {
+                let timer_id = wparam.0;
+                match timer_id {
+                    TIMER_ID_ANIM => {
+                        ctx.overlay.on_anim_tick(ctx.hwnd);
+                    }
+                    TIMER_ID_HOLD => {
+                        ctx.overlay.on_hold_timeout(ctx.hwnd);
+                    }
+                    TIMER_ID_ANTICHEAT_CHECK => {
+                        let _ = ctx.sync_runtime_hooks_and_anticheat(true);
+                    }
+                    TIMER_ID_KVM_MODE_SYNC => {
+                        if ctx.is_monitoring_active()
+                            && ctx.cfg.show_on_mode_change
+                            && ctx.state_machine.is_active_editable()
+                        {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                        }
+                    }
+                    TIMER_ID_CARET_FOLLOW => unsafe {
+                        if !ctx.is_monitoring_active() {
+                            let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
+                        } else if ctx.state_machine.is_awaiting_terminal_prompt() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
+                        } else if ctx.overlay.is_active_for_follow()
+                            && ctx.state_machine.is_active_editable()
+                        {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::CaretFollow);
+                        } else {
+                            let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
+                        }
+                    },
+                    TIMER_ID_FOCUS_DEBOUNCE => unsafe {
+                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE);
+                        if ctx.is_monitoring_active() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
+                        }
+                    },
+                    TIMER_ID_MODE_PROBE_FAST => unsafe {
+                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FAST);
+                        if ctx.is_monitoring_active() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
+                        }
+                    },
+                    TIMER_ID_MODE_PROBE_LATE => unsafe {
+                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_LATE);
+                        if ctx.is_monitoring_active() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
+                        }
+                    },
+                    TIMER_ID_MODE_PROBE_FINAL => unsafe {
+                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FINAL);
+                        if ctx.is_monitoring_active() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
+                        }
+                    },
+                    TIMER_ID_MOUSE_CHECK => unsafe {
+                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_CHECK);
+                        if ctx.is_monitoring_active() {
+                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
+                        }
+                    },
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_APP_SNAPSHOT_READY => {
+                while let Ok(snap) = ctx.worker.snap_rx.try_recv() {
+                    if !ctx.is_monitoring_active() && snap.trigger != state_machine::TriggerKind::Preview {
+                        continue;
+                    }
+                    let action =
+                        ctx.state_machine
+                            .on_snapshot(snap, &ctx.cfg, ctx.last_mouse_click);
+                    if logger::is_enabled() {
+                        logger::log_event("action", &format!("{action:?}"));
+                    }
+                    match action {
+                        StateAction::ShowBadge { status, rect } => {
+                            ctx.overlay.show_at(ctx.hwnd, status, rect, &ctx.cfg);
+                            unsafe {
+                                let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW, 85, None);
+                            }
+                        }
+                        StateAction::RelocateBadge { rect } => {
+                            ctx.overlay.relocate_to(rect, &ctx.cfg);
+                        }
+                        StateAction::DeferPrompt => unsafe {
+                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW, 75, None);
+                        },
+                        StateAction::FadeOutNormal => {
+                            ctx.overlay.fade_out_normal(ctx.hwnd);
+                        }
+                        StateAction::FadeOutFast => {
+                            ctx.overlay.fade_out_fast(ctx.hwnd);
+                        }
+                        StateAction::HideImmediate => {
+                            ctx.overlay.hide_immediate(ctx.hwnd);
+                        }
+                        StateAction::None => {}
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            tray::WM_APP_TRAY_ICON => {
+                let event = (lparam.0 & 0xFFFF) as u32;
+                if event == WM_LBUTTONUP {
+                    tray::spawn_settings_subprocess();
+                } else if event == WM_RBUTTONUP {
+                    // Defer modal TrackPopupMenu until RefCell borrow is released!
+                    show_tray_menu_info =
+                        Some((ctx.cfg.clone(), ctx.anticheat_stopped_by.clone()));
+                }
+                Some(LRESULT(0))
+            }
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    tray::CMD_OPEN_SETTINGS => {
+                        tray::spawn_settings_subprocess();
+                    }
+                    tray::CMD_PREVIEW_BADGE => {
+                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
+                    }
+                    tray::CMD_TOGGLE_ENABLED => {
+                        ctx.cfg.enabled = !ctx.cfg.enabled;
+                        let _ = ctx.cfg.save();
+                        let _ = ctx.sync_runtime_hooks_and_anticheat(true);
+                    }
+                    tray::CMD_THEME_FLUENT => {
+                        ctx.cfg.theme = BadgeTheme::FluentCapsule;
+                        let _ = ctx.cfg.save();
+                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
+                    }
+                    tray::CMD_THEME_WIN8 => {
+                        ctx.cfg.theme = BadgeTheme::Win8Classic;
+                        let _ = ctx.cfg.save();
+                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
+                    }
+                    tray::CMD_OPEN_CONFIG_DIR => {
+                        tray::open_config_location();
+                    }
+                    tray::CMD_EXIT => unsafe {
+                        ctx.overlay.hide_immediate(ctx.hwnd);
+                        PostQuitMessage(0);
+                    },
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_DESTROY => unsafe {
+                PostQuitMessage(0);
+                Some(LRESULT(0))
+            },
+            _ => None,
+        }
+    });
+
+    if let Some((cfg, ac_hit)) = show_tray_menu_info {
+        tray::show_tray_context_menu(hwnd, &cfg, ac_hit.as_deref());
+        return LRESULT(0);
+    }
+
+    if let Some(res) = handled {
+        res
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
