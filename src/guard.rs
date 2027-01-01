@@ -1,11 +1,20 @@
+use std::collections::HashSet;
+use std::ffi::c_void;
 use std::mem::size_of;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
 };
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,14 +22,98 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsZoomed,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_THICKFRAME,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::core::PCWSTR;
 
-/// Scans running process names using `TH32CS_SNAPPROCESS` WITHOUT opening any process handle (`OpenProcess`).
-/// Completely safe alongside kernel anti-cheats (`ObRegisterCallbacks` is never triggered).
+/// Cached flag set once if `EnumDeviceDrivers` returns all-NULL image bases
+/// (Win11 24H2+ non-admin restriction) so subsequent scans short-circuit in O(1).
+static PSAPI_DRIVERS_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Precompiled zero-allocation anti-cheat lookup table rebuilt only on config load/reload.
+#[derive(Debug, Default, Clone)]
+pub struct CompiledAnticheatList {
+    processes: HashSet<String>,
+    scm_services: Vec<(String, Vec<u16>)>,
+    drivers: HashSet<String>,
+}
+
+impl CompiledAnticheatList {
+    pub fn from_list(anticheat_list: &[String]) -> Self {
+        let mut processes = HashSet::new();
+        let mut scm_services = Vec::new();
+        let mut drivers = HashSet::new();
+
+        for item in anticheat_list {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(stem) = lower.strip_suffix(".sys") {
+                if !stem.is_empty() && drivers.insert(lower.clone()) {
+                    let wide: Vec<u16> = stem.encode_utf16().chain(std::iter::once(0)).collect();
+                    scm_services.push((lower, wide));
+                }
+            } else {
+                processes.insert(lower);
+            }
+        }
+
+        Self {
+            processes,
+            scm_services,
+            drivers,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.processes.is_empty() && self.drivers.is_empty()
+    }
+
+    /// Scans running anti-cheat processes and game-loaded kernel drivers (`.sys`) using only
+    /// read-only, zero-intrusion APIs (`TH32CS_SNAPPROCESS`, `SC_MANAGER_CONNECT` +
+    /// `SERVICE_QUERY_STATUS`, and opportunistic `EnumDeviceDrivers`).
+    ///
+    /// Never calls `OpenProcess` or `CreateFileW` on any game or anti-cheat handle.
+    pub fn detect_running(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        if !self.processes.is_empty()
+            && let Some(hit) = detect_running_process(&self.processes)
+        {
+            return Some(hit);
+        }
+        if !self.drivers.is_empty()
+            && let Some(hit) = detect_running_kernel_driver(&self.scm_services, &self.drivers)
+        {
+            return Some(hit);
+        }
+        None
+    }
+}
+
+/// Convenience wrapper for one-off anti-cheat detection (daemon hot path uses `CompiledAnticheatList`).
 pub fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
-    if anticheat_list.is_empty() {
+    CompiledAnticheatList::from_list(anticheat_list).detect_running()
+}
+
+/// Lowercases an ASCII UTF-16 filename into a stack buffer with zero heap allocations.
+/// Returns `None` if the filename contains non-ASCII units or exceeds the stack buffer.
+#[inline]
+fn utf16_ascii_lower_stack<'a>(wide: &[u16], buf: &'a mut [u8; 260]) -> Option<&'a str> {
+    if wide.len() > buf.len() {
         return None;
     }
+    for (i, &u) in wide.iter().enumerate() {
+        if u > 0x7F {
+            return None;
+        }
+        buf[i] = (u as u8).to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..wide.len()]).ok()
+}
+
+fn detect_running_process(process_set: &HashSet<String>) -> Option<String> {
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return None;
@@ -33,8 +126,9 @@ pub fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-
+        let mut stack_buf = [0u8; 260];
         let mut matched: Option<String> = None;
+
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let len = entry
@@ -43,11 +137,18 @@ pub fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 if len > 0 {
-                    let exe_lower = String::from_utf16_lossy(&entry.szExeFile[..len])
-                        .to_ascii_lowercase();
-                    if anticheat_list.iter().any(|ac| ac == &exe_lower) {
-                        matched = Some(exe_lower);
-                        break;
+                    let wide = &entry.szExeFile[..len];
+                    if let Some(lower) = utf16_ascii_lower_stack(wide, &mut stack_buf) {
+                        if process_set.contains(lower) {
+                            matched = Some(lower.to_string());
+                            break;
+                        }
+                    } else {
+                        let lower = String::from_utf16_lossy(wide).to_ascii_lowercase();
+                        if process_set.contains(&lower) {
+                            matched = Some(lower);
+                            break;
+                        }
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -58,6 +159,109 @@ pub fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
 
         let _ = CloseHandle(snap);
         matched
+    }
+}
+
+fn detect_running_kernel_driver(
+    scm_services: &[(String, Vec<u16>)],
+    driver_set: &HashSet<String>,
+) -> Option<String> {
+    // Layer 1: Read-only Service Control Manager check (works non-admin on Win10 & Win11 24H2+)
+    if let Some(hit) = detect_running_driver_via_scm(scm_services) {
+        return Some(hit);
+    }
+    // Layer 2: Opportunistic EnumDeviceDrivers fallback (catches renamed service names where allowed)
+    detect_running_driver_via_psapi(driver_set)
+}
+
+fn detect_running_driver_via_scm(scm_services: &[(String, Vec<u16>)]) -> Option<String> {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return None;
+        };
+        if scm.is_invalid() {
+            return None;
+        }
+
+        let mut matched: Option<String> = None;
+        for (drv_name, wide_stem) in scm_services {
+            if let Ok(svc) = OpenServiceW(scm, PCWSTR(wide_stem.as_ptr()), SERVICE_QUERY_STATUS)
+                && !svc.is_invalid()
+            {
+                let mut status = SERVICE_STATUS::default();
+                let ok = QueryServiceStatus(svc, &mut status).is_ok();
+                let _ = CloseServiceHandle(svc);
+                if ok
+                    && (status.dwCurrentState == SERVICE_RUNNING
+                        || status.dwCurrentState == SERVICE_START_PENDING)
+                {
+                    matched = Some(drv_name.clone());
+                    break;
+                }
+            }
+        }
+
+        let _ = CloseServiceHandle(scm);
+        matched
+    }
+}
+
+fn detect_running_driver_via_psapi(driver_set: &HashSet<String>) -> Option<String> {
+    if PSAPI_DRIVERS_BLOCKED.load(Ordering::Relaxed) {
+        return None;
+    }
+    unsafe {
+        let mut stack_drivers = [null_mut::<c_void>(); 512];
+        let mut heap_drivers: Vec<*mut c_void> = Vec::new();
+        let mut needed: u32 = 0;
+        let cb = (stack_drivers.len() * size_of::<*mut c_void>()) as u32;
+        if EnumDeviceDrivers(stack_drivers.as_mut_ptr(), cb, &mut needed).is_err() {
+            return None;
+        }
+
+        let total = (needed as usize) / size_of::<*mut c_void>();
+        let slice: &[*mut c_void] = if total > stack_drivers.len() && total <= 8192 {
+            heap_drivers.resize(total, null_mut());
+            let cb2 = (heap_drivers.len() * size_of::<*mut c_void>()) as u32;
+            if EnumDeviceDrivers(heap_drivers.as_mut_ptr(), cb2, &mut needed).is_err() {
+                return None;
+            }
+            let count = ((needed as usize) / size_of::<*mut c_void>()).min(heap_drivers.len());
+            &heap_drivers[..count]
+        } else {
+            let count = total.min(stack_drivers.len());
+            &stack_drivers[..count]
+        };
+
+        let mut saw_non_null = false;
+        let mut name_buf = [0u16; 260];
+        let mut ascii_buf = [0u8; 260];
+        for &addr in slice {
+            if addr.is_null() {
+                continue;
+            }
+            saw_non_null = true;
+            let len = GetDeviceDriverBaseNameW(addr, &mut name_buf);
+            if len > 0 {
+                let wide = &name_buf[..len as usize];
+                if let Some(lower) = utf16_ascii_lower_stack(wide, &mut ascii_buf) {
+                    if driver_set.contains(lower) {
+                        return Some(lower.to_string());
+                    }
+                } else {
+                    let lower = String::from_utf16_lossy(wide).to_ascii_lowercase();
+                    if driver_set.contains(&lower) {
+                        return Some(lower);
+                    }
+                }
+            }
+        }
+
+        if !slice.is_empty() && !saw_non_null {
+            // Win11 24H2+ zeroes all driver addresses for non-admin callers; skip future retries.
+            PSAPI_DRIVERS_BLOCKED.store(true, Ordering::Relaxed);
+        }
+        None
     }
 }
 
@@ -104,10 +308,6 @@ pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str) -> bool {
             return false;
         }
 
-        // Standard maximized desktop windows (e.g. Chrome/VS Code with auto-hide taskbar) have
-        // IsZoomed == true AND WS_THICKFRAME != 0 (DWM overhangs monitor by 8px resize frame).
-        // True fullscreen windows (borderless games, F11 browser, fullscreen video) either have
-        // IsZoomed == false OR lack WS_THICKFRAME.
         let is_zoomed = IsZoomed(fg_hwnd).as_bool();
         let style = GetWindowLongW(fg_hwnd, GWL_STYLE) as u32;
         let has_thickframe = (style & WS_THICKFRAME.0) != 0;
@@ -124,8 +324,6 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
     }
 
     unsafe {
-        // 1. Check Win32 ClipCursor confinement (used by CS2/SDL, Minecraft 1.13+ GLFW, Unity, Unreal,
-        // DirectInput exclusive mode, and Chromium HTML5 requestPointerLock).
         let mut clip = RECT::default();
         if GetClipCursor(&mut clip).is_ok() {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -145,7 +343,6 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
             }
         }
 
-        // 2. Check cursor visibility + mouse capture / center-warping
         let mut ci = CURSORINFO {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
@@ -153,12 +350,10 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
         if GetCursorInfo(&mut ci).is_ok() {
             let cursor_hidden = (ci.flags.0 & CURSOR_SHOWING.0) == 0;
             if cursor_hidden {
-                // 2a. Window actively holds SetCapture while hiding cursor (MMO/3D camera drag, LWJGL)
                 if !gti.hwndCapture.is_invalid() && !gti.hwndCapture.0.is_null() {
                     return true;
                 }
 
-                // 2b. Known 3D / FPS game engine window classes hiding the mouse cursor (GLFW, LWJGL2, SDL, Unity, Unreal, Source)
                 let is_game_engine_cls = matches!(
                     fg_class,
                     "LWJGL"
@@ -173,10 +368,6 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
                     return true;
                 }
 
-                // 2c. Custom Win32/DX/OpenGL SetCursorPos center-warping games:
-                // cursor is hidden, no Win32 text caret exists, not a standard desktop editor/IDE class
-                // (avoids false positives from Windows "Hide pointer while typing" in Chrome/JetBrains/Qt),
-                // and cursor is held near the client area center (±32px).
                 let has_caret = !gti.hwndCaret.is_invalid() && !gti.hwndCaret.0.is_null();
                 let is_known_desktop_editor = matches!(
                     fg_class,
@@ -188,6 +379,7 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
                         | "ApplicationFrameWindow"
                         | "CASCADIA_HOSTING_WINDOW_CLASS"
                         | "ConsoleWindowClass"
+                        | "Zed::Window"
                 ) || fg_class.starts_with("HwndWrapper[")
                     || fg_class.starts_with("WindowsForms10.")
                     || fg_class.starts_with("Qt");
@@ -225,7 +417,6 @@ mod tests {
 
     #[test]
     fn toolhelp_snapshot_detects_running_process_without_open_process() {
-        // explorer.exe or svchost.exe is always running on Windows
         let hit = detect_running_anticheat(&[
             "__nonexistent_ac_12345__.exe".to_string(),
             "svchost.exe".to_string(),
@@ -250,8 +441,42 @@ mod tests {
         assert!(cfg.pause_on_fullscreen);
         assert!(cfg.pause_on_mouse_lock);
         assert!(cfg.anticheat_processes.contains(&"sguard64.exe".to_string()));
-        assert!(cfg.anticheat_processes.contains(&"easyanticheat_eos.exe".to_string()));
+        assert!(
+            cfg.anticheat_processes
+                .contains(&"easyanticheat_eos.exe".to_string())
+        );
         assert!(cfg.anticheat_processes.contains(&"beservice.exe".to_string()));
         assert!(cfg.anticheat_processes.contains(&"vgc.exe".to_string()));
+        assert!(
+            cfg.anticheat_processes
+                .contains(&"hoyokprotect.sys".to_string())
+        );
+    }
+
+    #[test]
+    fn compiled_list_splits_processes_and_drivers_and_handles_missing_drivers_gracefully() {
+        let compiled = CompiledAnticheatList::from_list(&[
+            "SGuard64.exe".to_string(),
+            "HoYoKProtect.sys".to_string(),
+            "BEDaisy.sys".to_string(),
+            "vgc.exe".to_string(),
+            "hoyokprotect.sys".to_string(), // duplicate deduped
+        ]);
+        assert!(compiled.processes.contains("sguard64.exe"));
+        assert!(compiled.processes.contains("vgc.exe"));
+        assert_eq!(compiled.processes.len(), 2);
+        assert!(compiled.drivers.contains("hoyokprotect.sys"));
+        assert!(compiled.drivers.contains("bedaisy.sys"));
+        assert_eq!(compiled.scm_services.len(), 2);
+
+        let mut buf = [0u8; 260];
+        let wide: Vec<u16> = "HoYoKProtect.SYS".encode_utf16().collect();
+        assert_eq!(
+            utf16_ascii_lower_stack(&wide, &mut buf),
+            Some("hoyokprotect.sys")
+        );
+
+        let hit = detect_running_anticheat(&["__nonexistent_driver_9981__.sys".to_string()]);
+        assert!(hit.is_none());
     }
 }
