@@ -380,7 +380,9 @@ impl BadgeOverlay {
         card_h: i32,
         dpi_scale: f32,
     ) -> Result<(), String> {
-        let pad = (10.0 * dpi_scale).ceil() as i32;
+        let sigma = 5.6 * dpi_scale;
+        let y_off = 1.8 * dpi_scale;
+        let pad = (sigma * 2.8 + y_off + 1.0).ceil() as i32;
         let sw = card_w + pad * 2;
         let sh = card_h + pad * 2;
         if self.shadow_hwnd.is_none() {
@@ -400,15 +402,7 @@ impl BadgeOverlay {
             (pad + card_w) as f32,
             (pad + card_h) as f32,
         );
-        draw_soft_shadow(
-            &mut surf,
-            card,
-            0.0,
-            7.5 * dpi_scale,
-            2.2 * dpi_scale,
-            0.34,
-            true,
-        );
+        draw_soft_shadow(&mut surf, card, 0.0, sigma, y_off, 0.10, true);
         Ok(())
     }
 
@@ -512,12 +506,11 @@ impl BadgeOverlay {
         let aspect = (key.aspect_ratio_milli as f32 / 1000.0).clamp(0.75, 2.20);
         let corner_ratio = (key.corner_radius_milli as f32 / 1000.0).clamp(0.0, 1.0);
 
+        let shadow_scale = dpi_scale.max(box_factor);
         let pad_px = if key.system_material_active {
             0
-        } else if corner_ratio <= 0.04 {
-            (4.0 * box_factor).ceil() as i32
         } else {
-            (8.0 * box_factor).ceil() as i32
+            (18.0 * shadow_scale).ceil() as i32
         };
 
         let (card_w, card_h, font_size) = compute_badge_card_size(
@@ -571,14 +564,15 @@ impl BadgeOverlay {
                 let is_macos = key.theme == BadgeTheme::MacOsPill;
 
                 if radius <= 0.5 {
-                    // Sharp solid card shadow + fill + contrast rim
-                    let sh_off = (1.5 * box_factor).max(1.0);
-                    draw_filled_rrect(
+                    // Sharp solid card true 2D Gaussian drop shadow + fill + contrast rim
+                    draw_soft_shadow(
                         &mut surf,
-                        card.offset(sh_off, sh_off),
+                        card,
                         0.0,
-                        [0, 0, 0],
-                        0.22,
+                        5.2 * shadow_scale,
+                        1.8 * shadow_scale,
+                        0.10,
+                        false,
                     );
                     draw_filled_rrect(&mut surf, card, 0.0, key.bg, 1.0);
 
@@ -590,11 +584,11 @@ impl BadgeOverlay {
                     let stroke = (1.1 * box_factor).max(1.0);
                     draw_stroked_rrect(&mut surf, card, 0.0, stroke, rim_rgb, rim_a);
                 } else {
-                    // Smooth analytic SDF elevation shadow + rounded card + subtle glass rim
-                    let spread = (if is_macos { 5.2 } else { 6.0 }) * box_factor;
-                    let y_off = (if is_macos { 2.2 } else { 1.8 }) * box_factor;
-                    let max_a = if is_macos { 0.28 } else { 0.32 };
-                    draw_soft_shadow(&mut surf, card, radius, spread, y_off, max_a, false);
+                    // True 2D Gaussian elevation shadow (macOS pill keeps 0.14; rounded rect is extra light)
+                    let sigma = (if is_macos { 5.4 } else { 5.6 }) * shadow_scale;
+                    let y_off = (if is_macos { 2.4 } else { 2.0 }) * shadow_scale;
+                    let max_a = if is_macos { 0.14 } else { 0.10 };
+                    draw_soft_shadow(&mut surf, card, radius, sigma, y_off, max_a, false);
                     draw_filled_rrect(&mut surf, card, radius, key.bg, 1.0);
                     let rim_alpha = if is_macos { 0.10 } else { 0.22 };
                     let stroke = (1.0 * box_factor).max(1.0);
@@ -1186,6 +1180,30 @@ mod tests {
 
         // Verify white text pixels actually blended inside the blue macOS pill
         let mbuf = overlay.main_surface.as_slice();
+        let mw = overlay.main_surface.w as usize;
+        let mh = overlay.main_surface.h as usize;
+        let mpad = overlay.shadow_pad as usize;
+        let mch = overlay.card_h as usize;
+        let mid_mx = mw / 2;
+
+        // Shadow under the macOS pill should be airy/soft (<= 30/255), monotonically fading,
+        // and completely decayed to 0 before the outer DIB edge.
+        let near_bottom_a = (mbuf[(mpad + mch + 2) * mw + mid_mx] >> 24) & 0xFF;
+        let mid_bottom_a = (mbuf[(mpad + mch + 8) * mw + mid_mx] >> 24) & 0xFF;
+        let outer_edge_a = (mbuf[(mh - 1) * mw + mid_mx] >> 24) & 0xFF;
+        assert!(
+            (6..=30).contains(&near_bottom_a),
+            "expected airy macOS Gaussian shadow alpha near bottom edge, got {near_bottom_a}/255"
+        );
+        assert!(
+            mid_bottom_a < near_bottom_a,
+            "expected smooth monotonic shadow decay ({near_bottom_a} -> {mid_bottom_a})"
+        );
+        assert_eq!(
+            outer_edge_a, 0,
+            "shadow must fade cleanly to 0 before the outer surface edge"
+        );
+
         let bright_text_pixels = mbuf
             .iter()
             .filter(|&&p| {

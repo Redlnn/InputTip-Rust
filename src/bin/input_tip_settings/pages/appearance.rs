@@ -381,7 +381,7 @@ pub(crate) fn build_live_badge_preview(
         .items_center()
         .justify_center()
         .border_1()
-        .app_class(cls("shadow-md"))
+        .app_class(cls("shadow-sm"))
         .w(move || px(badge_metrics.with(|m| m.card_w)))
         .h(move || px(badge_metrics.with(|m| m.card_h)))
         .rounded(move || px(badge_metrics.with(|m| m.radius)))

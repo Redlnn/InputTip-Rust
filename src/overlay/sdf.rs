@@ -22,15 +22,6 @@ impl RectF {
         }
     }
 
-    pub(super) fn offset(self, dx: f32, dy: f32) -> Self {
-        Self {
-            left: self.left + dx,
-            top: self.top + dy,
-            right: self.right + dx,
-            bottom: self.bottom + dy,
-        }
-    }
-
     pub(super) fn inset(self, d: f32) -> Option<Self> {
         let r = Self {
             left: self.left + d,
@@ -209,54 +200,121 @@ pub(super) fn draw_stroked_rrect(
     }
 }
 
-/// Renders a smooth Gaussian-like analytic SDF drop shadow around `rect`.
+/// Renders a true 2D separable Gaussian-blurred drop shadow from the anti-aliased SDF
+/// silhouette of `rect`. Unlike 1D distance falloffs (which leave a flat plateau + Mach band
+/// kink at `dist == 0`), real 2D Gaussian convolution starts tapering smoothly inside the card
+/// edge and dissolves organically into zero with no visible boundary or corner puffing.
 pub(super) fn draw_soft_shadow(
     surf: &mut SurfaceMut<'_>,
     rect: RectF,
     radius: f32,
-    spread: f32,
+    sigma: f32,
     y_offset: f32,
     max_alpha: f32,
     skip_interior: bool,
 ) {
+    let w = surf.w as usize;
+    let h = surf.h as usize;
+    if w == 0 || h == 0 || sigma <= 0.1 || max_alpha <= 0.001 {
+        return;
+    }
+
+    let raw_hx = ((rect.right - rect.left) * 0.5).max(0.0);
+    let raw_hy = ((rect.bottom - rect.top) * 0.5).max(0.0);
+    let inset = if skip_interior {
+        0.0
+    } else {
+        (sigma * 0.10).min(raw_hx * 0.25).min(raw_hy * 0.25)
+    };
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5 + y_offset;
-    let hx = ((rect.right - rect.left) * 0.5).max(0.0);
-    let hy = ((rect.bottom - rect.top) * 0.5).max(0.0);
+    let hx = (raw_hx - inset).max(0.0);
+    let hy = (raw_hy - inset).max(0.0);
+    let eff_r = (radius - inset).max(0.0);
 
-    let x0 = ((rect.left - spread).floor() as i32).max(0);
-    let y0 = ((rect.top + y_offset - spread).floor() as i32).max(0);
-    let x1 = ((rect.right + spread).ceil() as i32).min(surf.w);
-    let y1 = ((rect.bottom + y_offset + spread).ceil() as i32).min(surf.h);
+    // 1. Rasterize anti-aliased SDF silhouette of the shadow caster into a flat f32 mask.
+    let mut mask = vec![0.0f32; w * h];
+    let mx0 = ((cx - hx).floor() as i32 - 1).max(0) as usize;
+    let my0 = ((cy - hy).floor() as i32 - 1).max(0) as usize;
+    let mx1 = ((cx + hx).ceil() as i32 + 1).min(surf.w) as usize;
+    let my1 = ((cy + hy).ceil() as i32 + 1).min(surf.h) as usize;
 
+    for y in my0..my1 {
+        let py = y as f32 + 0.5;
+        let row = y * w;
+        for x in mx0..mx1 {
+            let px = x as f32 + 0.5;
+            let dist = sd_rounded_box(px, py, cx, cy, hx, hy, eff_r);
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                mask[row + x] = cov;
+            }
+        }
+    }
+
+    // 2. Normalized 1D Gaussian kernel (radius = 2.8 * sigma; tail < 0.02 * peak at edge).
+    let kr = (sigma * 2.8).ceil().clamp(1.0, 64.0) as usize;
+    let inv_two_sigma2 = 0.5 / (sigma * sigma);
+    let mut kernel = vec![0.0f32; kr + 1];
+    kernel[0] = 1.0;
+    let mut ksum = 1.0f32;
+    for (d, slot) in kernel.iter_mut().enumerate().skip(1) {
+        let v = (-(d as f32 * d as f32) * inv_two_sigma2).exp();
+        *slot = v;
+        ksum += 2.0 * v;
+    }
+    let inv_ksum = 1.0 / ksum;
+    for v in &mut kernel {
+        *v *= inv_ksum;
+    }
+
+    // 3. Horizontal 1D Gaussian pass (only over rows touched by the caster mask).
+    let mut horiz = vec![0.0f32; w * h];
+    let hx0 = mx0.saturating_sub(kr);
+    let hx1 = (mx1 + kr).min(w);
+    for y in my0..my1 {
+        let row = y * w;
+        let src_row = &mask[row..row + w];
+        let dst_row = &mut horiz[row..row + w];
+        for (x, out_px) in dst_row.iter_mut().enumerate().take(hx1).skip(hx0) {
+            let mut acc = src_row[x] * kernel[0];
+            for (d, &kw) in kernel.iter().enumerate().skip(1) {
+                let left = if x >= d { src_row[x - d] } else { 0.0 };
+                let right = if x + d < w { src_row[x + d] } else { 0.0 };
+                acc += (left + right) * kw;
+            }
+            *out_px = acc;
+        }
+    }
+
+    // 4. Vertical 1D Gaussian pass + direct premultiplied SrcOver composite.
+    let vy0 = my0.saturating_sub(kr);
+    let vy1 = (my1 + kr).min(h);
     let card_x0 = rect.left.round() as i32;
     let card_y0 = rect.top.round() as i32;
     let card_x1 = rect.right.round() as i32;
     let card_y1 = rect.bottom.round() as i32;
 
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * surf.w) as usize;
-        let in_card_y = skip_interior && y >= card_y0 && y < card_y1;
-        for x in x0..x1 {
-            if in_card_y && x >= card_x0 && x < card_x1 {
+    for y in vy0..vy1 {
+        let row = y * w;
+        let in_card_y = skip_interior && (y as i32) >= card_y0 && (y as i32) < card_y1;
+        for x in hx0..hx1 {
+            if in_card_y && (x as i32) >= card_x0 && (x as i32) < card_x1 {
                 continue;
             }
-            let px = x as f32 + 0.5;
-            let dist = sd_rounded_box(px, py, cx, cy, hx, hy, radius);
-            if dist >= spread {
-                continue;
+            let mut acc = horiz[row + x] * kernel[0];
+            for (d, &kw) in kernel.iter().enumerate().skip(1) {
+                let up = if y >= d { horiz[(y - d) * w + x] } else { 0.0 };
+                let down = if y + d < h {
+                    horiz[(y + d) * w + x]
+                } else {
+                    0.0
+                };
+                acc += (up + down) * kw;
             }
-            // Smooth cubic falloff from card edge outward (no visible stepped bands)
-            let t = if dist <= 0.0 {
-                1.0
-            } else {
-                let u = 1.0 - (dist / spread).clamp(0.0, 1.0);
-                u * u * (3.0 - 2.0 * u)
-            };
-            let a = max_alpha * t * t;
+            let a = max_alpha * acc;
             if a > 0.001 {
-                blend_over(&mut surf.buf[row + x as usize], 0, 0, 0, a);
+                blend_over(&mut surf.buf[row + x], 15, 20, 30, a);
             }
         }
     }
