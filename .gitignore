@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # Local experimental POC workspace
 gpui-poc/
+
+# Packaged release artifacts
+dist/

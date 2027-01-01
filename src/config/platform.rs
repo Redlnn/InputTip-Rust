@@ -1,4 +1,4 @@
-use super::ipc::{APP_USER_MODEL_ID_W, DAEMON_EXE_NAME, SETTINGS_EXE_NAME};
+use super::ipc::{APP_USER_MODEL_ID_W, ARG_AUTOSTART, DAEMON_EXE_NAME, SETTINGS_EXE_NAME};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -189,7 +189,7 @@ pub fn sync_autostart(enable: bool) {
         {
             if enable {
                 if let Some(exe) = daemon_exe_path() {
-                    let quoted = format!("\"{}\"", exe.display());
+                    let quoted = format!("\"{}\" {}", exe.display(), ARG_AUTOSTART);
                     let mut wide: Vec<u16> = quoted.encode_utf16().collect();
                     wide.push(0);
                     let bytes =

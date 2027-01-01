@@ -99,18 +99,83 @@ jobs:
       - name: Package portable zip
         shell: pwsh
         run: |
+          if (Test-Path dist/InputTip) { Remove-Item -Recurse -Force dist/InputTip }
           New-Item -ItemType Directory -Force -Path dist/InputTip | Out-Null
           Copy-Item target/release/input-tip.exe dist/InputTip/
           Copy-Item target/release/input-tip-settings.exe dist/InputTip/
           Copy-Item README.md dist/InputTip/
           Copy-Item LICENSE dist/InputTip/
-          Compress-Archive -Path dist/InputTip/* -DestinationPath dist/InputTip-windows-x64.zip -Force
+          # Explicit portable marker so config.toml stays beside the binaries regardless of extract path
+          Set-Content -Path dist/InputTip/.portable -Value "InputTip portable mode marker" -Encoding UTF8
+          # Keep top-level InputTip/ directory inside the archive
+          Compress-Archive -Path dist/InputTip -DestinationPath dist/InputTip-portable-windows-x64.zip -Force
 
-      - name: Upload build artifact
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path dist/InputTip-portable-windows-x64.zip).Path)
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            Write-Host "=== Portable ZIP entries ==="
+            $entries | ForEach-Object { Write-Host "  $_" }
+            foreach ($expected in @("InputTip/input-tip.exe", "InputTip/input-tip-settings.exe", "InputTip/.portable")) {
+              if ($entries -notcontains $expected) {
+                throw "Portable ZIP missing expected entry: $expected"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVer = $Matches[1]
+          } else {
+            throw "Unable to parse version from Cargo.toml"
+          }
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found"
+          }
+
+          $icoArgs = @()
+          $builtIco = Get-ChildItem -Path target/release/build -Filter app.ico -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if ($builtIco) {
+            Copy-Item $builtIco.FullName dist/app.ico -Force
+            $icoArgs = @("/DAppIcon=$((Resolve-Path dist/app.ico).Path)")
+          }
+
+          & $iscc "/DAppVersion=$pkgVer" @icoArgs "installer/InputTip.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path dist/InputTip-Setup-windows-x64.exe)) {
+            throw "Expected installer output dist/InputTip-Setup-windows-x64.exe was not created"
+          }
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: InputTip-windows-x64
-          path: dist/InputTip-windows-x64.zip
+          path: |
+            dist/InputTip-portable-windows-x64.zip
+            dist/InputTip-Setup-windows-x64.exe
 
   release:
     name: Publish GitHub Release
@@ -121,7 +186,7 @@ jobs:
       contents: write
 
     steps:
-      - name: Download build artifact
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           name: InputTip-windows-x64
@@ -130,5 +195,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/InputTip-windows-x64.zip
+          files: |
+            dist/InputTip-portable-windows-x64.zip
+            dist/InputTip-Setup-windows-x64.exe
           generate_release_notes: true

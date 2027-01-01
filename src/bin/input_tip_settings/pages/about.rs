@@ -12,6 +12,11 @@ pub(crate) fn build_about_page(
     rule_editor: RuleEditorSignals,
 ) -> AnyElement {
     let config_path_str = AppConfig::config_path().display().to_string();
+    let mode_label = if AppConfig::is_portable_mode() {
+        "便携模式"
+    } else {
+        "安装模式"
+    };
     let confirming_reset = signal(false);
 
     let about_badges = view()
@@ -34,9 +39,16 @@ pub(crate) fn build_about_page(
                 .gap_1()
                 .flex_1()
                 .child(
-                    text("配置文件")
-                        .font_weight(FontWeight::MEDIUM)
-                        .app_class(cls("text-sm text-foreground")),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("配置文件")
+                                .font_weight(FontWeight::MEDIUM)
+                                .app_class(cls("text-sm text-foreground")),
+                        )
+                        .child(ui::badge(mode_label).secondary()),
                 )
                 .child(
                     text(config_path_str).app_class(cls("text-xs font-mono text-muted-foreground")),

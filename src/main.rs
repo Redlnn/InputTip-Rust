@@ -13,11 +13,12 @@ use hooks::{
     register_raw_input, unregister_raw_input,
 };
 use input_tip::config::{
-    AppConfig, BadgeTheme, DAEMON_MUTEX_NAME, DAEMON_WINDOW_CLASS, SingleInstanceLock,
-    WM_APP_ANTICHEAT_RESULT, acquire_single_instance_mutex, clear_daemon_session_token,
-    close_settings_window, format_daemon_window_title, init_process_app_user_model_id,
-    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config,
-    notify_daemon_open_settings, publish_daemon_session_token, verify_ipc_token,
+    ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
+    DAEMON_WINDOW_CLASS, SETTINGS_MUTEX_NAME, SingleInstanceLock, WM_APP_ANTICHEAT_RESULT,
+    acquire_single_instance_mutex, clear_daemon_session_token, close_settings_window,
+    format_daemon_window_title, init_process_app_user_model_id, is_single_instance_running,
+    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config, notify_daemon_exit,
+    notify_daemon_open_settings, publish_daemon_session_token, sync_autostart, verify_ipc_token,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::ime::query_keyboard_layout_hkl;
@@ -836,6 +837,34 @@ fn notify_running_daemon_open_settings_with_retry() -> bool {
     false
 }
 
+fn exit_running_instances() {
+    notify_daemon_exit();
+    close_settings_window();
+    // Wait briefly for both daemon and settings processes to flush cleanup and release file locks
+    // (used by installer upgrades and uninstalls so no ghost tray icons or locked EXEs remain).
+    for _ in 0..50 {
+        if !is_single_instance_running(DAEMON_MUTEX_NAME)
+            && !is_single_instance_running(SETTINGS_MUTEX_NAME)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn should_open_settings_on_first_run(
+    is_first_run: bool,
+    args: &[String],
+    initial_anticheat_active: bool,
+) -> bool {
+    if !is_first_run || initial_anticheat_active {
+        return false;
+    }
+    !args
+        .iter()
+        .any(|a| a == ARG_AUTOSTART || a == ARG_SILENT)
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -843,6 +872,10 @@ fn main() {
     init_process_app_user_model_id();
 
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == ARG_EXIT) {
+        exit_running_instances();
+        return;
+    }
     if args.iter().any(|a| a == "--settings") {
         if !notify_daemon_open_settings() {
             tray::spawn_settings_subprocess();
@@ -871,7 +904,13 @@ fn run_daemon(args: &[String]) {
     // truncates the live daemon's log file.
     logger::init_if_requested(args);
 
+    // Detect first-ever launch BEFORE `AppConfig::load()` creates the default `config.toml`.
+    let is_first_run = !AppConfig::config_path().exists();
     let cfg = AppConfig::load();
+    if cfg.launch_at_startup {
+        // Keep HKCU\Run pointing to the active executable path after upgrades or folder moves.
+        sync_autostart(true);
+    }
     let compiled_anticheat = CompiledAnticheatList::from_list(&cfg.anticheat_processes);
     let initial_ac = if cfg.enabled && cfg.is_anticheat_guard_enabled() {
         compiled_anticheat.detect_running()
@@ -881,6 +920,8 @@ fn run_daemon(args: &[String]) {
     if initial_ac.is_some() && cfg.exit_on_anticheat {
         return;
     }
+    let open_settings_on_start =
+        should_open_settings_on_first_run(is_first_run, args, initial_ac.is_some());
 
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
@@ -1010,6 +1051,10 @@ fn run_daemon(args: &[String]) {
     DAEMON_CTX.with(|cell| {
         *cell.borrow_mut() = Some(ctx);
     });
+
+    if open_settings_on_start {
+        tray::spawn_settings_subprocess();
+    }
 
     let mut msg = MSG::default();
     // Strictly check `> 0` so a Win32 `-1` error never triggers a 100% CPU infinite loop.
@@ -1204,5 +1249,23 @@ unsafe extern "system" fn daemon_wnd_proc(
         res
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_settings_popup_respects_silent_autostart_and_anticheat() {
+        let normal = vec!["input-tip.exe".to_string()];
+        let autostart = vec!["input-tip.exe".to_string(), ARG_AUTOSTART.to_string()];
+        let silent = vec!["input-tip.exe".to_string(), ARG_SILENT.to_string()];
+
+        assert!(should_open_settings_on_first_run(true, &normal, false));
+        assert!(!should_open_settings_on_first_run(false, &normal, false));
+        assert!(!should_open_settings_on_first_run(true, &autostart, false));
+        assert!(!should_open_settings_on_first_run(true, &silent, false));
+        assert!(!should_open_settings_on_first_run(true, &normal, true));
     }
 }

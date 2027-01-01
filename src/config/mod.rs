@@ -17,6 +17,10 @@ use std::time::Duration;
 /// Processes always excluded by the daemon regardless of the user's editable blacklist.
 pub const BUILTIN_BLACKLIST_PROCESSES: &[&str] = &[SETTINGS_EXE_NAME];
 
+/// Filenames placed beside the executables to force portable mode (storing `config.toml` and UI
+/// window state in the application directory instead of `%APPDATA%\InputTipRs`).
+pub const PORTABLE_MARKER_FILES: &[&str] = &[".portable", "portable", "portable.txt"];
+
 pub fn is_builtin_blacklisted_process(process_name: &str) -> bool {
     !process_name.is_empty()
         && BUILTIN_BLACKLIST_PROCESSES
@@ -346,6 +350,46 @@ fn sanitize_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
 
 /// Returns `true` for transient Windows file contention errors (sharing/lock violations and
 /// antivirus/concurrent-rename `ACCESS_DENIED`).
+fn has_portable_marker(dir: &Path) -> bool {
+    PORTABLE_MARKER_FILES
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+fn has_inno_uninstaller(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("unins") && name.ends_with(".exe")
+    })
+}
+
+fn is_installed_app_dir(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    norm.contains("\\program files")
+        || norm.contains("\\appdata\\local\\programs")
+        || norm.contains("\\windowsapps")
+        || has_inno_uninstaller(dir)
+}
+
+fn resolve_config_location(exe_dir: Option<&Path>, appdata: Option<&Path>) -> (PathBuf, bool) {
+    if let Some(dir) = exe_dir {
+        let portable_cfg = dir.join("config.toml");
+        if has_portable_marker(dir) || portable_cfg.exists() || !is_installed_app_dir(dir) {
+            return (portable_cfg, true);
+        }
+    }
+    if let Some(ad) = appdata {
+        return (ad.join("InputTipRs").join("config.toml"), false);
+    }
+    (PathBuf::from("config.toml"), true)
+}
+
 fn is_transient_win_io_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
@@ -476,31 +520,32 @@ impl AppConfig {
                 .any(|p| p.eq_ignore_ascii_case(process_name))
     }
 
-    pub fn config_path() -> &'static PathBuf {
-        static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    fn resolved_config_location() -> &'static (PathBuf, bool) {
+        static CACHE: OnceLock<(PathBuf, bool)> = OnceLock::new();
         CACHE.get_or_init(|| {
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                let portable = dir.join("config.toml");
-                if portable.exists() {
-                    return portable;
-                }
-                if !dir
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains("\\program files")
-                {
-                    return portable;
-                }
+            let exe_dir = env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let appdata = env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let (path, portable) =
+                resolve_config_location(exe_dir.as_deref(), appdata.as_deref());
+            if !portable && let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
             }
-            if let Ok(appdata) = env::var("APPDATA") {
-                let dir = PathBuf::from(appdata).join("InputTipRs");
-                let _ = fs::create_dir_all(&dir);
-                return dir.join("config.toml");
-            }
-            PathBuf::from("config.toml")
+            (path, portable)
         })
+    }
+
+    pub fn config_path() -> &'static PathBuf {
+        &Self::resolved_config_location().0
+    }
+
+    /// Returns `true` when configuration and settings state are stored beside the executable
+    /// (portable mode), or `false` when stored under `%APPDATA%\InputTipRs` (installed mode).
+    pub fn is_portable_mode() -> bool {
+        Self::resolved_config_location().1
     }
 
     pub fn config_mtime() -> Option<std::time::SystemTime> {
@@ -883,5 +928,61 @@ mod tests {
         assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(33)));
         assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(5)));
         assert!(!is_transient_win_io_error(&std::io::Error::from_raw_os_error(2)));
+    }
+
+    #[test]
+    fn portable_and_installed_config_path_detection() {
+        let root = std::env::temp_dir().join(format!(
+            "input_tip_portable_detect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let appdata = root.join("RoamingAppData");
+
+        // 1. Standard Program Files & per-user AppData\Local\Programs -> Installed mode
+        let pf_dir = root.join("Program Files").join("InputTip");
+        fs::create_dir_all(&pf_dir).unwrap();
+        let (path, portable) = resolve_config_location(Some(&pf_dir), Some(&appdata));
+        assert!(!portable);
+        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+
+        let per_user_dir = root
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("InputTip");
+        fs::create_dir_all(&per_user_dir).unwrap();
+        let (path, portable) = resolve_config_location(Some(&per_user_dir), Some(&appdata));
+        assert!(!portable);
+        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+
+        // 2. Custom install path containing Inno Setup uninstaller -> Installed mode
+        let custom_installed = root.join("CustomApps").join("InputTip");
+        fs::create_dir_all(&custom_installed).unwrap();
+        fs::write(custom_installed.join("unins000.exe"), b"").unwrap();
+        let (path, portable) = resolve_config_location(Some(&custom_installed), Some(&appdata));
+        assert!(!portable);
+        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+
+        // 3. Explicit `.portable` marker overrides installed dir detection -> Portable mode
+        fs::write(custom_installed.join(".portable"), b"").unwrap();
+        let (path, portable) = resolve_config_location(Some(&custom_installed), Some(&appdata));
+        assert!(portable);
+        assert_eq!(path, custom_installed.join("config.toml"));
+
+        // 4. Existing sibling `config.toml` preserves portable mode even in Program Files
+        fs::write(pf_dir.join("config.toml"), b"").unwrap();
+        let (path, portable) = resolve_config_location(Some(&pf_dir), Some(&appdata));
+        assert!(portable);
+        assert_eq!(path, pf_dir.join("config.toml"));
+
+        // 5. Ordinary user folder without uninstaller -> Portable mode
+        let plain_dir = root.join("Tools").join("InputTip");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let (path, portable) = resolve_config_location(Some(&plain_dir), Some(&appdata));
+        assert!(portable);
+        assert_eq!(path, plain_dir.join("config.toml"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

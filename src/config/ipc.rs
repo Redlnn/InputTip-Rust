@@ -22,6 +22,9 @@ pub const WM_APP_ANTICHEAT_RESULT: u32 = 0x8000 + 0x46;
 pub const APP_USER_MODEL_ID: &str = "Redlnn.InputTip";
 pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.InputTip");
 pub const ARG_FROM_DAEMON: &str = "--from-daemon";
+pub const ARG_AUTOSTART: &str = "--autostart";
+pub const ARG_SILENT: &str = "--silent";
+pub const ARG_EXIT: &str = "--exit";
 
 pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("InputTipRsDaemonMsgWnd");
 pub const SETTINGS_WINDOW_TITLE: &str = "InputTip 设置";

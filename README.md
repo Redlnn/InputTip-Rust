@@ -21,16 +21,28 @@
 - **多套视觉预设与系统原生材质**
   - 内置 **Fluent 胶囊**、**macOS 胶囊**、**Win8 经典**三套预设，支持 Windows 11 原生云母（Mica）/ Windows 10 亚克力（Acrylic）与纯色模式、系统深浅色自适应、交互式实时预览与自由定制配色、尺寸、宽高比、圆角与内边框。
 
-## 使用说明
+## 安装与使用
 
-1. 将 `input-tip.exe` 与 `input-tip-settings.exe` 放在同一目录下。
-2. 双击运行 `input-tip.exe`，程序会驻留在系统托盘（内置防多开互斥锁）。
-3. 左键点击或右键托盘图标打开设置窗口；右键菜单也支持快速暂停/恢复与切换视觉预设。
+### 安装版（推荐普通用户）
 
-### 配置文件与便携模式
+1. 下载并运行 `InputTip-Setup-windows-x64.exe`（默认每用户安装至 `%LocalAppData%\Programs\InputTip`，无需管理员权限；也可在安装向导中选择为所有用户安装至 `Program Files`）。
+2. 安装完成后从开始菜单打开 **InputTip** 即可启动；升级安装与卸载时会自动优雅退出正在运行的后台服务。
 
-- **便携模式（默认）**：放在 `Program Files` 之外的任意目录，或同级目录已存在 `config.toml` 时，配置与设置窗口位置状态均保存在程序同级目录下，不写入系统目录。
-- **安装目录模式**：当程序安装于 `Program Files` / `Program Files (x86)` 且同级目录无 `config.toml` 时，配置与设置窗口位置状态自动保存至 `%APPDATA%\InputTipRs\`。
+### 便携版（绿色免安装）
+
+1. 下载 `InputTip-portable-windows-x64.zip` 并解压（内含顶层 `InputTip/` 目录、`input-tip.exe`、`input-tip-settings.exe` 与 `.portable` 标记文件）。
+2. 保持 `input-tip.exe` 与 `input-tip-settings.exe` 在同一目录，双击 `input-tip.exe` 运行。
+
+### 日常操作
+
+- **首次启动**：尚未生成配置文件时，启动 `input-tip.exe` 会自动弹出设置窗口方便快速配置；之后日常启动（以及带 `--autostart` / `--silent` 参数启动）会静默驻留在系统托盘。
+- **打开设置**：左键点击托盘图标，或再次点击开始菜单/桌面 **InputTip** 快捷方式即可唤起设置界面；右键托盘图标可快速暂停/恢复或切换视觉预设。
+- **命令行参数**：支持 `--settings`（唤起设置）、`--silent`（禁用首次弹窗）、`--exit`（优雅退出运行中的守护进程与设置窗口，供安装器升级/卸载调用）。
+
+### 配置文件与便携模式识别
+
+- **便携模式**：程序目录存在 `.portable` / `portable` / `portable.txt` 标记文件、已存在同级 `config.toml`，或位于普通非安装目录（不含 `Program Files` / `AppData\Local\Programs` / `WindowsApps` 且无安装器卸载程序 `unins*.exe`）时，配置与设置窗口位置均保存在程序同级目录下。
+- **安装模式**：由安装器安装（存在 `unins*.exe` 或位于标准安装目录）且无便携标记文件时，配置与设置窗口位置自动保存在 `%APPDATA%\InputTipRs\`，升级覆盖或重装不会丢失配置；可在设置界面「关于」页查看当前生效的运行模式与配置路径。
 - 配置保存采用同目录临时文件 + `sync_all` + 原子替换；若手工编辑导致 TOML 格式损坏，原文件会自动备份为 `config.toml.bak` 而不会被静默覆盖。
 
 ### 关于 Windows 11 开始菜单 / 任务栏搜索的层级说明
