@@ -33,6 +33,14 @@ impl RectF {
     }
 }
 
+/// Reusable scratch buffers for separable 2D Gaussian shadow rendering (zero per-render heap allocs).
+#[derive(Default)]
+pub(super) struct ShadowScratch {
+    mask: Vec<f32>,
+    horiz: Vec<f32>,
+    kernel: Vec<f32>,
+}
+
 /// Premultiplied BGRA SrcOver pixel blend directly into a 32-bit top-down DIB.
 #[inline]
 pub(super) fn blend_over(dst: &mut u32, r: u8, g: u8, b: u8, a: f32) {
@@ -65,13 +73,6 @@ pub(super) fn blend_over(dst: &mut u32, r: u8, g: u8, b: u8, a: f32) {
         | (((or * 255.0).round() as u32) << 16)
         | (((og * 255.0).round() as u32) << 8)
         | ((ob * 255.0).round() as u32);
-}
-
-#[inline]
-pub(super) fn relative_luminance(rgb: [u8; 3]) -> f32 {
-    0.299 * (rgb[0] as f32 / 255.0)
-        + 0.587 * (rgb[1] as f32 / 255.0)
-        + 0.114 * (rgb[2] as f32 / 255.0)
 }
 
 /// Signed distance to an axis-aligned rounded rectangle centered at `(cx, cy)` with
@@ -201,11 +202,11 @@ pub(super) fn draw_stroked_rrect(
 }
 
 /// Renders a true 2D separable Gaussian-blurred drop shadow from the anti-aliased SDF
-/// silhouette of `rect`. Unlike 1D distance falloffs (which leave a flat plateau + Mach band
-/// kink at `dist == 0`), real 2D Gaussian convolution starts tapering smoothly inside the card
-/// edge and dissolves organically into zero with no visible boundary or corner puffing.
+/// silhouette of `rect`, reusing caller-provided scratch buffers to avoid per-render allocations.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_soft_shadow(
     surf: &mut SurfaceMut<'_>,
+    scratch: &mut ShadowScratch,
     rect: RectF,
     radius: f32,
     sigma: f32,
@@ -215,7 +216,10 @@ pub(super) fn draw_soft_shadow(
 ) {
     let w = surf.w as usize;
     let h = surf.h as usize;
-    if w == 0 || h == 0 || sigma <= 0.1 || max_alpha <= 0.001 {
+    let Some(total) = w.checked_mul(h) else {
+        return;
+    };
+    if total == 0 || sigma <= 0.1 || max_alpha <= 0.001 {
         return;
     }
 
@@ -233,7 +237,8 @@ pub(super) fn draw_soft_shadow(
     let eff_r = (radius - inset).max(0.0);
 
     // 1. Rasterize anti-aliased SDF silhouette of the shadow caster into a flat f32 mask.
-    let mut mask = vec![0.0f32; w * h];
+    scratch.mask.clear();
+    scratch.mask.resize(total, 0.0);
     let mx0 = ((cx - hx).floor() as i32 - 1).max(0) as usize;
     let my0 = ((cy - hy).floor() as i32 - 1).max(0) as usize;
     let mx1 = ((cx + hx).ceil() as i32 + 1).min(surf.w) as usize;
@@ -247,35 +252,38 @@ pub(super) fn draw_soft_shadow(
             let dist = sd_rounded_box(px, py, cx, cy, hx, hy, eff_r);
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                mask[row + x] = cov;
+                scratch.mask[row + x] = cov;
             }
         }
     }
 
-    // 2. Normalized 1D Gaussian kernel (radius = 2.8 * sigma; tail < 0.02 * peak at edge).
-    let kr = (sigma * 2.8).ceil().clamp(1.0, 64.0) as usize;
+    // 2. Normalized 1D Gaussian kernel (radius = 2.8 * sigma, up to 128px for high-DPI large badges).
+    let kr = (sigma * 2.8).ceil().clamp(1.0, 128.0) as usize;
     let inv_two_sigma2 = 0.5 / (sigma * sigma);
-    let mut kernel = vec![0.0f32; kr + 1];
-    kernel[0] = 1.0;
+    scratch.kernel.clear();
+    scratch.kernel.resize(kr + 1, 0.0);
+    scratch.kernel[0] = 1.0;
     let mut ksum = 1.0f32;
-    for (d, slot) in kernel.iter_mut().enumerate().skip(1) {
+    for (d, slot) in scratch.kernel.iter_mut().enumerate().skip(1) {
         let v = (-(d as f32 * d as f32) * inv_two_sigma2).exp();
         *slot = v;
         ksum += 2.0 * v;
     }
     let inv_ksum = 1.0 / ksum;
-    for v in &mut kernel {
+    for v in &mut scratch.kernel {
         *v *= inv_ksum;
     }
 
     // 3. Horizontal 1D Gaussian pass (only over rows touched by the caster mask).
-    let mut horiz = vec![0.0f32; w * h];
+    scratch.horiz.clear();
+    scratch.horiz.resize(total, 0.0);
     let hx0 = mx0.saturating_sub(kr);
     let hx1 = (mx1 + kr).min(w);
+    let kernel = &scratch.kernel;
     for y in my0..my1 {
         let row = y * w;
-        let src_row = &mask[row..row + w];
-        let dst_row = &mut horiz[row..row + w];
+        let src_row = &scratch.mask[row..row + w];
+        let dst_row = &mut scratch.horiz[row..row + w];
         for (x, out_px) in dst_row.iter_mut().enumerate().take(hx1).skip(hx0) {
             let mut acc = src_row[x] * kernel[0];
             for (d, &kw) in kernel.iter().enumerate().skip(1) {
@@ -294,6 +302,7 @@ pub(super) fn draw_soft_shadow(
     let card_y0 = rect.top.round() as i32;
     let card_x1 = rect.right.round() as i32;
     let card_y1 = rect.bottom.round() as i32;
+    let horiz = &scratch.horiz;
 
     for y in vy0..vy1 {
         let row = y * w;
@@ -351,10 +360,15 @@ pub(super) fn draw_caps_lock_arrow(
     let bar_hy = ((bar_bottom - bar_top) * 0.5).max(0.5);
     let bar_r = (0.35 * dpi_scale).min(bar_hy);
 
-    let x0 = ((cx - head_half_w).floor() as i32 - 2).max(0);
-    let y0 = (arrow_top.floor() as i32 - 2).max(0);
-    let x1 = ((cx + head_half_w).ceil() as i32 + 2).min(surf.w);
-    let y1 = (bar_bottom.ceil() as i32 + 2).min(surf.h);
+    let clip_x0 = (rect.left.floor() as i32).max(0);
+    let clip_y0 = (rect.top.floor() as i32).max(0);
+    let clip_x1 = (rect.right.ceil() as i32).min(surf.w);
+    let clip_y1 = (rect.bottom.ceil() as i32).min(surf.h);
+
+    let x0 = ((cx - head_half_w).floor() as i32 - 2).max(clip_x0);
+    let y0 = (arrow_top.floor() as i32 - 2).max(clip_y0);
+    let x1 = ((cx + head_half_w).ceil() as i32 + 2).min(clip_x1);
+    let y1 = (bar_bottom.ceil() as i32 + 2).min(clip_y1);
 
     for y in y0..y1 {
         let py = y as f32 + 0.5;

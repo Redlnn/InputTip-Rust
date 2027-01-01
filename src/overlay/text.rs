@@ -1,5 +1,5 @@
-use super::sdf::{RectF, SurfaceMut, blend_over, relative_luminance};
-use input_tip::config::BadgeTheme;
+use super::sdf::{RectF, SurfaceMut, blend_over};
+use input_tip::config::{BadgeTheme, relative_luminance};
 use std::ffi::c_void;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -15,7 +15,10 @@ use windows::core::{BOOL, IUnknown, Ref, implement, w};
 struct CpuTextTarget<'a> {
     buf: &'a mut [u32],
     sw: i32,
-    sh: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
     fg: [u8; 3],
     gamma_exp: f32,
     alpha_scratch: &'a mut Vec<u8>,
@@ -81,37 +84,44 @@ impl IDWriteTextRenderer_Impl for CpuGlyphRenderer_Impl {
                 baselineoriginy,
             )?;
 
-            let ct_bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)?;
-            let ct_w = ct_bounds.right - ct_bounds.left;
-            let ct_h = ct_bounds.bottom - ct_bounds.top;
-            let (tex_type, bounds, channels) = if ct_w > 0 && ct_h > 0 {
-                (DWRITE_TEXTURE_CLEARTYPE_3x1, ct_bounds, 3usize)
-            } else {
-                let al_bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?;
-                (DWRITE_TEXTURE_ALIASED_1x1, al_bounds, 1usize)
-            };
-            let bw = bounds.right - bounds.left;
-            let bh = bounds.bottom - bounds.top;
+            // Fall back to Aliased 1x1 if ClearType 3x1 either returns empty bounds OR fails.
+            let (tex_type, bounds, channels) =
+                match analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1) {
+                    Ok(ct) if ct.right > ct.left && ct.bottom > ct.top => {
+                        (DWRITE_TEXTURE_CLEARTYPE_3x1, ct, 3usize)
+                    }
+                    _ => {
+                        let al = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?;
+                        (DWRITE_TEXTURE_ALIASED_1x1, al, 1usize)
+                    }
+                };
+            let bw = bounds.right.saturating_sub(bounds.left);
+            let bh = bounds.bottom.saturating_sub(bounds.top);
             if bw <= 0 || bh <= 0 {
                 return Ok(());
             }
 
+            let Some(needed) = (bw as usize)
+                .checked_mul(bh as usize)
+                .and_then(|n| n.checked_mul(channels))
+            else {
+                return Ok(());
+            };
             let target = &mut *(clientdrawingcontext as *mut CpuTextTarget<'_>);
-            let needed = (bw as usize) * (bh as usize) * channels;
             target.alpha_scratch.resize(needed, 0);
             let alpha_tex = &mut target.alpha_scratch[..needed];
             analysis.CreateAlphaTexture(tex_type, &bounds, alpha_tex)?;
 
             for ty in 0..bh {
-                let dst_y = bounds.top + ty;
-                if dst_y < 0 || dst_y >= target.sh {
+                let dst_y = bounds.top.saturating_add(ty);
+                if dst_y < target.clip_y0 || dst_y >= target.clip_y1 {
                     continue;
                 }
                 let dst_row = (dst_y * target.sw) as usize;
                 let src_row = (ty as usize) * (bw as usize) * channels;
                 for tx in 0..bw {
-                    let dst_x = bounds.left + tx;
-                    if dst_x < 0 || dst_x >= target.sw {
+                    let dst_x = bounds.left.saturating_add(tx);
+                    if dst_x < target.clip_x0 || dst_x >= target.clip_x1 {
                         continue;
                     }
                     let idx = src_row + (tx as usize) * channels;
@@ -245,16 +255,21 @@ pub(super) fn draw_badge_text(
 
     let wide_text: Vec<u16> = style.text.encode_utf16().collect();
     let optical_y = -0.5 * style.dpi_scale;
+    // Compensate sRGB blending polarity: light text on dark backgrounds needs < 1.0 to avoid
+    // thinning, while dark text on light backgrounds needs > 1.0 to avoid heavy/blurry stems.
     let gamma_exp = if relative_luminance(style.fg) > 0.5 {
         0.84
     } else {
-        0.88
+        1.20
     };
 
     let mut target = CpuTextTarget {
         buf: surf.buf,
         sw: surf.w,
-        sh: surf.h,
+        clip_x0: (card.left.floor() as i32).max(0),
+        clip_y0: (card.top.floor() as i32).max(0),
+        clip_x1: (card.right.ceil() as i32).min(surf.w),
+        clip_y1: (card.bottom.ceil() as i32).min(surf.h),
         fg: style.fg,
         gamma_exp,
         alpha_scratch,
