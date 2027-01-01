@@ -252,3 +252,35 @@ pub(crate) fn match_builtin_profile(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_profile_matching_covers_clsid_keywords_dll_and_lang_fallback() {
+        let p = match_builtin_profile(
+            "{81d4e9c9-1d3b-41bc-9e6c-4b40bf79e35e}",
+            "",
+            "",
+            0x04,
+        )
+        .expect("case-insensitive CLSID match");
+        assert_eq!(p.id, "ms_pinyin");
+
+        let wt = match_builtin_profile("", "WeType 微信输入法", "", 0x04).expect("name keyword");
+        assert_eq!(wt.id, "wetype");
+
+        let sg = match_builtin_profile("", "Custom", "SogouTSF.dll", 0x04).expect("dll keyword");
+        assert_eq!(sg.id, "sogou");
+
+        let jp = match_builtin_profile("", "Unknown JP", "", 0x11).expect("jp fallback");
+        assert_eq!(jp.id, "jp_ime");
+
+        let kr = match_builtin_profile("", "Unknown KR", "", 0x12).expect("kr fallback");
+        assert_eq!(kr.id, "kr_ime");
+
+        assert!(find_builtin_profile_by_id("rime_weasel").is_some());
+        assert!(find_builtin_profile_by_id("nonexistent").is_none());
+    }
+}

@@ -10,25 +10,24 @@ pub use rules::{
     validate_code_rule,
 };
 pub use tsf::{
-    ImeIdentityKey, ResolvedImeIdentity, query_ime_open_and_conv, query_keyboard_layout_hkl,
+    ImeIdentityKey, ResolvedImeIdentity, format_hkl_u32, query_ime_open_and_conv,
+    query_keyboard_layout_hkl,
 };
 
-use crate::config::{AppConfig, ImeCustomRule, ImeDetectionMode, ImeRuleTarget};
+use crate::config::{
+    AppConfig, ImeCustomRule, ImeDetectionMode, ImeRuleTarget, query_pid_exe_basename,
+};
 use crate::state_machine::InputStatus;
 use profiles::match_builtin_profile;
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::path::Path;
 use tsf::{
     default_lang_display_name, format_guid, is_caps_lock_active_live, parse_guid,
     read_clsid_default_name, read_clsid_inproc_dll_basename, read_hkcu_default_tsf_assembly,
-    read_tsf_profile_description,
+    read_hkl_keyboard_layout_info, read_tsf_profile_description,
 };
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
@@ -39,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowThreadProcessId,
 };
-use windows::core::{GUID, Interface, PWSTR, w};
+use windows::core::{GUID, Interface, w};
 
 pub const IMC_GETCONVERSIONMODE: usize = 0x0001;
 pub const IMC_GETOPENSTATUS: usize = 0x0005;
@@ -87,96 +86,90 @@ impl ProcessNameCache {
 }
 
 pub fn resolve_focus_target(proc_cache: &mut ProcessNameCache) -> Option<FocusTarget> {
-    unsafe {
-        let fg_hwnd = GetForegroundWindow();
-        if fg_hwnd.is_invalid() || fg_hwnd.0.is_null() {
-            return None;
-        }
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    if fg_hwnd.is_invalid() || fg_hwnd.0.is_null() {
+        return None;
+    }
 
-        // Handle UWP ApplicationFrameWindow -> inner Windows.UI.Core.CoreWindow
-        let class_name = get_window_class(fg_hwnd);
-        let effective_top = if class_name == "ApplicationFrameWindow" {
+    // Handle UWP ApplicationFrameWindow -> inner Windows.UI.Core.CoreWindow
+    let class_name = get_window_class(fg_hwnd);
+    let effective_top = if class_name == "ApplicationFrameWindow" {
+        unsafe {
             FindWindowExW(
                 Some(fg_hwnd),
                 None,
                 w!("Windows.UI.Core.CoreWindow"),
                 None,
             )
-            .ok()
-            .filter(|h| !h.is_invalid() && !h.0.is_null())
-            .unwrap_or(fg_hwnd)
-        } else {
-            fg_hwnd
-        };
+        }
+        .ok()
+        .filter(|h| !h.is_invalid() && !h.0.is_null())
+        .unwrap_or(fg_hwnd)
+    } else {
+        fg_hwnd
+    };
 
-        let mut pid: u32 = 0;
-        let tid = GetWindowThreadProcessId(effective_top, Some(&mut pid));
-        let mut gti = GUITHREADINFO {
+    let mut pid: u32 = 0;
+    let tid = unsafe { GetWindowThreadProcessId(effective_top, Some(&mut pid)) };
+    let mut gti = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if tid != 0 {
+        let _ = unsafe { GetGUIThreadInfo(tid, &mut gti) };
+    }
+
+    let mut focus_hwnd = if !gti.hwndFocus.is_invalid() && !gti.hwndFocus.0.is_null() {
+        gti.hwndFocus
+    } else {
+        effective_top
+    };
+
+    let mut real_pid = pid;
+    let focus_tid = unsafe { GetWindowThreadProcessId(focus_hwnd, Some(&mut real_pid)) };
+    // Cross-thread child focus (WinUI 3 / XAML Islands / WebView2): re-query GetGUIThreadInfo
+    // on the child focus thread so nested hwndFocus, hwndCaret, and rcCaret are not lost.
+    if focus_tid != 0 && focus_tid != tid {
+        let mut child_gti = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let _ = GetGUIThreadInfo(tid, &mut gti);
-
-        let focus_hwnd = if !gti.hwndFocus.is_invalid() && !gti.hwndFocus.0.is_null() {
-            gti.hwndFocus
-        } else {
-            effective_top
-        };
-
-        let mut real_pid = pid;
-        let _ = GetWindowThreadProcessId(focus_hwnd, Some(&mut real_pid));
-        let process_name = proc_cache.resolve(real_pid);
-
-        Some(FocusTarget {
-            fg_hwnd,
-            focus_hwnd,
-            gti,
-            process_name,
-            pid: real_pid,
-        })
+        if unsafe { GetGUIThreadInfo(focus_tid, &mut child_gti) }.is_ok() {
+            if !child_gti.hwndFocus.is_invalid() && !child_gti.hwndFocus.0.is_null() {
+                focus_hwnd = child_gti.hwndFocus;
+                let _ = unsafe { GetWindowThreadProcessId(focus_hwnd, Some(&mut real_pid)) };
+            }
+            if (!child_gti.hwndCaret.is_invalid() && !child_gti.hwndCaret.0.is_null())
+                || (gti.hwndCaret.is_invalid() || gti.hwndCaret.0.is_null())
+            {
+                gti = child_gti;
+            }
+        }
     }
+
+    let process_name = proc_cache.resolve(real_pid);
+
+    Some(FocusTarget {
+        fg_hwnd,
+        focus_hwnd,
+        gti,
+        process_name,
+        pid: real_pid,
+    })
 }
 
 pub fn get_window_class(hwnd: HWND) -> String {
-    unsafe {
-        let mut buf = [0u16; 128];
-        let len = GetClassNameW(hwnd, &mut buf);
-        if len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
-        }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
     }
 }
 
 fn query_process_basename(pid: u32) -> String {
-    if pid == 0 {
-        return String::new();
-    }
-    unsafe {
-        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
-        };
-        let mut buf = [0u16; 260];
-        let mut size = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            hproc,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        )
-        .is_ok();
-        let _ = CloseHandle(hproc);
-        if ok && size > 0 {
-            let full = String::from_utf16_lossy(&buf[..size as usize]);
-            Path::new(&full)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
-    }
+    query_pid_exe_basename(pid).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,7 +270,11 @@ impl ProfileAdaptation {
         };
 
         let open_changed = open != prev_open;
-        let conv_changed = conv != prev_conv;
+        // Only treat NATIVE / NOCONVERSION bit flips as language-mode conversion changes so
+        // toggling Chinese/English punctuation (`IME_CMODE_SYMBOL`) or full-width (`IME_CMODE_FULLSHAPE`)
+        // never pollutes `OpenStatusFirst` IMEs into `ConversionNative`.
+        const MODE_CONV_MASK: usize = IME_CMODE_NATIVE | IME_CMODE_NOCONVERSION;
+        let conv_changed = ((conv ^ prev_conv) & MODE_CONV_MASK) != 0;
 
         if conv_changed && !open_changed {
             self.axis = LearnedAxis::ConversionNative;
@@ -327,23 +324,32 @@ impl ImeDetector {
         if self.tsf_init_attempted {
             return;
         }
-        self.tsf_init_attempted = true;
-        unsafe {
-            if let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+        match unsafe {
+            CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
                 &CLSID_TF_InputProcessorProfiles,
                 None,
                 CLSCTX_INPROC_SERVER,
-            ) {
+            )
+        } {
+            Ok(mgr) => {
+                self.tsf_init_attempted = true;
                 self.tsf_profiles = mgr.cast::<ITfInputProcessorProfiles>().ok();
                 self.tsf_mgr = Some(mgr);
+            }
+            Err(err) if err.code() == CO_E_NOTINITIALIZED => {
+                // Allow retry if COM is initialized later on this thread.
+            }
+            Err(_) => {
+                self.tsf_init_attempted = true;
             }
         }
     }
 
     fn is_caps_lock_active(&mut self, force_refresh: bool) -> bool {
-        let async_touched =
-            unsafe { (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 0x8001) != 0 };
-        if self.cached_caps.is_none() || force_refresh || async_touched {
+        // Only inspect bit 15 (physically pressed right now), NEVER bit 0 ("pressed since last call")
+        // which mutates global state and races between daemon and settings processes.
+        let currently_held = unsafe { (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 0x8000) != 0 };
+        if self.cached_caps.is_none() || force_refresh || currently_held {
             let live = is_caps_lock_active_live();
             self.cached_caps = Some(live);
             live
@@ -496,9 +502,12 @@ impl ImeDetector {
                 }
             }
             ImeIdentityKey::Hkl(_) => {
-                let display_name = default_lang_display_name(lang_id).to_string();
+                let (layout_text, ime_file) = read_hkl_keyboard_layout_info(hkl_val);
+                let display_name =
+                    layout_text.unwrap_or_else(|| default_lang_display_name(lang_id).to_string());
+                let dll_name = ime_file.unwrap_or_default();
                 let builtin_id =
-                    match_builtin_profile("", &display_name, "", primary_lang).map(|p| p.id);
+                    match_builtin_profile("", &display_name, &dll_name, primary_lang).map(|p| p.id);
 
                 ResolvedImeIdentity {
                     key,
@@ -508,7 +517,7 @@ impl ImeDetector {
                     clsid: String::new(),
                     profile_guid: String::new(),
                     display_name,
-                    dll_name: String::new(),
+                    dll_name,
                     builtin_id,
                 }
             }
@@ -596,12 +605,11 @@ impl ImeDetector {
         conv_opt: Option<usize>,
         rule_cfg: &ImeRuleConfig,
     ) -> (Option<InputStatus>, ImeMatchSource) {
-        // Distinguish real `(0, 0)` from cross-process timeout / UIPI failure `(None, None)`!
-        if open_opt.is_none() && conv_opt.is_none() {
+        // Require BOTH open status and conversion mode so a partial 40ms timeout never coerces
+        // `None` to `0` (which would falsely flash English and poison adaptive learning).
+        let (Some(open), Some(conv)) = (open_opt, conv_opt) else {
             return (None, ImeMatchSource::QueryFailed);
-        }
-        let open = open_opt.unwrap_or(0);
-        let conv = conv_opt.unwrap_or(0);
+        };
 
         match primary_lang {
             0x11 => (
@@ -675,6 +683,11 @@ impl ImeDetector {
         }
 
         // 3. TSF Built-in IME Feature Table -> Per-Profile Adaptive Differential Fallback
+        if self.profile_adaptations.len() >= 64
+            && !self.profile_adaptations.contains_key(&identity.key)
+        {
+            self.profile_adaptations.clear();
+        }
         let entry = self
             .profile_adaptations
             .entry(identity.key.clone())
@@ -910,10 +923,50 @@ mod tests {
         let (st_en, _) = det.evaluate_cjk(200, 0x04, &shouxin, Some(1), Some(1024), &cfg);
         assert_eq!(st_en, Some(InputStatus::ChineseAscii));
 
-        // Cross-process timeout / UIPI failure (None, None) must NOT fake ChineseAscii!
+        // Cross-process timeout / UIPI failure (including partial timeouts) must NOT fake ChineseAscii
+        // or poison profile adaptations!
         let (st_fail, src_fail) = det.evaluate_cjk(200, 0x04, &shouxin, None, None, &cfg);
         assert_eq!(st_fail, None);
         assert_eq!(src_fail, ImeMatchSource::QueryFailed);
+
+        let (st_partial_a, src_partial_a) =
+            det.evaluate_cjk(200, 0x04, &shouxin, Some(1), None, &cfg);
+        assert_eq!(st_partial_a, None);
+        assert_eq!(src_partial_a, ImeMatchSource::QueryFailed);
+
+        let (st_partial_b, src_partial_b) =
+            det.evaluate_cjk(200, 0x04, &shouxin, None, Some(1025), &cfg);
+        assert_eq!(st_partial_b, None);
+        assert_eq!(src_partial_b, ImeMatchSource::QueryFailed);
+    }
+
+    #[test]
+    fn punctuation_and_fullshape_toggles_do_not_pollute_open_status_first_profiles() {
+        let mut det = ImeDetector::new();
+        let cfg = ImeRuleConfig::default();
+        let wetype = fake_identity(
+            "{11111111-2222-3333-4444-555555555555}",
+            "微信输入法",
+            "wetypetsf.dll",
+            0x0804,
+        );
+
+        // WeType in CN mode: open=1, conv=0
+        let (st0, _) = det.evaluate_cjk(500, 0x04, &wetype, Some(1), Some(0), &cfg);
+        assert_eq!(st0, Some(InputStatus::ChineseNative));
+
+        // User toggles Chinese punctuation (Ctrl+., sets IME_CMODE_SYMBOL) or full-width (Shift+Space)
+        let (st1, _) = det.evaluate_cjk(500, 0x04, &wetype, Some(1), Some(IME_CMODE_SYMBOL), &cfg);
+        assert_eq!(st1, Some(InputStatus::ChineseAscii)); // conv!=0 & !NATIVE falls back if undecided, wait -> check no poisoning:
+
+        // Returning to open=1, conv=0 MUST STILL decode as ChineseNative (not poisoned to ConversionNative!)
+        let (st2, _) = det.evaluate_cjk(500, 0x04, &wetype, Some(1), Some(0), &cfg);
+        assert_eq!(st2, Some(InputStatus::ChineseNative));
+
+        let (st3, _) = det.evaluate_cjk(500, 0x04, &wetype, Some(1), Some(IME_CMODE_FULLSHAPE), &cfg);
+        let _ = st3;
+        let (st4, _) = det.evaluate_cjk(500, 0x04, &wetype, Some(1), Some(0), &cfg);
+        assert_eq!(st4, Some(InputStatus::ChineseNative));
     }
 
     #[test]

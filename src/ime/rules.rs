@@ -1,6 +1,6 @@
 use super::{
     IME_CMODE_FULLSHAPE, IME_CMODE_KATAKANA, IME_CMODE_NATIVE, IME_CMODE_NOCONVERSION,
-    IME_CMODE_ROMAN, IME_CMODE_SYMBOL, ResolvedImeIdentity,
+    IME_CMODE_ROMAN, IME_CMODE_SYMBOL, ResolvedImeIdentity, tsf::format_hkl_u32,
 };
 
 /// Validates a custom code rule expression (`""`, `"odd"`, `"even"`, `"1/1025"`, `"&1"`, `"!&0x100"`).
@@ -87,11 +87,12 @@ pub fn match_ime_filter(identity: &ResolvedImeIdentity, filter: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
+    let hkl32 = format_hkl_u32(identity.hkl).to_ascii_lowercase();
     if identity.display_name.to_ascii_lowercase().contains(&needle)
         || identity.clsid.to_ascii_lowercase().contains(&needle)
         || identity.profile_guid.to_ascii_lowercase().contains(&needle)
         || identity.dll_name.to_ascii_lowercase().contains(&needle)
-        || format!("0x{:08x}", identity.hkl).contains(&needle)
+        || hkl32.contains(&needle)
     {
         return true;
     }
@@ -160,5 +161,55 @@ fn parse_usize_literal(s: &str) -> Option<usize> {
         usize::from_str_radix(hex, 16).ok()
     } else {
         s.parse::<usize>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ime::ImeIdentityKey;
+
+    #[test]
+    fn match_ime_filter_matches_sign_extended_64bit_hkl_and_profile_fields() {
+        let sign_extended_hkl = 0xFFFF_FFFF_E020_0804u64 as usize;
+        let id = ResolvedImeIdentity {
+            key: ImeIdentityKey::Hkl(sign_extended_hkl),
+            is_tsf: false,
+            lang_id: 0x0804,
+            hkl: sign_extended_hkl,
+            clsid: String::new(),
+            profile_guid: String::new(),
+            display_name: "经典五笔".into(),
+            dll_name: "wb86.ime".into(),
+            builtin_id: None,
+        };
+        assert!(match_ime_filter(&id, "0xe0200804"));
+        assert!(match_ime_filter(&id, "E0200804"));
+        assert!(match_ime_filter(&id, "wb86"));
+        assert!(match_ime_filter(&id, "五笔"));
+        assert!(!match_ime_filter(&id, "sogou"));
+    }
+
+    #[test]
+    fn code_rule_validation_description_and_conv_flag_formatting() {
+        assert!(validate_code_rule("").is_ok());
+        assert!(validate_code_rule("奇数").is_ok());
+        assert!(validate_code_rule("偶数").is_ok());
+        assert!(validate_code_rule("!&0x100").is_ok());
+        assert!(validate_code_rule("///").is_err());
+        assert!(validate_code_rule("&zzz").is_err());
+
+        assert_eq!(describe_code_rule(""), "不限制");
+        assert_eq!(describe_code_rule("odd"), "奇数");
+        assert_eq!(describe_code_rule("even"), "偶数");
+        assert_eq!(describe_code_rule("1/1025"), "1/1025");
+
+        assert_eq!(format_conv_flags(0), "ALPHANUMERIC");
+        assert_eq!(
+            format_conv_flags(IME_CMODE_NATIVE | IME_CMODE_SYMBOL),
+            "NATIVE | SYMBOL"
+        );
+        assert_eq!(lang_id_short_tag(0x0804), "zh-CN");
+        assert_eq!(lang_id_short_tag(0x0411), "ja-JP");
     }
 }
