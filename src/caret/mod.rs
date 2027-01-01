@@ -1,7 +1,7 @@
 mod uia;
 mod win32;
 
-use input_tip::config::AppConfig;
+use input_tip::config::{AppConfig, is_builtin_blacklisted_process};
 use input_tip::guard;
 use input_tip::ime::{
     FocusTarget, ImeDetector, ImeRuleConfig, ProcessNameCache, get_window_class,
@@ -66,9 +66,11 @@ impl WorkerGuardConfig {
         if process_name.is_empty() {
             return false;
         }
-        self.blacklist_processes
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(process_name))
+        is_builtin_blacklisted_process(process_name)
+            || self
+                .blacklist_processes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(process_name))
     }
 }
 

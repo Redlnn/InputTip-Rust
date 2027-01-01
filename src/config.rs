@@ -36,6 +36,16 @@ pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsDaemonMutex_v1");
 pub const DAEMON_EXE_NAME: &str = "input-tip.exe";
 pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
 
+/// Processes always excluded by the daemon regardless of the user's editable blacklist.
+pub const BUILTIN_BLACKLIST_PROCESSES: &[&str] = &[SETTINGS_EXE_NAME];
+
+pub fn is_builtin_blacklisted_process(process_name: &str) -> bool {
+    !process_name.is_empty()
+        && BUILTIN_BLACKLIST_PROCESSES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(process_name))
+}
+
 pub fn init_process_app_user_model_id() {
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID_W);
@@ -543,9 +553,11 @@ impl AppConfig {
         if process_name.is_empty() {
             return false;
         }
-        self.blacklist_processes
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(process_name))
+        is_builtin_blacklisted_process(process_name)
+            || self
+                .blacklist_processes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(process_name))
     }
 
     pub fn config_path() -> &'static PathBuf {
@@ -1127,5 +1139,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&bak_path).unwrap(), broken);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn builtin_blacklist_always_silences_settings_process_even_when_user_list_is_empty() {
+        let cfg = AppConfig {
+            blacklist_processes: Vec::new(),
+            ..Default::default()
+        };
+        assert!(is_builtin_blacklisted_process("input-tip-settings.exe"));
+        assert!(is_builtin_blacklisted_process("INPUT-TIP-SETTINGS.EXE"));
+        assert!(cfg.is_process_blacklisted("input-tip-settings.exe"));
+        assert!(!cfg.is_process_blacklisted("notepad.exe"));
     }
 }
