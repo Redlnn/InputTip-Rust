@@ -1,43 +1,50 @@
-use crate::config::AppConfig;
 use crate::hooks::WM_APP_WIN_FOCUS_EVENT;
-use crate::ime::{FocusTarget, ImeDetector, get_window_class, resolve_focus_target};
-use crate::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
+use crate::ime::{
+    FocusTarget, ImeDetector, ProcessNameCache, get_window_class, query_keyboard_layout_hkl,
+    resolve_focus_target,
+};
+use input_tip::config::AppConfig;
+use input_tip::guard;
+use input_tip::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::mem::size_of;
+use std::ptr::{self, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory,
-};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, SAFEARRAY,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationFocusChangedEventHandler,
     IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    TextUnit_Document, TextUnit_Line, TreeScope_Children, TreeScope_Descendants,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_ImageControlTypeId, UIA_IsPasswordPropertyId, UIA_PaneControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, TextUnit_Line, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_IsPasswordPropertyId, UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetCursorInfo,
-    GetWindowLongW, IDC_IBEAM, LoadCursorW, OBJID_CARET, PostMessageW,
+    ES_PASSWORD, ES_READONLY, EnumChildWindows, FindWindowExW, GWL_STYLE, GetWindowLongW,
+    IsWindow, OBJID_CARET, OBJID_CLIENT, PostMessageW, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SendMessageTimeoutW, WM_GETOBJECT,
 };
 use windows::core::{BOOL, BSTR, Interface, Ref, implement, w};
 
@@ -63,8 +70,9 @@ impl WorkerGuardConfig {
         if process_name.is_empty() {
             return false;
         }
-        let lower = process_name.to_ascii_lowercase();
-        self.blacklist_processes.iter().any(|p| p == &lower)
+        self.blacklist_processes
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(process_name))
     }
 }
 
@@ -81,7 +89,7 @@ pub enum ProbeRequest {
 
 #[implement(IUIAutomationFocusChangedEventHandler)]
 struct UiaFocusHandler {
-    daemon_hwnd_raw: isize,
+    daemon_hwnd_shared: Arc<AtomicIsize>,
 }
 
 impl IUIAutomationFocusChangedEventHandler_Impl for UiaFocusHandler_Impl {
@@ -89,8 +97,9 @@ impl IUIAutomationFocusChangedEventHandler_Impl for UiaFocusHandler_Impl {
         &self,
         _sender: Ref<IUIAutomationElement>,
     ) -> windows::core::Result<()> {
-        if self.daemon_hwnd_raw != 0 {
-            let dst = HWND(self.daemon_hwnd_raw as *mut c_void);
+        let raw = self.daemon_hwnd_shared.load(Ordering::Acquire);
+        if raw != 0 {
+            let dst = HWND(raw as *mut c_void);
             unsafe {
                 let _ = PostMessageW(Some(dst), WM_APP_WIN_FOCUS_EVENT, WPARAM(1), LPARAM(0));
             }
@@ -102,34 +111,70 @@ impl IUIAutomationFocusChangedEventHandler_Impl for UiaFocusHandler_Impl {
 pub struct CaretWorkerHandle {
     pub req_tx: Sender<ProbeRequest>,
     pub snap_rx: Receiver<ProbeSnapshot>,
+    daemon_hwnd_shared: Arc<AtomicIsize>,
+    worker_exited: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CaretWorkerHandle {
+    pub fn detach_hwnd(&self) {
+        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
+    }
+
+    pub fn shutdown_and_join(mut self) {
+        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
+        let _ = self.req_tx.send(ProbeRequest::Shutdown);
+        drop(self.req_tx);
+        if let Some(handle) = self.join_handle.take() {
+            // Bounded wait (up to 300ms) so a hung third-party COM RPC can never freeze daemon exit
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while !self.worker_exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if self.worker_exited.load(Ordering::Acquire) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct WorkerExitFlag(Arc<AtomicBool>);
+impl Drop for WorkerExitFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 pub fn spawn_caret_worker(
     daemon_hwnd: HWND,
     guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
+    last_raw_input_tick: Arc<AtomicU32>,
+    last_key_activity_tick: Arc<AtomicU32>,
+    caps_dirty: Arc<AtomicBool>,
     start_suspended: bool,
 ) -> CaretWorkerHandle {
     let (req_tx, req_rx) = mpsc::channel::<ProbeRequest>();
     let (snap_tx, snap_rx) = mpsc::channel::<ProbeSnapshot>();
-    let notify_hwnd_val = daemon_hwnd.0 as isize;
-    let daemon_tid = unsafe { GetCurrentThreadId() };
+    let daemon_hwnd_shared = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let hwnd_for_worker = daemon_hwnd_shared.clone();
+    let exited_for_worker = worker_exited.clone();
 
-    thread::Builder::new()
+    let join_handle = thread::Builder::new()
         .name("input-tip-mta-uia".into())
         .spawn(move || unsafe {
+            let _exit_flag = WorkerExitFlag(exited_for_worker);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
             let uia_opt: Option<IUIAutomation> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
-            let dwrite_opt: Option<IDWriteFactory> =
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok();
 
             let cache_req_opt = uia_opt.as_ref().and_then(|uia| build_cache_request(uia));
 
             // Route UIA FocusChanged through daemon's 16ms debounce timer so WinEvent + UIA coalesce into 1 probe
             let focus_handler = if uia_opt.is_some() {
                 let handler: IUIAutomationFocusChangedEventHandler = UiaFocusHandler {
-                    daemon_hwnd_raw: notify_hwnd_val,
+                    daemon_hwnd_shared: hwnd_for_worker.clone(),
                 }
                 .into();
                 Some(handler)
@@ -144,26 +189,27 @@ pub fn spawn_caret_worker(
                 let _ = uia.AddFocusChangedEventHandler(None, handler);
             }
 
-            let apply_suspend_change =
-                |new_suspended: bool, cur_suspended: &mut bool| {
-                    if new_suspended && !*cur_suspended {
-                        *cur_suspended = true;
-                        if let Some(ref uia) = uia_opt {
-                            let _ = uia.RemoveAllEventHandlers();
-                        }
-                    } else if !new_suspended && *cur_suspended {
-                        *cur_suspended = false;
-                        if let (Some(uia), Some(handler)) =
-                            (uia_opt.as_ref(), focus_handler.as_ref())
-                        {
-                            let _ = uia.AddFocusChangedEventHandler(None, handler);
-                        }
+            let apply_suspend_change = |new_suspended: bool, cur_suspended: &mut bool| {
+                if new_suspended && !*cur_suspended {
+                    *cur_suspended = true;
+                    if let Some(ref uia) = uia_opt {
+                        let _ = uia.RemoveAllEventHandlers();
                     }
-                };
+                } else if !new_suspended && *cur_suspended {
+                    *cur_suspended = false;
+                    if let (Some(uia), Some(handler)) = (uia_opt.as_ref(), focus_handler.as_ref()) {
+                        let _ = uia.AddFocusChangedEventHandler(None, handler);
+                    }
+                }
+            };
 
             let self_pid = GetCurrentProcessId();
             let mut ime_detector = ImeDetector::new();
+            let mut proc_cache = ProcessNameCache::default();
             let mut last_observed_mode: Option<(isize, InputStatus)> = None;
+            let mut last_observed_hkl: Option<(isize, usize)> = None;
+            let mut last_kvm_checked_tick: u32 = 0;
+            let mut woken_chromium_hwnds: HashSet<isize> = HashSet::new();
 
             while let Ok(first_req) = req_rx.recv() {
                 let mut active_probe: Option<ProbeRequest> = None;
@@ -173,6 +219,9 @@ pub fn spawn_caret_worker(
                         apply_suspend_change(s, &mut is_suspended);
                         if s {
                             last_observed_mode = None;
+                            last_observed_hkl = None;
+                            proc_cache.invalidate();
+                            ime_detector.invalidate_caps_cache();
                         }
                     }
                     other => active_probe = Some(other),
@@ -182,9 +231,12 @@ pub fn spawn_caret_worker(
                 while let Ok(next) = req_rx.try_recv() {
                     match next {
                         ProbeRequest::Shutdown => {
-                            if let Some(ref uia) = uia_opt {
+                            if !is_suspended
+                                && let Some(ref uia) = uia_opt
+                            {
                                 let _ = uia.RemoveAllEventHandlers();
                             }
+                            CoUninitialize();
                             return;
                         }
                         ProbeRequest::SetSuspended(s) => {
@@ -192,6 +244,9 @@ pub fn spawn_caret_worker(
                             if s {
                                 active_probe = None;
                                 last_observed_mode = None;
+                                last_observed_hkl = None;
+                                proc_cache.invalidate();
+                                ime_detector.invalidate_caps_cache();
                             }
                         }
                         ProbeRequest::Preview(st) => {
@@ -205,9 +260,9 @@ pub fn spawn_caret_worker(
                         ProbeRequest::ModeProbe => {
                             if matches!(
                                 active_probe,
-                                None
-                                    | Some(ProbeRequest::LightweightModeSync)
-                                    | Some(ProbeRequest::CaretFollow)
+                                None | Some(
+                                    ProbeRequest::LightweightModeSync | ProbeRequest::CaretFollow
+                                )
                             ) {
                                 active_probe = Some(ProbeRequest::ModeProbe);
                             }
@@ -235,16 +290,17 @@ pub fn spawn_caret_worker(
                     continue;
                 }
 
-                // Zero-hook software-KVM (Deskflow/Synergy/OSK) & taskbar IME click detector:
-                // checks ONLY CapsLock + IME status (~5µs, zero UIA COM calls) and promotes to full
-                // ModeProbe ONLY when the focused HWND's InputStatus actually changed!
                 if matches!(req, ProbeRequest::LightweightModeSync) {
                     if check_lightweight_mode_changed(
                         self_pid,
-                        daemon_tid,
                         &guard_cfg,
+                        &last_raw_input_tick,
+                        &last_key_activity_tick,
                         &mut ime_detector,
+                        &mut proc_cache,
                         last_observed_mode,
+                        last_observed_hkl,
+                        &mut last_kvm_checked_tick,
                     ) {
                         req = ProbeRequest::ModeProbe;
                     } else {
@@ -262,38 +318,58 @@ pub fn spawn_caret_worker(
                     | ProbeRequest::Shutdown => continue,
                 };
 
+                let cached_status = last_observed_mode.map(|(_, s)| s);
+                let force_caps = caps_dirty.swap(false, Ordering::AcqRel);
                 if let Some(mut snap) = execute_probe(
                     trigger,
                     self_pid,
-                    daemon_tid,
                     &guard_cfg,
                     uia_opt.as_ref(),
                     cache_req_opt.as_ref(),
-                    dwrite_opt.as_ref(),
                     &mut ime_detector,
+                    &mut proc_cache,
+                    cached_status,
+                    force_caps,
+                    &mut woken_chromium_hwnds,
                 ) {
                     if snap.is_editable && snap.focus_hwnd != 0 {
-                        last_observed_mode = Some((snap.focus_hwnd, snap.status));
-                    } else {
+                        if trigger != TriggerKind::CaretFollow {
+                            last_observed_mode = Some((snap.focus_hwnd, snap.status));
+                            let hkl =
+                                query_keyboard_layout_hkl(HWND(snap.focus_hwnd as *mut c_void));
+                            last_observed_hkl = Some((snap.focus_hwnd, hkl));
+                        }
+                    } else if trigger != TriggerKind::CaretFollow {
                         last_observed_mode = None;
+                        last_observed_hkl = None;
                     }
                     if let Some(st) = forced_status {
                         snap.status = st;
                     }
-                    if snap_tx.send(snap).is_ok() {
-                        let dst = HWND(notify_hwnd_val as *mut c_void);
+                    let notify_raw = hwnd_for_worker.load(Ordering::Acquire);
+                    if notify_raw != 0 && snap_tx.send(snap).is_ok() {
+                        let dst = HWND(notify_raw as *mut c_void);
                         let _ = PostMessageW(Some(dst), WM_APP_SNAPSHOT_READY, WPARAM(0), LPARAM(0));
                     }
                 }
             }
 
-            if let Some(ref uia) = uia_opt {
+            if !is_suspended
+                && let Some(ref uia) = uia_opt
+            {
                 let _ = uia.RemoveAllEventHandlers();
             }
+            CoUninitialize();
         })
         .expect("spawn MTA caret worker");
 
-    CaretWorkerHandle { req_tx, snap_rx }
+    CaretWorkerHandle {
+        req_tx,
+        snap_rx,
+        daemon_hwnd_shared,
+        worker_exited,
+        join_handle: Some(join_handle),
+    }
 }
 
 unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
@@ -307,25 +383,70 @@ unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheR
         let _ = req.AddProperty(UIA_AutomationIdPropertyId);
         let _ = req.AddPattern(UIA_TextPattern2Id);
         let _ = req.AddPattern(UIA_TextPatternId);
+        let _ = req.AddPattern(UIA_TextEditPatternId);
         let _ = req.AddPattern(UIA_ValuePatternId);
         Some(req)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_lightweight_mode_changed(
     self_pid: u32,
-    daemon_tid: u32,
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
+    last_raw_input_tick: &AtomicU32,
+    last_key_activity_tick: &AtomicU32,
     ime_detector: &mut ImeDetector,
+    proc_cache: &mut ProcessNameCache,
     last_observed: Option<(isize, InputStatus)>,
+    last_observed_hkl: Option<(isize, usize)>,
+    last_kvm_checked_tick: &mut u32,
 ) -> bool {
-    let Some((prev_hwnd, prev_status)) = last_observed else {
+    let Some((prev_hwnd_raw, prev_status)) = last_observed else {
         return false;
     };
-    let Some(target) = resolve_focus_target() else {
+    let prev_hwnd = HWND(prev_hwnd_raw as *mut c_void);
+
+    // 1. Short-circuit with pure read-only kernel checks BEFORE calling resolve_focus_target()
+    // (avoids OpenProcess, RwLock, fullscreen, and mouse-lock syscalls on 99.9% of 500ms ticks!).
+    let hkl_changed = if let Some((hkl_hwnd, prev_hkl)) = last_observed_hkl
+        && hkl_hwnd == prev_hwnd_raw
+    {
+        let cur_hkl = query_keyboard_layout_hkl(prev_hwnd);
+        cur_hkl != 0 && cur_hkl != prev_hkl
+    } else {
+        false
+    };
+
+    let mut kvm_tick_to_record: Option<u32> = None;
+    if !hkl_changed {
+        let now_tick = unsafe { GetTickCount() };
+        let key_tick = last_key_activity_tick.load(Ordering::Relaxed);
+        if key_tick != 0 && now_tick.wrapping_sub(key_tick) < 1000 {
+            return false;
+        }
+
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if !unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
+            return false;
+        }
+
+        let raw_tick = last_raw_input_tick.load(Ordering::Relaxed);
+        let synth_ahead_ms = lii.dwTime.wrapping_sub(raw_tick) as i32;
+        let idle_since_input = now_tick.wrapping_sub(lii.dwTime);
+        if synth_ahead_ms <= 80 || lii.dwTime == *last_kvm_checked_tick || idle_since_input < 200 {
+            return false;
+        }
+        kvm_tick_to_record = Some(lii.dwTime);
+    }
+
+    // Only verify foreground target & game guards when HKL changed or synthetic KVM input settled
+    let Some(target) = resolve_focus_target(proc_cache) else {
         return false;
     };
-    if target.pid == self_pid || (target.focus_hwnd.0 as isize) != prev_hwnd {
+    if target.pid == self_pid || (target.focus_hwnd.0 as isize) != prev_hwnd_raw {
         return false;
     }
     let fg_class = get_window_class(target.fg_hwnd);
@@ -333,30 +454,41 @@ fn check_lightweight_mode_changed(
         if g.is_blacklisted(&target.process_name) {
             return false;
         }
-        if g.pause_on_fullscreen && crate::guard::is_window_fullscreen(target.fg_hwnd, &fg_class) {
+        if g.pause_on_fullscreen && guard::is_window_fullscreen(target.fg_hwnd, &fg_class) {
             return false;
         }
         if g.pause_on_mouse_lock
-            && crate::guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
+            && guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
         {
             return false;
         }
     }
-    let now_status = ime_detector.detect(target.focus_hwnd, daemon_tid);
+
+    if hkl_changed {
+        return true;
+    }
+
+    if let Some(tick) = kvm_tick_to_record {
+        *last_kvm_checked_tick = tick;
+    }
+    let now_status = ime_detector.detect(target.focus_hwnd, true);
     now_status != prev_status
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn execute_probe(
     trigger: TriggerKind,
     self_pid: u32,
-    daemon_tid: u32,
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
     uia_opt: Option<&IUIAutomation>,
     cache_req_opt: Option<&IUIAutomationCacheRequest>,
-    dwrite_opt: Option<&IDWriteFactory>,
     ime_detector: &mut ImeDetector,
+    proc_cache: &mut ProcessNameCache,
+    cached_status: Option<InputStatus>,
+    force_caps_refresh: bool,
+    woken_chromium_hwnds: &mut HashSet<isize>,
 ) -> Option<ProbeSnapshot> {
-    let Some(target) = resolve_focus_target() else {
+    let Some(target) = resolve_focus_target(proc_cache) else {
         return Some(ProbeSnapshot {
             trigger,
             fg_hwnd: 0,
@@ -367,8 +499,9 @@ unsafe fn execute_probe(
             is_editable: false,
             is_password: false,
             terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
             caret_rect: None,
-            status: crate::state_machine::InputStatus::EnglishLayout,
+            status: InputStatus::EnglishLayout,
         });
     };
 
@@ -376,22 +509,19 @@ unsafe fn execute_probe(
         return None;
     }
 
+    let fg_class = get_window_class(target.fg_hwnd);
+
     // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
     if trigger != TriggerKind::Preview {
-        let fg_class = get_window_class(target.fg_hwnd);
         let bypass_reason = if let Ok(g) = guard_cfg.read() {
             if g.is_blacklisted(&target.process_name) {
                 Some("blacklist")
             } else if g.pause_on_fullscreen
-                && crate::guard::is_window_fullscreen(target.fg_hwnd, &fg_class)
+                && guard::is_window_fullscreen(target.fg_hwnd, &fg_class)
             {
                 Some("fullscreen")
             } else if g.pause_on_mouse_lock
-                && crate::guard::is_mouse_captured_or_locked(
-                    target.fg_hwnd,
-                    &fg_class,
-                    &target.gti,
-                )
+                && guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
             {
                 Some("mouse_lock")
             } else {
@@ -423,13 +553,19 @@ unsafe fn execute_probe(
                 is_editable: false,
                 is_password: false,
                 terminal_awaiting_prompt: false,
+                retry_a11y_probe: false,
                 caret_rect: None,
                 status: InputStatus::EnglishLayout,
             });
         }
     }
 
-    let status = ime_detector.detect(target.focus_hwnd, daemon_tid);
+    // CaretFollow only needs the caret geometry; never send cross-process WM_IME_CONTROL during CaretFollow!
+    let status = if trigger == TriggerKind::CaretFollow {
+        cached_status.unwrap_or(InputStatus::EnglishLayout)
+    } else {
+        ime_detector.detect(target.focus_hwnd, force_caps_refresh)
+    };
 
     // Stage 1: Fast Win32 GetGUIThreadInfo system caret
     let raw_gui_caret = extract_gui_caret(&target);
@@ -440,6 +576,55 @@ unsafe fn execute_probe(
     let win32_password = is_edit_like_hwnd && (wnd_style & (ES_PASSWORD as u32)) != 0;
     let win32_readonly = is_edit_like_hwnd && (wnd_style & (ES_READONLY as u32)) != 0;
 
+    // Fast-path for dedicated Win32 single-control editors (WinUI Notepad `RichEditD2DPT`,
+    // classic `Edit`, `RichEdit20W`/`RICHEDIT50W`, `Scintilla`): when GetGUIThreadInfo already
+    // gives the exact caret, skip cross-process UIA COM RPCs completely so we never contend with
+    // `RichEditD2DPT`'s Direct2D UI thread or caret blink state!
+    let is_native_single_control_edit = win32_class.eq_ignore_ascii_case("Edit")
+        || win32_class.starts_with("RichEdit")
+        || win32_class.eq_ignore_ascii_case("Scintilla");
+    if is_native_single_control_edit && raw_gui_caret.is_some() {
+        let is_editable = !win32_readonly;
+        if crate::logger::is_enabled() {
+            crate::logger::log_event(
+                "probe",
+                &format!(
+                    "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} fast_gui edit={} pwd={} rect={:?} status={:?}",
+                    trigger,
+                    target.process_name,
+                    win32_class,
+                    target.focus_hwnd.0 as usize,
+                    is_editable,
+                    win32_password,
+                    raw_gui_caret,
+                    status
+                ),
+            );
+        }
+        return Some(ProbeSnapshot {
+            trigger,
+            fg_hwnd: target.fg_hwnd.0 as isize,
+            focus_hwnd: target.focus_hwnd.0 as isize,
+            element_hash: 0,
+            element_bounds: None,
+            process_name: target.process_name,
+            is_editable,
+            is_password: win32_password,
+            terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
+            caret_rect: raw_gui_caret,
+            status,
+        });
+    }
+
+    let is_chromium_host =
+        win32_class == "Chrome_WidgetWin_1" || fg_class == "Chrome_WidgetWin_1";
+    let chromium_render_hwnd = if is_chromium_host {
+        find_chromium_render_hwnd(target.fg_hwnd)
+    } else {
+        None
+    };
+
     // Stage 2 & 3: UI Automation FocusedElement + TextPattern2 / TextPattern / WpfCaret
     let mut uia_succeeded = false;
     let mut uia_editable = false;
@@ -448,9 +633,8 @@ unsafe fn execute_probe(
     let mut element_hash: u64 = 0;
     let mut uia_caret: Option<ScreenRect> = None;
     let mut el_bounds_opt: Option<ScreenRect> = None;
-    let mut compact_edit_box: Option<ScreenRect> = None;
     let mut terminal_awaiting_prompt = false;
-    let mut gpui_canvas_editable = false;
+    let mut msaa_tried_focus_and_render = false;
 
     if let (Some(uia), Some(cache_req)) = (uia_opt, cache_req_opt) {
         unsafe {
@@ -495,6 +679,9 @@ unsafe fn execute_probe(
                 let has_value_pattern = el
                     .GetCachedPatternAs::<windows::core::IUnknown>(UIA_ValuePatternId)
                     .is_ok();
+                let has_text_edit_pattern = el
+                    .GetCachedPatternAs::<windows::core::IUnknown>(UIA_TextEditPatternId)
+                    .is_ok();
                 if has_value_pattern {
                     uia_readonly = el
                         .GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId)
@@ -532,51 +719,63 @@ unsafe fn execute_probe(
                         }
                     }
 
-                    // Fast MSAA caret check (within element bounds) BEFORE multi-RPC TextPattern1 GetSelection
-                    if valid_gui_in_el.is_none()
-                        && uia_caret.is_none()
-                        && let Some(mc) = extract_msaa_caret(target.focus_hwnd).filter(|mc| {
+                    // Fast MSAA caret check (including Chrome_RenderWidgetHostHWND for Electron/NTQQ)
+                    // BEFORE multi-RPC TextPattern1 GetSelection
+                    let mut msaa_render_caret: Option<ScreenRect> = None;
+                    if valid_gui_in_el.is_none() && uia_caret.is_none() {
+                        msaa_tried_focus_and_render = true;
+                        let candidate = extract_msaa_caret(target.focus_hwnd).or_else(|| {
+                            chromium_render_hwnd.and_then(|rh| {
+                                let mc = extract_msaa_caret(rh);
+                                if mc.is_some() {
+                                    msaa_render_caret = mc;
+                                }
+                                mc
+                            })
+                        });
+                        if let Some(mc) = candidate.filter(|mc| {
                             el_bounds_opt
                                 .map(|eb| rect_within_bounds(*mc, eb, 16))
                                 .unwrap_or(true)
-                        })
-                    {
-                        uia_caret = Some(mc);
+                        }) {
+                            uia_caret = Some(mc);
+                        }
                     }
 
                     // Fallback to TextPattern::GetSelection when GUI, TextPattern2, and MSAA all missed
-                    let has_text_pattern = if valid_gui_in_el.is_none() && uia_caret.is_none() {
-                        if let Ok(tp) =
+                    if valid_gui_in_el.is_none()
+                        && uia_caret.is_none()
+                        && let Ok(tp) =
                             el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                        {
-                            if let Ok(sel) = tp.GetSelection()
-                                && let Ok(len) = sel.Length()
-                                && len > 0
-                                && let Ok(range) = sel.GetElement(len - 1)
-                            {
-                                let _ = range.MoveEndpointByRange(
-                                    TextPatternRangeEndpoint_Start,
-                                    &range,
-                                    TextPatternRangeEndpoint_End,
-                                );
-                                uia_caret = extract_range_rect(&range, el_bounds_opt);
-                                if active_caret_range.is_none() {
-                                    active_caret_range = Some(range);
-                                }
-                            }
-                            true
-                        } else {
-                            false
+                        && let Ok(sel) = tp.GetSelection()
+                        && let Ok(len) = sel.Length()
+                        && len > 0
+                        && let Ok(range) = sel.GetElement(len - 1)
+                    {
+                        let _ = range.MoveEndpointByRange(
+                            TextPatternRangeEndpoint_Start,
+                            &range,
+                            TextPatternRangeEndpoint_End,
+                        );
+                        uia_caret = extract_range_rect(&range, el_bounds_opt);
+                        if active_caret_range.is_none() {
+                            active_caret_range = Some(range);
                         }
-                    } else {
-                        el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                            .is_ok()
-                    };
+                    }
 
                     let is_edit_ctrl = ctrl_type == UIA_EditControlTypeId;
-                    let is_writable_combo_or_doc = (ctrl_type == UIA_ComboBoxControlTypeId
-                        || ctrl_type == UIA_DocumentControlTypeId)
-                        && (has_value_pattern || tp2_active);
+                    let is_root_web_area = auto_id == "RootWebArea";
+                    let is_writable_combo_or_doc = if is_root_web_area {
+                        // A read-only browser page RootWebArea exposes a URL ValuePattern;
+                        // only treat RootWebArea as editable when an active caret/TextEdit pattern exists.
+                        tp2_active || has_text_edit_pattern || msaa_render_caret.is_some()
+                    } else {
+                        (ctrl_type == UIA_ComboBoxControlTypeId
+                            || ctrl_type == UIA_DocumentControlTypeId
+                            || ctrl_type == UIA_GroupControlTypeId
+                            || ctrl_type == UIA_CustomControlTypeId)
+                            && (has_value_pattern || tp2_active || has_text_edit_pattern)
+                    };
                     let is_terminal_cls = matches!(
                         uia_cls.as_str(),
                         "TermControl" | "WpTermControl" | "ConsoleWindowClass"
@@ -615,44 +814,12 @@ unsafe fn execute_probe(
                         uia_caret = wpf_caret;
                     }
 
-                    // GPUI ("Zed::Window") pure GPU canvas editors/terminals that don't expose AccessKit Edit nodes:
-                    // treat as editable when cursor is I-beam or root/pane/custom canvas is focused (excluding titlebar buttons).
-                    if win32_class == "Zed::Window"
-                        && ctrl_type != UIA_ButtonControlTypeId
-                        && (ctrl_type == UIA_WindowControlTypeId
-                            || ctrl_type == UIA_PaneControlTypeId
-                            || ctrl_type == UIA_CustomControlTypeId
-                            || ctrl_type == UIA_DocumentControlTypeId)
-                        && is_cursor_ibeam_or_hidden()
-                    {
-                        gpui_canvas_editable = true;
-                    }
-
                     uia_editable = is_edit_ctrl
                         || tp2_active
+                        || has_text_edit_pattern
                         || is_writable_combo_or_doc
                         || is_terminal_cls
-                        || wpf_caret.is_some()
-                        || gpui_canvas_editable
-                        || (ctrl_type == UIA_EditControlTypeId && has_text_pattern);
-
-                    // Custom GPU single-line inputs (e.g. GPUI AccessKit Role::TextInput without character_positions):
-                    // estimate caret X from the prefix text before the caret measured via DirectWrite!
-                    if is_edit_ctrl
-                        && valid_gui_in_el.is_none()
-                        && uia_caret.is_none()
-                        && let Some(br) = el_bounds_opt
-                    {
-                        compact_edit_box = estimate_custom_edit_caret(
-                            uia,
-                            &el,
-                            br,
-                            &win32_class,
-                            active_caret_range.as_ref(),
-                            has_value_pattern,
-                            dwrite_opt,
-                        );
-                    }
+                        || wpf_caret.is_some();
                 }
             }
         }
@@ -667,9 +834,16 @@ unsafe fn execute_probe(
         }
     });
 
-    // Stage 4: MSAA AccessibleObjectFromWindow(OBJID_CARET), also validated against FocusedElement bounds
+    // Stage 4: MSAA AccessibleObjectFromWindow(OBJID_CARET), skipping focus/render HWNDs
+    // already queried inside Stage 2 to avoid duplicate cross-process COM RPCs.
     let msaa_caret = if gui_caret.is_none() && uia_caret.is_none() {
-        extract_msaa_caret(target.focus_hwnd)
+        let initial = if msaa_tried_focus_and_render {
+            None
+        } else {
+            extract_msaa_caret(target.focus_hwnd)
+                .or_else(|| chromium_render_hwnd.and_then(extract_msaa_caret))
+        };
+        initial
             .or_else(|| {
                 if target.focus_hwnd != target.fg_hwnd {
                     extract_msaa_caret(target.fg_hwnd)
@@ -688,20 +862,17 @@ unsafe fn execute_probe(
         None
     };
 
-    // Prefer UIA caret on modern UWP/WinUI/WPF windows, otherwise GUI -> UIA -> MSAA -> compact input box
+    // Prefer UIA caret on modern UWP/WinUI/WPF windows, otherwise GUI -> UIA -> MSAA
     let prefer_uia = win32_class.starts_with("Windows.UI.")
         || win32_class.starts_with("Microsoft.UI.")
         || win32_class.starts_with("HwndWrapper[");
     let caret_rect = if prefer_uia {
-        uia_caret.or(gui_caret).or(msaa_caret).or(compact_edit_box)
+        uia_caret.or(gui_caret).or(msaa_caret)
     } else {
-        gui_caret.or(uia_caret).or(msaa_caret).or(compact_edit_box)
+        gui_caret.or(uia_caret).or(msaa_caret)
     };
 
-    let is_win32_edit = win32_class.eq_ignore_ascii_case("Edit")
-        || win32_class.starts_with("RichEdit")
-        || win32_class.eq_ignore_ascii_case("Scintilla")
-        || is_edit_like_hwnd;
+    let is_win32_edit = is_native_single_control_edit || is_edit_like_hwnd;
 
     let is_shared_wpf_hwnd = win32_class.starts_with("HwndWrapper[");
     let any_readonly = win32_readonly || uia_readonly;
@@ -713,6 +884,35 @@ unsafe fn execute_probe(
         };
     let is_password = win32_password || uia_password;
 
+    // Electron / Chromium (e.g. NTQQ `QQ.exe`) keeps AXMode::kNone until `Chrome_RenderWidgetHostHWND`
+    // receives WM_GETOBJECT(OBJID_CLIENT) / AccessibleObjectFromWindow(OBJID_CLIENT).
+    // Wake it once per render HWND and request a single 180ms follow-up probe!
+    let mut retry_a11y_probe = false;
+    if is_chromium_host
+        && (!is_editable || caret_rect.is_none())
+        && trigger != TriggerKind::CaretFollow
+        && let Some(render_hwnd) = chromium_render_hwnd
+    {
+        if woken_chromium_hwnds.len() > 64 {
+            woken_chromium_hwnds.retain(|&raw| unsafe {
+                IsWindow(Some(HWND(raw as *mut c_void))).as_bool()
+            });
+        }
+        if woken_chromium_hwnds.insert(render_hwnd.0 as isize) {
+            wake_chromium_accessibility(render_hwnd);
+            retry_a11y_probe = true;
+            if crate::logger::is_enabled() {
+                crate::logger::log_event(
+                    "chromium_a11y",
+                    &format!(
+                        "woke proc='{}' render_hwnd=0x{:X}",
+                        target.process_name, render_hwnd.0 as usize
+                    ),
+                );
+            }
+        }
+    }
+
     if crate::logger::is_enabled() {
         let src = if prefer_uia && uia_caret.is_some() {
             "UIA"
@@ -722,15 +922,13 @@ unsafe fn execute_probe(
             "UIA"
         } else if msaa_caret.is_some() {
             "MSAA"
-        } else if compact_edit_box.is_some() {
-            "BOX"
         } else {
             "NONE"
         };
         crate::logger::log_event(
             "probe",
             &format!(
-                "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} hash=0x{:X} edit={} pwd={} src={} rect={:?} status={:?}",
+                "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} hash=0x{:X} edit={} pwd={} retry={} src={} rect={:?} status={:?}",
                 trigger,
                 target.process_name,
                 win32_class,
@@ -738,6 +936,7 @@ unsafe fn execute_probe(
                 element_hash,
                 is_editable,
                 is_password,
+                retry_a11y_probe,
                 src,
                 caret_rect,
                 status
@@ -755,9 +954,74 @@ unsafe fn execute_probe(
         is_editable,
         is_password,
         terminal_awaiting_prompt,
+        retry_a11y_probe,
         caret_rect,
         status,
     })
+}
+
+fn find_chromium_render_hwnd(top_hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        if let Ok(child) = FindWindowExW(
+            Some(top_hwnd),
+            None,
+            w!("Chrome_RenderWidgetHostHWND"),
+            None,
+        ) && !child.is_invalid()
+            && !child.0.is_null()
+        {
+            return Some(child);
+        }
+
+        // Fallback: walk descendant child windows in case Electron nests Chrome_RenderWidgetHostHWND
+        let mut found: isize = 0;
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if get_window_class(hwnd) == "Chrome_RenderWidgetHostHWND" {
+                unsafe {
+                    *(lparam.0 as *mut isize) = hwnd.0 as isize;
+                }
+                return BOOL(0); // stop enumeration
+            }
+            BOOL(1)
+        }
+        let _ = EnumChildWindows(
+            Some(top_hwnd),
+            Some(enum_cb),
+            LPARAM(&mut found as *mut isize as isize),
+        );
+        if found != 0 {
+            Some(HWND(found as *mut c_void))
+        } else {
+            None
+        }
+    }
+}
+
+fn wake_chromium_accessibility(render_hwnd: HWND) {
+    unsafe {
+        let mut res: usize = 0;
+        let _ = SendMessageTimeoutW(
+            render_hwnd,
+            WM_GETOBJECT,
+            WPARAM(0),
+            LPARAM(OBJID_CLIENT.0 as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            60,
+            Some(&mut res),
+        );
+        let mut raw: *mut c_void = null_mut();
+        if AccessibleObjectFromWindow(
+            render_hwnd,
+            OBJID_CLIENT.0 as u32,
+            &IAccessible::IID,
+            &mut raw,
+        )
+        .is_ok()
+            && !raw.is_null()
+        {
+            let _acc = IAccessible::from_raw(raw);
+        }
+    }
 }
 
 fn rect_within_bounds(caret: ScreenRect, bounds: ScreenRect, margin: i32) -> bool {
@@ -870,18 +1134,22 @@ unsafe fn safearray_first_rect(
         return None;
     }
     unsafe {
+        let mut out = None;
+        let valid_layout = (*psa).cDims == 1 && (*psa).cbElements as usize == size_of::<f64>();
         let lbound = SafeArrayGetLBound(psa, 1).unwrap_or(0);
         let ubound = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
-        let count = ubound - lbound + 1;
-        let mut out = None;
-        if count >= 4 {
+        let count = ubound
+            .checked_sub(lbound)
+            .and_then(|d| d.checked_add(1))
+            .unwrap_or(0);
+        if valid_layout && count >= 4 {
             let mut data_ptr: *mut c_void = null_mut();
             if SafeArrayAccessData(psa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
-                let slice = std::slice::from_raw_parts(data_ptr as *const f64, count as usize);
-                let x = slice[0];
-                let y = slice[1];
-                let w = slice[2];
-                let h = slice[3];
+                let ptr_f64 = data_ptr as *const f64;
+                let x = ptr::read_unaligned(ptr_f64);
+                let y = ptr::read_unaligned(ptr_f64.add(1));
+                let w = ptr::read_unaligned(ptr_f64.add(2));
+                let h = ptr::read_unaligned(ptr_f64.add(3));
                 let aspect_ok = max_aspect_ratio.map(|m| w <= h * m).unwrap_or(true);
                 let width_ok = max_abs_width.map(|mw| w < mw).unwrap_or(true);
                 if x.is_finite()
@@ -930,143 +1198,6 @@ unsafe fn is_line_before_caret_empty(caret_range: &IUIAutomationTextRange) -> Op
         let s = String::from_utf16_lossy(&bstr);
         Some(s.is_empty() || s.ends_with('\n') || s.ends_with('\r'))
     }
-}
-
-fn is_cursor_ibeam_or_hidden() -> bool {
-    unsafe {
-        let mut ci = CURSORINFO {
-            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetCursorInfo(&mut ci).is_ok() {
-            if (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
-                return true;
-            }
-            if let Ok(ibeam) = LoadCursorW(None, IDC_IBEAM) {
-                return ci.hCursor == ibeam;
-            }
-        }
-        false
-    }
-}
-
-unsafe fn estimate_custom_edit_caret(
-    uia: &IUIAutomation,
-    el: &IUIAutomationElement,
-    br: ScreenRect,
-    win32_class: &str,
-    active_caret_range: Option<&IUIAutomationTextRange>,
-    has_value_pattern: bool,
-    dwrite_opt: Option<&IDWriteFactory>,
-) -> Option<ScreenRect> {
-    let bw = br.right - br.left;
-    let bh = br.bottom - br.top;
-    if !(20..=2600).contains(&bw) || !(14..=76).contains(&bh) {
-        return None;
-    }
-
-    // 1. Obtain prefix text before caret (or full single-line text value)
-    let prefix = unsafe {
-        let from_range = active_caret_range.and_then(|rng| {
-            let cloned = rng.Clone().ok()?;
-            let _ = cloned.MoveEndpointByUnit(
-                TextPatternRangeEndpoint_Start,
-                TextUnit_Document,
-                -1000,
-            );
-            let raw = cloned.GetText(512).ok()?;
-            let s = String::from_utf16_lossy(&raw);
-            let last_line = s.rsplit(['\n', '\r']).next().unwrap_or(&s);
-            Some(last_line.to_string())
-        });
-
-        if let Some(p) = from_range {
-            p
-        } else if has_value_pattern
-            && let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            && let Ok(val) = vp.CurrentValue()
-        {
-            String::from_utf16_lossy(&val)
-        } else {
-            String::new()
-        }
-    };
-
-    // 2. Detect leading icon child (e.g. search magnifying glass inside `[ 🔍 sadadsad 0/0 ⊗ ]`)
-    let mut left_pad = if win32_class == "Zed::Window" {
-        (bh as f32 * 0.72).round() as i32
-    } else {
-        10
-    };
-    unsafe {
-        if let Ok(raw_cond) = uia.RawViewCondition()
-            && let Ok(children) = el.FindAll(TreeScope_Children, &raw_cond)
-            && let Ok(cnt) = children.Length()
-        {
-            for i in 0..cnt.min(6) {
-                if let Ok(ch) = children.GetElement(i)
-                    && let Ok(ct) = ch.CurrentControlType()
-                    && (ct == UIA_ImageControlTypeId
-                        || ct == UIA_ButtonControlTypeId
-                        || ct == UIA_CustomControlTypeId)
-                    && let Ok(cr) = ch.CurrentBoundingRectangle()
-                {
-                    let cw = cr.right - cr.left;
-                    if cw > 6 && cw <= 44 && (cr.left - br.left) < 28 {
-                        left_pad = left_pad.max((cr.right - br.left) + 6);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Measure exact pixel advance width of `prefix` via DirectWrite
-    let font_px = (bh as f32 * 0.48).clamp(12.0, 20.0);
-    let text_w = if prefix.is_empty() {
-        0
-    } else if let Some(dw) = dwrite_opt {
-        unsafe {
-            let wide: Vec<u16> = prefix.encode_utf16().collect();
-            dw.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_px,
-                w!("zh-CN"),
-            )
-            .ok()
-            .and_then(|fmt| dw.CreateTextLayout(&wide, &fmt, 8000.0, 100.0).ok())
-            .and_then(|layout| {
-                let mut m = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut m).ok().map(|_| m)
-            })
-            .map(|m| m.widthIncludingTrailingWhitespace.round() as i32)
-            .unwrap_or_else(|| estimate_fallback_text_px(&prefix, font_px))
-        }
-    } else {
-        estimate_fallback_text_px(&prefix, font_px)
-    };
-
-    let max_x = (br.right - 14).max(br.left + 8);
-    let caret_x = (br.left + left_pad + text_w).clamp(br.left + 8, max_x);
-    let pad_y = ((bh - 18).max(4)) / 2;
-
-    Some(ScreenRect {
-        left: caret_x,
-        top: br.top + pad_y,
-        right: caret_x + 2,
-        bottom: br.bottom - pad_y,
-    })
-}
-
-fn estimate_fallback_text_px(text: &str, font_px: f32) -> i32 {
-    let width_f: f32 = text
-        .chars()
-        .map(|c| if c.is_ascii() { font_px * 0.53 } else { font_px * 1.0 })
-        .sum();
-    width_f.round() as i32
 }
 
 unsafe fn find_wpf_caret(
@@ -1175,42 +1306,6 @@ unsafe fn variant_to_bool(v: &VARIANT) -> Option<bool> {
             Some(v.Anonymous.Anonymous.Anonymous.boolVal.as_bool())
         } else {
             None
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directwrite_prefix_width_advances_accurately_for_custom_gpu_inputs() {
-        unsafe {
-            let dw: IDWriteFactory =
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory");
-            let wide: Vec<u16> = "sadadsad".encode_utf16().collect();
-            let fmt = dw
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    14.0,
-                    w!("zh-CN"),
-                )
-                .expect("CreateTextFormat");
-            let layout = dw
-                .CreateTextLayout(&wide, &fmt, 1000.0, 40.0)
-                .expect("CreateTextLayout");
-            let mut m = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut m).expect("GetMetrics");
-            let w_px = m.widthIncludingTrailingWhitespace.round() as i32;
-            // In user's 96-DPI GPUI screenshot, "sadadsad" measured 57px; DirectWrite 14px Segoe UI is ~55-60px
-            assert!(
-                (46..=68).contains(&w_px),
-                "unexpected DirectWrite width for 'sadadsad': {w_px}px"
-            );
         }
     }
 }

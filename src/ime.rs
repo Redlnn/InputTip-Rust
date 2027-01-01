@@ -1,17 +1,18 @@
-use crate::state_machine::InputStatus;
+use input_tip::state_machine::InputStatus;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, VK_CAPITAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_IME_CONTROL,
+    GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_IME_CONTROL,
 };
 use windows::core::{PWSTR, w};
 
@@ -31,7 +32,33 @@ pub struct FocusTarget {
     pub pid: u32,
 }
 
-pub fn resolve_focus_target() -> Option<FocusTarget> {
+#[derive(Debug, Default)]
+pub struct ProcessNameCache {
+    last_pid: u32,
+    last_name: String,
+}
+
+impl ProcessNameCache {
+    pub fn resolve(&mut self, pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        if pid == self.last_pid {
+            return self.last_name.clone();
+        }
+        let name = query_process_basename(pid);
+        self.last_pid = pid;
+        self.last_name = name.clone();
+        name
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_pid = 0;
+        self.last_name.clear();
+    }
+}
+
+pub fn resolve_focus_target(proc_cache: &mut ProcessNameCache) -> Option<FocusTarget> {
     unsafe {
         let fg_hwnd = GetForegroundWindow();
         if fg_hwnd.is_invalid() || fg_hwnd.0.is_null() {
@@ -70,7 +97,7 @@ pub fn resolve_focus_target() -> Option<FocusTarget> {
 
         let mut real_pid = pid;
         let _ = GetWindowThreadProcessId(focus_hwnd, Some(&mut real_pid));
-        let process_name = query_process_basename(real_pid);
+        let process_name = proc_cache.resolve(real_pid);
 
         Some(FocusTarget {
             fg_hwnd,
@@ -128,14 +155,14 @@ fn query_process_basename(pid: u32) -> String {
 struct LayoutAdaptation {
     seen_nonzero_conv: bool,
     non_binary_cn_open: Option<usize>,
-    last_open: Option<usize>,
-    last_conv: Option<usize>,
 }
 
-/// Cross-process CJK + CapsLock IME state detector with adaptive Chinese IME support.
+/// Cross-process CJK + CapsLock IME state detector with adaptive Chinese IME support
+/// and zero-thread-churn CapsLock caching.
 #[derive(Default)]
 pub struct ImeDetector {
     chinese_layouts: HashMap<usize, LayoutAdaptation>,
+    cached_caps: Option<bool>,
 }
 
 impl ImeDetector {
@@ -143,57 +170,78 @@ impl ImeDetector {
         Self::default()
     }
 
-    pub fn detect(&mut self, focus_hwnd: HWND, daemon_tid: u32) -> InputStatus {
-        unsafe {
-            // 1. Query real-time CapsLock toggle state via pure intra-process tagQ refresh (zero cross-process AttachThreadInput!)
-            if is_caps_lock_active_intraprocess(daemon_tid) {
-                if crate::logger::is_enabled() {
-                    crate::logger::log_event(
-                        "ime",
-                        &format!(
-                            "hwnd=0x{:X} caps=true -> CapsLock",
-                            focus_hwnd.0 as usize
-                        ),
-                    );
-                }
-                return InputStatus::CapsLock;
-            }
+    pub fn invalidate_caps_cache(&mut self) {
+        self.cached_caps = None;
+    }
 
-            let tid = GetWindowThreadProcessId(focus_hwnd, None);
-            let hkl = GetKeyboardLayout(tid);
-            let hkl_val = hkl.0 as usize;
-            let lang_id = hkl_val & 0xFFFF;
-            let primary_lang = lang_id & 0x03FF;
+    fn is_caps_lock_active(&mut self, force_refresh: bool) -> bool {
+        let async_touched = unsafe { (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 0x8001) != 0 };
+        if self.cached_caps.is_none() || force_refresh || async_touched {
+            let live = is_caps_lock_active_live();
+            self.cached_caps = Some(live);
+            live
+        } else {
+            self.cached_caps.unwrap_or(false)
+        }
+    }
 
-            // LANG_CHINESE = 0x04, LANG_JAPANESE = 0x11, LANG_KOREAN = 0x12
-            if primary_lang != 0x04 && primary_lang != 0x11 && primary_lang != 0x12 {
-                return InputStatus::EnglishLayout;
-            }
+    pub fn detect(&mut self, focus_hwnd: HWND, force_caps_refresh: bool) -> InputStatus {
+        let hkl_val = query_keyboard_layout_hkl(focus_hwnd);
+        let lang_id = hkl_val & 0xFFFF;
+        let primary_lang = lang_id & 0x03FF;
 
-            let (open_opt, conv_opt) = query_ime_open_and_conv(focus_hwnd);
-            let open = open_opt.unwrap_or(0);
-            let conv = conv_opt.unwrap_or(0);
-
-            let res = match primary_lang {
-                // Japanese IME (Microsoft IME, Google Japanese Input, ATOK)
-                0x11 => Self::decode_japanese(open, conv),
-                // Korean IME (Microsoft Korean IME, Hancom, etc.)
-                0x12 => Self::decode_korean(open, conv),
-                // Chinese Simplified & Traditional (Microsoft Pinyin, Bopomofo, Cangjie, Sogou, WeChat, Rime)
-                0x04 => self.decode_chinese(hkl_val, open, conv),
-                _ => InputStatus::EnglishLayout,
-            };
-
+        // 1. Check cached live CapsLock state (only spawns the clean one-shot thread on startup
+        // or when CapsLock was actually touched via RawInput / GetAsyncKeyState / KVM!).
+        if self.is_caps_lock_active(force_caps_refresh) {
+            let res = Self::resolve_caps_status(primary_lang);
             if crate::logger::is_enabled() {
                 crate::logger::log_event(
                     "ime",
                     &format!(
-                        "hwnd=0x{:X} hkl=0x{:X} open={:?} conv={:?} -> {:?}",
-                        focus_hwnd.0 as usize, hkl_val, open_opt, conv_opt, res
+                        "hwnd=0x{:X} hkl=0x{:X} caps=true -> {:?}",
+                        focus_hwnd.0 as usize, hkl_val, res
                     ),
                 );
             }
-            res
+            return res;
+        }
+
+        // LANG_CHINESE = 0x04, LANG_JAPANESE = 0x11, LANG_KOREAN = 0x12
+        if primary_lang != 0x04 && primary_lang != 0x11 && primary_lang != 0x12 {
+            return InputStatus::EnglishLayout;
+        }
+
+        let (open_opt, conv_opt) = query_ime_open_and_conv(focus_hwnd);
+        let open = open_opt.unwrap_or(0);
+        let conv = conv_opt.unwrap_or(0);
+
+        let res = match primary_lang {
+            // Japanese IME (Microsoft IME, Google Japanese Input, ATOK)
+            0x11 => Self::decode_japanese(open, conv),
+            // Korean IME (Microsoft Korean IME, Hancom, etc.)
+            0x12 => Self::decode_korean(open, conv),
+            // Chinese Simplified & Traditional (Microsoft Pinyin, Bopomofo, Cangjie, Sogou, WeChat, Rime)
+            0x04 => self.decode_chinese(hkl_val, open, conv),
+            _ => InputStatus::EnglishLayout,
+        };
+
+        if crate::logger::is_enabled() {
+            crate::logger::log_event(
+                "ime",
+                &format!(
+                    "hwnd=0x{:X} hkl=0x{:X} open={:?} conv={:?} -> {:?}",
+                    focus_hwnd.0 as usize, hkl_val, open_opt, conv_opt, res
+                ),
+            );
+        }
+        res
+    }
+
+    pub fn resolve_caps_status(primary_lang: usize) -> InputStatus {
+        if matches!(primary_lang, 0x04 | 0x11 | 0x12) {
+            InputStatus::ComboCapsLock
+        } else {
+            InputStatus::CapsLock
         }
     }
 
@@ -234,8 +282,6 @@ impl ImeDetector {
         if open > 1 {
             entry.non_binary_cn_open = Some(open);
         }
-        entry.last_open = Some(open);
-        entry.last_conv = Some(conv);
 
         // Case 1: Non-binary open-status IMEs (e.g. certain third-party IMEs using open=3 vs open=1)
         if let Some(cn_val) = entry.non_binary_cn_open
@@ -251,10 +297,7 @@ impl ImeDetector {
         // Case 2: Standard & modern TSF IMEs (Microsoft Pinyin, Sogou, WeChat, Rime)
         if open == 0 {
             InputStatus::ChineseAscii
-        } else if conv == 0 && !entry.seen_nonzero_conv {
-            // Pure open/close IMEs where conversionMode is always 0
-            InputStatus::ChineseNative
-        } else if (conv & IME_CMODE_NATIVE) != 0 {
+        } else if (conv == 0 && !entry.seen_nonzero_conv) || (conv & IME_CMODE_NATIVE) != 0 {
             InputStatus::ChineseNative
         } else {
             InputStatus::ChineseAscii
@@ -262,21 +305,25 @@ impl ImeDetector {
     }
 }
 
-/// Pure intra-process CapsLock state check: attaches & detaches ONLY against our own `daemon_tid`
-/// inside `input-tip.exe` (NEVER touches any external process or game thread!).
-/// In Windows `win32k`, detaching via `AttachThreadInput(..., false)` allocates a fresh `tagQ`
-/// initialized directly from kernel `gafRawKeyState` hardware toggle bits.
-fn is_caps_lock_active_intraprocess(daemon_tid: u32) -> bool {
+/// Pure read-only kernel query of the target window thread's HKL (sends zero messages).
+pub fn query_keyboard_layout_hkl(focus_hwnd: HWND) -> usize {
     unsafe {
-        let my_tid = GetCurrentThreadId();
-        if daemon_tid != 0
-            && daemon_tid != my_tid
-            && AttachThreadInput(my_tid, daemon_tid, true).as_bool()
-        {
-            let _ = AttachThreadInput(my_tid, daemon_tid, false);
-        }
-        (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0
+        let tid = GetWindowThreadProcessId(focus_hwnd, None);
+        GetKeyboardLayout(tid).0 as usize
     }
+}
+
+/// Queries live OS/hardware CapsLock toggle state without calling `AttachThreadInput`.
+/// A fresh thread receives its own private `tagQ` initialized directly from kernel
+/// `gafRawKeyState`, completely avoiding `win32kfull!zzzReattachThreads` side-effects.
+fn is_caps_lock_active_live() -> bool {
+    std::thread::Builder::new()
+        .name("caps-probe".into())
+        .stack_size(64 * 1024)
+        .spawn(|| unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 })
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 })
 }
 
 fn query_ime_open_and_conv(hwnd: HWND) -> (Option<usize>, Option<usize>) {
@@ -286,14 +333,16 @@ fn query_ime_open_and_conv(hwnd: HWND) -> (Option<usize>, Option<usize>) {
             return (None, None);
         }
 
+        // Use SMTO_NORMAL (never SMTO_BLOCK) with a tight timeout so we never stall or force
+        // aggressive re-entrant blocking against WinUI RichEditD2DPT's UI thread.
         let mut open: usize = 0;
         let ok_open = SendMessageTimeoutW(
             ime_wnd,
             WM_IME_CONTROL,
             WPARAM(IMC_GETOPENSTATUS),
             LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            45,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            25,
             Some(&mut open),
         )
         .0 != 0;
@@ -304,8 +353,8 @@ fn query_ime_open_and_conv(hwnd: HWND) -> (Option<usize>, Option<usize>) {
             WM_IME_CONTROL,
             WPARAM(IMC_GETCONVERSIONMODE),
             LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            45,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            25,
             Some(&mut conv),
         )
         .0 != 0;
@@ -335,14 +384,21 @@ mod tests {
     #[test]
     fn decodes_chinese_standard_and_adaptive_modes() {
         let mut det = ImeDetector::new();
-        // Microsoft Pinyin / Sogou typical: open=1, conv=1025 (CN) vs open=1, conv=0 or 1024 (EN)
         assert_eq!(det.decode_chinese(0x08040804, 1, 1025), InputStatus::ChineseNative);
         assert_eq!(det.decode_chinese(0x08040804, 1, 1024), InputStatus::ChineseAscii);
         assert_eq!(det.decode_chinese(0x08040804, 1, 0), InputStatus::ChineseAscii);
         assert_eq!(det.decode_chinese(0x08040804, 0, 1025), InputStatus::ChineseAscii);
 
-        // Pure open/close IME where conv is always 0
         assert_eq!(det.decode_chinese(0x04040404, 1, 0), InputStatus::ChineseNative);
         assert_eq!(det.decode_chinese(0x04040404, 0, 0), InputStatus::ChineseAscii);
+    }
+
+    #[test]
+    fn resolves_caps_lock_for_combo_cjk_vs_pure_english() {
+        assert_eq!(ImeDetector::resolve_caps_status(0x04), InputStatus::ComboCapsLock);
+        assert_eq!(ImeDetector::resolve_caps_status(0x11), InputStatus::ComboCapsLock);
+        assert_eq!(ImeDetector::resolve_caps_status(0x12), InputStatus::ComboCapsLock);
+        assert_eq!(ImeDetector::resolve_caps_status(0x09), InputStatus::CapsLock);
+        assert_eq!(ImeDetector::resolve_caps_status(0x07), InputStatus::CapsLock);
     }
 }
