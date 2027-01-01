@@ -1,21 +1,35 @@
+pub mod profiles;
+pub mod rules;
+pub mod tsf;
+
+pub use profiles::{
+    BUILTIN_IME_PROFILES, BuiltinImeProfile, BuiltinStrategy, find_builtin_profile_by_id,
+};
+pub use rules::{
+    describe_code_rule, format_conv_flags, lang_id_short_tag, match_code_rule, match_ime_filter,
+    validate_code_rule,
+};
+pub use tsf::{
+    ImeIdentityKey, ResolvedImeIdentity, query_ime_open_and_conv, query_keyboard_layout_hkl,
+};
+
 use crate::config::{AppConfig, ImeCustomRule, ImeDetectionMode, ImeRuleTarget};
 use crate::state_machine::InputStatus;
+use profiles::match_builtin_profile;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+use tsf::{
+    default_lang_display_name, format_guid, is_caps_lock_active_live, parse_guid,
+    read_clsid_default_name, read_clsid_inproc_dll_basename, read_hkcu_default_tsf_assembly,
+    read_tsf_profile_description,
 };
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, VK_CAPITAL,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
     ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ACTIVE,
@@ -23,9 +37,9 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_IME_CONTROL,
+    GetWindowThreadProcessId,
 };
-use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
+use windows::core::{GUID, Interface, PWSTR, w};
 
 pub const IMC_GETCONVERSIONMODE: usize = 0x0001;
 pub const IMC_GETOPENSTATUS: usize = 0x0005;
@@ -165,260 +179,6 @@ fn query_process_basename(pid: u32) -> String {
     }
 }
 
-/// Strategy used by built-in IME profiles to decode `(open, conv)` into `InputStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinStrategy {
-    /// Conversion-mode NATIVE bit driven (`open != 0 && !NOCONVERSION && (conv & NATIVE) != 0`).
-    ConversionNativeBit,
-    /// Open-status first with seamless fallback to conversion-mode & per-profile differential learning.
-    OpenStatusFirst,
-    /// Per-TSF-profile adaptive differential learning (supports non-binary open values such as 1/3).
-    AdaptiveDifferential,
-    /// Japanese 5-state decoding (Hiragana / Katakana full & half / Alpha full & half).
-    JapaneseMultiMode,
-    /// Korean 2-state decoding (Hangul / Alpha).
-    KoreanMultiMode,
-}
-
-impl BuiltinStrategy {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ConversionNativeBit => "转换码 NATIVE 位",
-            Self::OpenStatusFirst => "状态码优先 + 兼容",
-            Self::AdaptiveDifferential => "自适应差分学习",
-            Self::JapaneseMultiMode => "日语五态转换码",
-            Self::KoreanMultiMode => "韩语双态转换码",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BuiltinImeProfile {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub lang_tag: &'static str,
-    pub clsid_list: &'static [&'static str],
-    pub name_keywords: &'static [&'static str],
-    pub dll_keywords: &'static [&'static str],
-    pub strategy: BuiltinStrategy,
-    pub typical_codes: &'static str,
-    pub note: &'static str,
-}
-
-/// Built-in feature table of mainstream CJK IMEs identified via Windows TSF CLSID / profile metadata.
-pub const BUILTIN_IME_PROFILES: &[BuiltinImeProfile] = &[
-    BuiltinImeProfile {
-        id: "ms_pinyin",
-        name: "微软拼音",
-        lang_tag: "zh-CN",
-        clsid_list: &["{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}"],
-        name_keywords: &["microsoft pinyin", "微软拼音", "微軟拼音"],
-        dll_keywords: &["chsime", "imsc"],
-        strategy: BuiltinStrategy::ConversionNativeBit,
-        typical_codes: "中: open=1, conv=1025/1 · 英: open=1, conv=1024/0",
-        note: "系统原生 TSF 拼音，按转换码 NATIVE 位直判，零冷启动误判",
-    },
-    BuiltinImeProfile {
-        id: "ms_wubi",
-        name: "微软五笔",
-        lang_tag: "zh-CN",
-        clsid_list: &["{6A498709-E00B-4C45-A018-8F9E4081AE40}"],
-        name_keywords: &["microsoft wubi", "微软五笔", "微軟五筆"],
-        dll_keywords: &["chswb"],
-        strategy: BuiltinStrategy::ConversionNativeBit,
-        typical_codes: "中: open=1, conv=1025/1 · 英: open=1, conv=1024/0",
-        note: "系统原生 TSF 五笔，与微软拼音共用转换码规范",
-    },
-    BuiltinImeProfile {
-        id: "ms_trad",
-        name: "微软繁体 (注音/仓颉/速成)",
-        lang_tag: "zh-TW",
-        clsid_list: &[
-            "{B115690A-EA02-48D5-A231-E3578D2FDF80}",
-            "{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}",
-            "{E429B25A-E5D3-4D1F-9BE3-0C608477E3A1}",
-        ],
-        name_keywords: &[
-            "bopomofo",
-            "注音",
-            "changjie",
-            "仓颉",
-            "倉頡",
-            "microsoft quick",
-            "速成",
-            "dayi",
-            "大易",
-            "traditional array",
-            "行列",
-        ],
-        dll_keywords: &["chtime", "imtc"],
-        strategy: BuiltinStrategy::ConversionNativeBit,
-        typical_codes: "中: open=1, conv=1025/1 · 英: open=1, conv=0",
-        note: "Windows 繁体中文 TSF 输入法族，遵循转换码 NATIVE 位",
-    },
-    BuiltinImeProfile {
-        id: "rime_weasel",
-        name: "小狼毫 (Rime / Weasel)",
-        lang_tag: "zh-CN",
-        clsid_list: &["{A3F4CDED-B1E9-41EE-9CA6-7B4D0DE6CB0A}"],
-        name_keywords: &["小狼毫", "weasel", "rime"],
-        dll_keywords: &["weasel"],
-        strategy: BuiltinStrategy::ConversionNativeBit,
-        typical_codes: "中: open=1, conv=1/1025 · 英: open=1, conv=0/1024",
-        note: "开源 Rime Windows 前端，TSF 转换码同步汉字/西文模式",
-    },
-    BuiltinImeProfile {
-        id: "wetype",
-        name: "微信输入法 (WeType)",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["微信输入法", "微信键盘", "微信", "wetype", "wechat"],
-        dll_keywords: &["wetype"],
-        strategy: BuiltinStrategy::OpenStatusFirst,
-        typical_codes: "中: open=1, conv=0/1025 · 英: open=0",
-        note: "状态码开关驱动为主，同时兼容新版转换码模式",
-    },
-    BuiltinImeProfile {
-        id: "sogou",
-        name: "搜狗输入法 (拼音/五笔)",
-        lang_tag: "zh-CN",
-        clsid_list: &[
-            "{E7EA138E-69F8-11D7-A6EA-00065B844310}",
-            "{E7EA138F-69F8-11D7-A6EA-00065B844310}",
-            "{E459B4A8-1D5A-4A2E-A92A-3FC3F9F1F5C1}",
-        ],
-        name_keywords: &["搜狗", "sogou"],
-        dll_keywords: &["sogou"],
-        strategy: BuiltinStrategy::OpenStatusFirst,
-        typical_codes: "中: open=1, conv=0/1025 · 英: open=0 或 conv=1024",
-        note: "兼容传统状态码与 TSF 转换码两种版本实现",
-    },
-    BuiltinImeProfile {
-        id: "baidu",
-        name: "百度输入法",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["百度", "baidu"],
-        dll_keywords: &["baidu"],
-        strategy: BuiltinStrategy::OpenStatusFirst,
-        typical_codes: "中: open=1, conv=0/1025 · 英: open=0",
-        note: "状态码优先识别，兼容标准转换码",
-    },
-    BuiltinImeProfile {
-        id: "qq_ime",
-        name: "QQ 输入法 (拼音/五笔)",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["qq拼音", "qq五笔", "qq输入法", "qqpy", "qqwb"],
-        dll_keywords: &["qqpy", "qqwb", "qqwubi"],
-        strategy: BuiltinStrategy::OpenStatusFirst,
-        typical_codes: "中: open=1, conv=0/1025 · 英: open=0",
-        note: "状态码优先识别，兼容标准转换码",
-    },
-    BuiltinImeProfile {
-        id: "shouxin",
-        name: "手心输入法 (PalmInput)",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["手心", "palminput"],
-        dll_keywords: &["palminput", "palmime"],
-        strategy: BuiltinStrategy::AdaptiveDifferential,
-        typical_codes: "状态码 0/1 或 1/3 跳变",
-        note: "按独立 TSF Profile 学习实际跳变轴，原生兼容 1/3 等非二值状态码",
-    },
-    BuiltinImeProfile {
-        id: "iflytek",
-        name: "讯飞输入法 (iFlyIME)",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["讯飞", "訊飛", "ifly"],
-        dll_keywords: &["ifly"],
-        strategy: BuiltinStrategy::AdaptiveDifferential,
-        typical_codes: "状态码 0/1 或 1/3 跳变",
-        note: "按独立 TSF Profile 学习状态码/转换码跳变特征",
-    },
-    BuiltinImeProfile {
-        id: "classic_cn",
-        name: "冰凌 / 极点 / 谷歌拼音",
-        lang_tag: "zh-CN",
-        clsid_list: &[],
-        name_keywords: &["冰凌", "bingling", "极点", "freewb", "谷歌拼音", "google pinyin"],
-        dll_keywords: &["bingling", "freewb", "googlepinyin"],
-        strategy: BuiltinStrategy::OpenStatusFirst,
-        typical_codes: "中: open=1, conv=0/1 · 英: open=0",
-        note: "经典码表与轻量中文输入法，按状态码优先识别",
-    },
-    BuiltinImeProfile {
-        id: "jp_ime",
-        name: "日文 IME (微软 / Google / ATOK)",
-        lang_tag: "ja-JP",
-        clsid_list: &["{03B5835F-F03C-411B-9CE2-AA23E1171E36}"],
-        name_keywords: &["japanese", "hiragana", "atok", "日本語"],
-        dll_keywords: &["imjp", "googleimeja"],
-        strategy: BuiltinStrategy::JapaneseMultiMode,
-        typical_codes: "あ(9) / カ(11) / ｶ(3) / Ａ(8) / a(0)",
-        note: "完整区分平假名、全/半角片假名、全/半角字母五种状态",
-    },
-    BuiltinImeProfile {
-        id: "kr_ime",
-        name: "韩文 IME (微软 / Hancom)",
-        lang_tag: "ko-KR",
-        clsid_list: &[
-            "{A028AE76-01B1-46C2-99C4-ACD9858AE02F}",
-            "{A1E2B86B-924A-4D43-80F6-8A820DF7190F}",
-        ],
-        name_keywords: &["korean", "hangul", "hancom", "한국어"],
-        dll_keywords: &["imkr"],
-        strategy: BuiltinStrategy::KoreanMultiMode,
-        typical_codes: "가: open=1, conv&1!=0 · a: open=0 或 conv&1==0",
-        note: "原生区分韩文谚文与拉丁字母状态",
-    },
-];
-
-pub fn find_builtin_profile_by_id(id: &str) -> Option<&'static BuiltinImeProfile> {
-    BUILTIN_IME_PROFILES.iter().find(|p| p.id == id)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ImeIdentityKey {
-    Tsf {
-        clsid: String,
-        profile_guid: String,
-        lang_id: u16,
-    },
-    Hkl(usize),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedImeIdentity {
-    pub key: ImeIdentityKey,
-    pub is_tsf: bool,
-    pub lang_id: u16,
-    pub hkl: usize,
-    pub clsid: String,
-    pub profile_guid: String,
-    pub display_name: String,
-    pub dll_name: String,
-    pub builtin_id: Option<&'static str>,
-}
-
-impl ResolvedImeIdentity {
-    pub fn builtin_profile(&self) -> Option<&'static BuiltinImeProfile> {
-        self.builtin_id.and_then(find_builtin_profile_by_id)
-    }
-
-    /// Suggested compact filter string when user clicks "填入当前输入法".
-    pub fn preferred_rule_filter(&self) -> String {
-        if !self.display_name.is_empty() {
-            self.display_name.clone()
-        } else if !self.clsid.is_empty() {
-            self.clsid.clone()
-        } else {
-            format!("0x{:08X}", self.hkl)
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImeMatchSource {
     CapsLock,
@@ -480,166 +240,6 @@ impl ImeRuleConfig {
             base_state: cfg.ime_custom_base_state,
             rules: cfg.ime_custom_rules.clone(),
         }
-    }
-}
-
-/// Validates a custom code rule expression (`""`, `"odd"`, `"even"`, `"1/1025"`, `"&1"`, `"!&0x100"`).
-pub fn validate_code_rule(expr: &str) -> Result<(), &'static str> {
-    let s = expr.trim();
-    if s.is_empty() {
-        return Ok(());
-    }
-    let lower = s.to_ascii_lowercase();
-    if matches!(lower.as_str(), "odd" | "even") || s == "奇数" || s == "偶数" {
-        return Ok(());
-    }
-    if let Some(rest) = lower.strip_prefix("!&").or_else(|| lower.strip_prefix('&')) {
-        return parse_usize_literal(rest.trim())
-            .map(|_| ())
-            .ok_or("位掩码格式无效，示例: &1 或 &0x400");
-    }
-    let mut saw_any = false;
-    for part in s.split(['/', ',']) {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        saw_any = true;
-        if parse_usize_literal(p).is_none() {
-            return Err("仅支持数字、/ 分隔多值、odd/even 或 &掩码");
-        }
-    }
-    if saw_any {
-        Ok(())
-    } else {
-        Err("规则格式无效")
-    }
-}
-
-/// Evaluates whether a numeric IME status/conversion code matches a user rule expression.
-pub fn match_code_rule(value: usize, expr: &str) -> bool {
-    let s = expr.trim();
-    if s.is_empty() {
-        return true;
-    }
-    let lower = s.to_ascii_lowercase();
-    if lower == "odd" || s == "奇数" {
-        return (value & 1) == 1;
-    }
-    if lower == "even" || s == "偶数" {
-        return (value & 1) == 0;
-    }
-    if let Some(rest) = lower.strip_prefix("!&") {
-        return parse_usize_literal(rest.trim())
-            .map(|mask| (value & mask) == 0)
-            .unwrap_or(false);
-    }
-    if let Some(rest) = lower.strip_prefix('&') {
-        return parse_usize_literal(rest.trim())
-            .map(|mask| (value & mask) != 0)
-            .unwrap_or(false);
-    }
-    s.split(['/', ','])
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .any(|p| parse_usize_literal(p).map(|n| n == value).unwrap_or(false))
-}
-
-/// Formats a rule expression into concise human-readable Chinese text for display in UI lists.
-pub fn describe_code_rule(expr: &str) -> String {
-    let s = expr.trim();
-    if s.is_empty() {
-        return "不限制".to_string();
-    }
-    let lower = s.to_ascii_lowercase();
-    if lower == "odd" || s == "奇数" {
-        return "奇数".to_string();
-    }
-    if lower == "even" || s == "偶数" {
-        return "偶数".to_string();
-    }
-    s.to_string()
-}
-
-/// Checks whether a rule's optional `ime_filter` matches a resolved TSF/HKL identity.
-pub fn match_ime_filter(identity: &ResolvedImeIdentity, filter: &str) -> bool {
-    let needle = filter.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return true;
-    }
-    if identity.display_name.to_ascii_lowercase().contains(&needle)
-        || identity.clsid.to_ascii_lowercase().contains(&needle)
-        || identity.profile_guid.to_ascii_lowercase().contains(&needle)
-        || identity.dll_name.to_ascii_lowercase().contains(&needle)
-        || format!("0x{:08x}", identity.hkl).contains(&needle)
-    {
-        return true;
-    }
-    if let Some(bp) = identity.builtin_profile()
-        && (bp.id.to_ascii_lowercase().contains(&needle)
-            || bp.name.to_ascii_lowercase().contains(&needle))
-    {
-        return true;
-    }
-    false
-}
-
-/// Formats bit flags of an `IMC_GETCONVERSIONMODE` value for the live diagnostics UI.
-pub fn format_conv_flags(conv: usize) -> String {
-    if conv == 0 {
-        return "ALPHANUMERIC".to_string();
-    }
-    let mut parts = Vec::new();
-    if (conv & IME_CMODE_NATIVE) != 0 {
-        parts.push("NATIVE");
-    }
-    if (conv & IME_CMODE_KATAKANA) != 0 {
-        parts.push("KATAKANA");
-    }
-    if (conv & IME_CMODE_FULLSHAPE) != 0 {
-        parts.push("FULLSHAPE");
-    }
-    if (conv & IME_CMODE_ROMAN) != 0 {
-        parts.push("ROMAN");
-    }
-    if (conv & IME_CMODE_NOCONVERSION) != 0 {
-        parts.push("NOCONV");
-    }
-    if (conv & IME_CMODE_SYMBOL) != 0 {
-        parts.push("SYMBOL");
-    }
-    if parts.is_empty() {
-        format!("0x{conv:X}")
-    } else {
-        parts.join(" | ")
-    }
-}
-
-pub fn lang_id_short_tag(lang_id: u16) -> &'static str {
-    match lang_id {
-        0x0804 => "zh-CN",
-        0x0404 => "zh-TW",
-        0x0C04 => "zh-HK",
-        0x1004 => "zh-SG",
-        0x0411 => "ja-JP",
-        0x0412 => "ko-KR",
-        0x0409 => "en-US",
-        0x0809 => "en-GB",
-        _ => match lang_id & 0x03FF {
-            0x04 => "zh",
-            0x11 => "ja",
-            0x12 => "ko",
-            0x09 => "en",
-            _ => "other",
-        },
-    }
-}
-
-fn parse_usize_literal(s: &str) -> Option<usize> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        usize::from_str_radix(hex, 16).ok()
-    } else {
-        s.parse::<usize>().ok()
     }
 }
 
@@ -876,13 +476,9 @@ impl ImeDetector {
                         .unwrap_or_else(|| default_lang_display_name(*lang_id).to_string());
                 }
                 let dll_name = read_clsid_inproc_dll_basename(clsid).unwrap_or_default();
-                let builtin_id = match_builtin_profile(
-                    clsid,
-                    &display_name,
-                    &dll_name,
-                    primary_lang,
-                )
-                .map(|p| p.id);
+                let builtin_id =
+                    match_builtin_profile(clsid, &display_name, &dll_name, primary_lang)
+                        .map(|p| p.id);
 
                 let clsid_owned = clsid.clone();
                 let profile_owned = profile_guid.clone();
@@ -1205,238 +801,6 @@ fn decode_adaptive(open: usize, conv: usize, axis: LearnedAxis) -> InputStatus {
     }
 }
 
-fn match_builtin_profile(
-    clsid: &str,
-    display_name: &str,
-    dll_name: &str,
-    primary_lang: u16,
-) -> Option<&'static BuiltinImeProfile> {
-    if !clsid.is_empty() {
-        for p in BUILTIN_IME_PROFILES {
-            if p.clsid_list.iter().any(|c| c.eq_ignore_ascii_case(clsid)) {
-                return Some(p);
-            }
-        }
-    }
-
-    let name_lower = display_name.to_ascii_lowercase();
-    let dll_lower = dll_name.to_ascii_lowercase();
-
-    for p in BUILTIN_IME_PROFILES {
-        if !name_lower.is_empty()
-            && p.name_keywords
-                .iter()
-                .any(|kw| name_lower.contains(&kw.to_ascii_lowercase()))
-        {
-            return Some(p);
-        }
-        if !dll_lower.is_empty()
-            && p.dll_keywords
-                .iter()
-                .any(|kw| dll_lower.contains(&kw.to_ascii_lowercase()))
-        {
-            return Some(p);
-        }
-    }
-
-    match primary_lang {
-        0x11 => find_builtin_profile_by_id("jp_ime"),
-        0x12 => find_builtin_profile_by_id("kr_ime"),
-        _ => None,
-    }
-}
-
-/// Pure read-only kernel query of the target window thread's HKL (sends zero messages).
-pub fn query_keyboard_layout_hkl(focus_hwnd: HWND) -> usize {
-    unsafe {
-        let tid = GetWindowThreadProcessId(focus_hwnd, None);
-        GetKeyboardLayout(tid).0 as usize
-    }
-}
-
-fn default_lang_display_name(lang_id: u16) -> &'static str {
-    match lang_id {
-        0x0804 => "中文 (简体)",
-        0x0404 => "中文 (繁体)",
-        0x0C04 => "中文 (香港)",
-        0x0411 => "日文输入法",
-        0x0412 => "韩文输入法",
-        0x0409 => "英语 (美国) 美式键盘",
-        0x0809 => "英语 (英国)",
-        _ => match lang_id & 0x03FF {
-            0x04 => "中文输入法",
-            0x11 => "日文输入法",
-            0x12 => "韩文输入法",
-            0x09 => "英语键盘",
-            _ => "其他键盘布局",
-        },
-    }
-}
-
-fn format_guid(g: &GUID) -> String {
-    format!(
-        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7],
-    )
-}
-
-fn parse_guid(s: &str) -> Option<GUID> {
-    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
-    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
-    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
-    let mut d4 = [0u8; 8];
-    for (i, slot) in d4.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?;
-    }
-    Some(GUID::from_values(d1, d2, d3, d4))
-}
-
-fn reg_read_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let val_w: Option<Vec<u16>> =
-        value_name.map(|v| v.encode_utf16().chain(std::iter::once(0)).collect());
-    let val_ptr = val_w
-        .as_ref()
-        .map(|v| PCWSTR(v.as_ptr()))
-        .unwrap_or(PCWSTR::null());
-
-    unsafe {
-        let mut buf = [0u16; 512];
-        let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
-        let status = RegGetValueW(
-            root,
-            PCWSTR(subkey_w.as_ptr()),
-            val_ptr,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut byte_len),
-        );
-        if status.is_err() || byte_len < 2 {
-            return None;
-        }
-        let u16_len = (byte_len as usize) / 2;
-        let end = buf[..u16_len.min(buf.len())]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(u16_len.min(buf.len()));
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-}
-
-fn read_hkcu_default_tsf_assembly(lang_id: u16) -> Option<(String, String)> {
-    let subkey = format!(
-        "Software\\Microsoft\\CTF\\Assemblies\\0x0000{lang_id:04X}\\{{34745C63-B2F0-4784-8B67-5E12C8701A31}}"
-    );
-    let clsid = reg_read_string(HKEY_CURRENT_USER, &subkey, Some("Default"))?;
-    if clsid == "{00000000-0000-0000-0000-000000000000}" {
-        return None;
-    }
-    let profile = reg_read_string(HKEY_CURRENT_USER, &subkey, Some("Profile")).unwrap_or_default();
-    Some((clsid.to_ascii_uppercase(), profile.to_ascii_uppercase()))
-}
-
-fn read_tsf_profile_description(clsid: &str, lang_id: u16, profile_guid: &str) -> Option<String> {
-    if clsid.is_empty() || profile_guid.is_empty() {
-        return None;
-    }
-    let subkey = format!(
-        "SOFTWARE\\Microsoft\\CTF\\TIP\\{clsid}\\LanguageProfile\\0x0000{lang_id:04X}\\{profile_guid}"
-    );
-    reg_read_string(HKEY_LOCAL_MACHINE, &subkey, Some("Description"))
-}
-
-fn read_clsid_default_name(clsid: &str) -> Option<String> {
-    if clsid.is_empty() {
-        return None;
-    }
-    let subkey = format!("CLSID\\{clsid}");
-    reg_read_string(HKEY_CLASSES_ROOT, &subkey, None)
-}
-
-fn read_clsid_inproc_dll_basename(clsid: &str) -> Option<String> {
-    if clsid.is_empty() {
-        return None;
-    }
-    let raw = reg_read_string(HKEY_CLASSES_ROOT, &format!("CLSID\\{clsid}\\InprocServer32"), None)
-        .or_else(|| {
-            reg_read_string(
-                HKEY_CLASSES_ROOT,
-                &format!("CLSID\\{clsid}\\LocalServer32"),
-                None,
-            )
-        })?;
-    let cleaned = raw.trim().trim_matches('"');
-    Path::new(cleaned)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-}
-
-/// Queries live OS/hardware CapsLock toggle state without calling `AttachThreadInput`.
-/// A fresh thread receives its own private `tagQ` initialized directly from kernel
-/// `gafRawKeyState`, completely avoiding `win32kfull!zzzReattachThreads` side-effects.
-fn is_caps_lock_active_live() -> bool {
-    std::thread::Builder::new()
-        .name("caps-probe".into())
-        .stack_size(64 * 1024)
-        .spawn(|| unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 })
-        .ok()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 })
-}
-
-pub fn query_ime_open_and_conv(hwnd: HWND) -> (Option<usize>, Option<usize>) {
-    unsafe {
-        let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
-        if ime_wnd.is_invalid() || ime_wnd.0.is_null() {
-            return (None, None);
-        }
-
-        // Use SMTO_NORMAL (never SMTO_BLOCK) with a tight timeout so we never stall or force
-        // aggressive re-entrant blocking against WinUI RichEditD2DPT's UI thread.
-        let mut open: usize = 0;
-        let ok_open = SendMessageTimeoutW(
-            ime_wnd,
-            WM_IME_CONTROL,
-            WPARAM(IMC_GETOPENSTATUS),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            25,
-            Some(&mut open),
-        )
-        .0 != 0;
-
-        let mut conv: usize = 0;
-        let ok_conv = SendMessageTimeoutW(
-            ime_wnd,
-            WM_IME_CONTROL,
-            WPARAM(IMC_GETCONVERSIONMODE),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            25,
-            Some(&mut conv),
-        )
-        .0 != 0;
-
-        (ok_open.then_some(open), ok_conv.then_some(conv))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,8 +814,8 @@ mod tests {
         dll_name: &str,
         lang_id: u16,
     ) -> ResolvedImeIdentity {
-        let builtin_id = match_builtin_profile(clsid, display_name, dll_name, lang_id & 0x03FF)
-            .map(|p| p.id);
+        let builtin_id =
+            match_builtin_profile(clsid, display_name, dll_name, lang_id & 0x03FF).map(|p| p.id);
         ResolvedImeIdentity {
             key: ImeIdentityKey::Tsf {
                 clsid: clsid.to_string(),
@@ -1620,12 +984,16 @@ mod tests {
                     eprintln!("[{label} zh-CN] resolved: {cn:?}");
                     assert_eq!(cn.lang_id, 0x0804);
                     assert!(!cn.display_name.is_empty());
-                    assert!(!cn.display_name.contains("触控") && !cn.display_name.contains("Tablet"));
+                    assert!(
+                        !cn.display_name.contains("触控") && !cn.display_name.contains("Tablet")
+                    );
 
                     let en = det.resolve_identity(HWND::default(), 0x04090409);
                     eprintln!("[{label} en-US] resolved: {en:?}");
                     assert_eq!(en.lang_id, 0x0409);
-                    assert!(!en.display_name.contains("触控") && !en.display_name.contains("Tablet"));
+                    assert!(
+                        !en.display_name.contains("触控") && !en.display_name.contains("Tablet")
+                    );
                 }
                 CoUninitialize();
             });
