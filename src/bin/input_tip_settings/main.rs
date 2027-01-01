@@ -201,29 +201,32 @@ fn settings_shell() -> impl IntoElement {
     let ime_test_text = signal(String::new());
     let rule_editor = RuleEditorSignals::new();
 
-    let live_detector = RefCell::new(ImeDetector::new());
-    let live_proc_cache = RefCell::new(ProcessNameCache::default());
-
-    // Live IME code monitor (runs at 150ms ONLY while viewing the InputMethod page and not paused)
-    set_interval(Duration::from_millis(150), move || {
-        if active_nav.get_untracked() != NavSection::InputMethod || monitor_paused.get_untracked() {
-            return;
+    // Only keep the 150ms IME polling task + ImeDetector alive while viewing InputMethod and
+    // unpaused; switching to any other page cancels the task and frees detector state (0% idle CPU).
+    let live_poll_active = computed(move || {
+        active_nav.get() == NavSection::InputMethod && !monitor_paused.get()
+    });
+    let live_poll_hook = dynamic(move || {
+        if live_poll_active.get() {
+            let live_detector = RefCell::new(ImeDetector::new());
+            let live_proc_cache = RefCell::new(ProcessNameCache::default());
+            set_interval(Duration::from_millis(150), move || {
+                let cfg = cfg_sig.get_untracked();
+                if let Some(snap) = sample_live_ime(
+                    &mut live_detector.borrow_mut(),
+                    &mut live_proc_cache.borrow_mut(),
+                    &cfg,
+                ) && live_ime.with_untracked(|cur| *cur != snap)
+                {
+                    live_ime.set(snap);
+                }
+            });
         }
-        let cfg = cfg_sig.get_untracked();
-        let next = sample_live_ime(
-            &mut live_detector.borrow_mut(),
-            &mut live_proc_cache.borrow_mut(),
-            &cfg,
-        );
-        if let Some(snap) = next
-            && live_ime.with_untracked(|cur| *cur != snap)
-        {
-            live_ime.set(snap);
-        }
+        Option::<AnyElement>::None
     });
 
     // Sync system theme, detect daemon exit, sync tray toggle/preset edits & auto-pause state live
-    set_interval(Duration::from_millis(800), move || {
+    set_interval(Duration::from_millis(1500), move || {
         let sys_dark = detect_system_dark_mode();
         if sys_dark != is_dark_sig.get_untracked() {
             is_dark_sig.set(sys_dark);
@@ -282,6 +285,7 @@ fn settings_shell() -> impl IntoElement {
         .flex_row()
         .size_full()
         .app_class(cls("bg-background/90 text-foreground"))
+        .child(live_poll_hook)
         .child(build_sidebar(
             active_nav,
             cfg_sig,

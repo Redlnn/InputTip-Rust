@@ -1,6 +1,7 @@
 use crate::widgets::{
-    CAPS_ARROW_SVG, ConfigStore, cls, format_hex, format_px, format_ratio, hsla_to_rgb, rgb_col,
-    rgb_to_hsla, rgba_col, slider_setting_row, switch_setting_row,
+    CAPS_ARROW_SVG, ConfigStore, cls, divided_stack, format_hex, format_px, format_ratio,
+    hsla_to_rgb, rgb_col, rgb_to_hsla, rgba_col, section_card, selectable_option_card,
+    slider_setting_row, switch_setting_row,
 };
 use input_tip::config::{
     AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, compute_badge_card_size,
@@ -64,18 +65,18 @@ impl ColorSlot {
 }
 
 pub(crate) const COLOR_SWATCHES: [[u8; 3]; 12] = [
-    [0, 122, 255],   // macOS Blue
-    [0, 120, 212],   // Fluent Azure
-    [58, 58, 60],    // macOS Charcoal
-    [42, 46, 54],    // Fluent Slate
-    [52, 199, 89],   // macOS Green
-    [16, 137, 62],   // Emerald
-    [175, 82, 222],  // macOS Purple
-    [122, 56, 178],  // Royal Violet
-    [255, 149, 0],   // macOS Orange
-    [255, 59, 48],   // macOS Red
-    [255, 255, 255], // Pure White
-    [24, 28, 36],    // Deep Ink
+    [0, 122, 255],
+    [0, 120, 212],
+    [58, 58, 60],
+    [42, 46, 54],
+    [52, 199, 89],
+    [16, 137, 62],
+    [175, 82, 222],
+    [122, 56, 178],
+    [255, 149, 0],
+    [255, 59, 48],
+    [255, 255, 255],
+    [24, 28, 36],
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -86,56 +87,27 @@ pub(crate) struct PreviewStateSpec {
     pub(crate) rgb: [u8; 3],
 }
 
-const PREVIEW_STATE_COUNT: usize = 7;
+const PREVIEW_STATES: [(&str, &str, bool, ColorSlot); 7] = [
+    ("中", "中文", false, ColorSlot::Cn),
+    ("a", "组合英文", false, ColorSlot::En),
+    ("A", "组合大写", false, ColorSlot::Caps),
+    ("EN", "纯英文", false, ColorSlot::En),
+    ("⇪", "纯英大写", true, ColorSlot::Caps),
+    ("あ", "日文", false, ColorSlot::Jp),
+    ("가", "韩文", false, ColorSlot::Kr),
+];
 
 pub(crate) fn preview_state_info(idx: usize, cfg: &AppConfig) -> PreviewStateSpec {
-    match idx {
-        0 => PreviewStateSpec {
-            glyph: "中",
-            title: "中文",
-            is_caps_arrow: false,
-            rgb: cfg.color_cn,
-        },
-        1 => PreviewStateSpec {
-            glyph: "a",
-            title: "组合英文",
-            is_caps_arrow: false,
-            rgb: cfg.color_en,
-        },
-        2 => PreviewStateSpec {
-            glyph: "A",
-            title: "组合大写",
-            is_caps_arrow: false,
-            rgb: cfg.color_caps,
-        },
-        3 => PreviewStateSpec {
-            glyph: "EN",
-            title: "纯英文",
-            is_caps_arrow: false,
-            rgb: cfg.color_en,
-        },
-        4 => PreviewStateSpec {
-            glyph: "⇪",
-            title: "纯英大写",
-            is_caps_arrow: true,
-            rgb: cfg.color_caps,
-        },
-        5 => PreviewStateSpec {
-            glyph: "あ",
-            title: "日文",
-            is_caps_arrow: false,
-            rgb: cfg.color_jp,
-        },
-        _ => PreviewStateSpec {
-            glyph: "가",
-            title: "韩文",
-            is_caps_arrow: false,
-            rgb: cfg.color_kr,
-        },
+    let (glyph, title, is_caps_arrow, slot) =
+        PREVIEW_STATES[idx.min(PREVIEW_STATES.len() - 1)];
+    PreviewStateSpec {
+        glyph,
+        title,
+        is_caps_arrow,
+        rgb: slot.get(cfg),
     }
 }
 
-/// Computes visual dimensions `(card_w, card_h, font_sz)` via the shared config formula.
 fn compute_badge_dims(idx: usize, cfg: &AppConfig) -> (f32, f32, f32) {
     let spec = preview_state_info(idx, cfg);
     let (w, h, font_sz) = compute_badge_card_size(
@@ -192,8 +164,7 @@ pub(crate) fn build_live_preview_card(
 
     let badge_pos = computed(move || {
         let cfg = cfg_sig.get();
-        let idx = preview_idx.get();
-        let (badge_w, badge_h, _) = compute_badge_dims(idx, &cfg);
+        let (badge_w, badge_h, _) = compute_badge_dims(preview_idx.get(), &cfg);
         let stage = stage_size.get();
         let ib = input_box.get();
         let cl = caret_local.get();
@@ -202,9 +173,7 @@ pub(crate) fn build_live_preview_card(
         let caret_right = caret_left + cl.size.width.0.max(1.5);
         let caret_top = ib.origin.y.0 + cl.origin.y.0;
         let caret_bottom = caret_top + cl.size.height.0.max(18.0);
-
-        let ox = cfg.offset_x as f32;
-        let oy = cfg.offset_y as f32;
+        let (ox, oy) = (cfg.offset_x as f32, cfg.offset_y as f32);
 
         let (raw_x, raw_y) = match cfg.anchor {
             BadgeAnchor::BottomRight => (caret_right + ox, caret_bottom + oy),
@@ -212,16 +181,16 @@ pub(crate) fn build_live_preview_card(
             BadgeAnchor::BottomLeft => (caret_left - badge_w - ox, caret_bottom + oy),
             BadgeAnchor::TopLeft => (caret_left - badge_w - ox, caret_top - badge_h - oy),
         };
-
         let max_x = (stage.width.0 - badge_w - 8.0).max(8.0);
         let max_y = (stage.height.0 - badge_h - 8.0).max(8.0);
         (raw_x.clamp(8.0, max_x), raw_y.clamp(8.0, max_y))
     });
 
-    let state_pills: Vec<AnyElement> = (0..PREVIEW_STATE_COUNT)
-        .map(|idx| {
+    let state_pills: Vec<AnyElement> = PREVIEW_STATES
+        .iter()
+        .enumerate()
+        .map(|(idx, &(glyph, title, is_caps_arrow, _))| {
             let selected = computed(move || preview_idx.get() == idx);
-            let spec_static = preview_state_info(idx, &AppConfig::default());
             view()
                 .flex_row()
                 .items_center()
@@ -238,101 +207,81 @@ pub(crate) fn build_live_preview_card(
                     }
                 })
                 .on_press(move || preview_idx.set(idx))
-                .child(if spec_static.is_caps_arrow {
+                .child(if is_caps_arrow {
                     svg(ImageSrc::svg_markup(CAPS_ARROW_SVG))
                         .size(px(12.0))
                         .into_element()
                 } else {
-                    text(spec_static.glyph)
+                    text(glyph)
                         .font_weight(FontWeight::SEMIBOLD)
                         .app_class(cls("text-xs"))
                         .into_element()
                 })
-                .child(
-                    text(spec_static.title).app_class(move || {
-                        if selected.get() {
-                            cls("text-xs text-primary-foreground/90")
-                        } else {
-                            cls("text-xs text-muted-foreground")
-                        }
-                    }),
-                )
+                .child(text(title).app_class(move || {
+                    if selected.get() {
+                        cls("text-xs text-primary-foreground/90")
+                    } else {
+                        cls("text-xs text-muted-foreground")
+                    }
+                }))
                 .into_element()
         })
         .collect();
 
-    ui::card()
-        .app_class(cls("gap-4 py-5"))
+    let stage = view()
+        .w_full()
+        .h(px(152.0))
+        .rounded_lg()
+        .relative()
+        .px_5()
+        .items_center()
+        .justify_center()
+        .app_class(cls("border border-border overflow-hidden"))
+        .bg(move || {
+            rgb_col(if is_dark_sig.get() {
+                [24, 26, 33]
+            } else {
+                [244, 246, 250]
+            })
+        })
+        .on_layout(move |b: &Bounds<Points>| stage_size.set(b.size))
         .child(
-            ui::card_header()
-                .child(ui::card_title("交互预览"))
-                .child(ui::card_description(
-                    "在下方真实输入框内点击、输入或按方向键移动光标，浮窗将常驻并实时跟随；点击下方状态标签切换语言样式。",
-                )),
+            view()
+                .w_full()
+                .on_layout(move |b: &Bounds<Points>| input_box.set(*b))
+                .child(
+                    nsh_core::element::input()
+                        .app_class(Some(preview_input_class))
+                        .value(move || preview_text.get())
+                        .placeholder("在这里输入文字或点击移动光标...")
+                        .on_change(move |val: &str| preview_text.set(val.to_string()))
+                        .on_caret_move(move |e: &CaretEvent| {
+                            if e.bounds.size.height.0 > 0.5 {
+                                caret_local.set(e.bounds);
+                            }
+                        }),
+                ),
         )
         .child(
-            ui::card_content().child(
-                view()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        view()
-                            .w_full()
-                            .h(px(152.0))
-                            .rounded_lg()
-                            .relative()
-                            .px_5()
-                            .items_center()
-                            .justify_center()
-                            .app_class(cls("border border-border overflow-hidden"))
-                            .bg(move || {
-                                if is_dark_sig.get() {
-                                    rgb_col([24, 26, 33])
-                                } else {
-                                    rgb_col([244, 246, 250])
-                                }
-                            })
-                            .on_layout(move |b: &Bounds<Points>| {
-                                stage_size.set(b.size);
-                            })
-                            .child(
-                                view()
-                                    .w_full()
-                                    .on_layout(move |b: &Bounds<Points>| {
-                                        input_box.set(*b);
-                                    })
-                                    .child(
-                                        nsh_core::element::input()
-                                            .app_class(Some(preview_input_class))
-                                            .value(move || preview_text.get())
-                                            .placeholder("在这里输入文字或点击移动光标...")
-                                            .on_change(move |val: &str| {
-                                                preview_text.set(val.to_string());
-                                            })
-                                            .on_caret_move(move |e: &CaretEvent| {
-                                                if e.bounds.size.height.0 > 0.5 {
-                                                    caret_local.set(e.bounds);
-                                                }
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .absolute()
-                                    .pointer_events(PointerEvents::None)
-                                    .left(move || px(badge_pos.with(|p| p.0)))
-                                    .top(move || px(badge_pos.with(|p| p.1)))
-                                    .child(build_live_badge_preview(
-                                        cfg_sig,
-                                        preview_idx,
-                                        is_dark_sig,
-                                    )),
-                            ),
-                    )
-                    .child(view().flex_row().flex_wrap().gap_1p5().children(state_pills)),
-            ),
-        )
-        .into_element()
+            view()
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(move || px(badge_pos.with(|p| p.0)))
+                .top(move || px(badge_pos.with(|p| p.1)))
+                .child(build_live_badge_preview(cfg_sig, preview_idx, is_dark_sig)),
+        );
+
+    section_card(
+        "交互预览",
+        Some("在下方真实输入框内点击、输入或按方向键移动光标，浮窗将常驻并实时跟随；点击下方状态标签切换语言样式。"),
+        None,
+        view()
+            .flex_col()
+            .gap_3()
+            .child(stage)
+            .child(view().flex_row().flex_wrap().gap_1p5().children(state_pills))
+            .into_element(),
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -364,8 +313,8 @@ pub(crate) fn build_live_badge_preview(
         let spec = preview_state_info(idx, &cfg);
         let bg_rgb = spec.rgb;
         let (card_w, card_h, font_sz) = compute_badge_dims(idx, &cfg);
-
         let is_sys = cfg.backdrop.is_system_material();
+
         let radius = if is_sys {
             if cfg.corner_radius > 0.05 { 4.0 } else { 0.0 }
         } else {
@@ -373,19 +322,11 @@ pub(crate) fn build_live_badge_preview(
         };
 
         let bg_color = if is_sys {
-            let base = if is_dark {
-                [38, 41, 49]
-            } else {
-                [244, 246, 250]
-            };
+            let base = if is_dark { [38, 41, 49] } else { [244, 246, 250] };
             let t = cfg.material_tint.clamp(0.0, 0.65);
             let mix = |a: u8, b: u8| ((a as f32) * (1.0 - t) + (b as f32) * t).round() as u8;
             rgba_col(
-                [
-                    mix(base[0], bg_rgb[0]),
-                    mix(base[1], bg_rgb[1]),
-                    mix(base[2], bg_rgb[2]),
-                ],
+                [mix(base[0], bg_rgb[0]), mix(base[1], bg_rgb[1]), mix(base[2], bg_rgb[2])],
                 0.88,
             )
         } else {
@@ -393,21 +334,13 @@ pub(crate) fn build_live_badge_preview(
         };
 
         let fg_rgb = if is_sys && cfg.auto_text_color && cfg.material_tint < 0.45 {
-            if is_dark {
-                [246, 248, 252]
-            } else {
-                [24, 28, 36]
-            }
+            if is_dark { [246, 248, 252] } else { [24, 28, 36] }
         } else {
             cfg.color_text
         };
 
         let border_col = if is_sys {
-            if is_dark {
-                rgba_col([255, 255, 255], 0.16)
-            } else {
-                rgba_col([0, 0, 0], 0.14)
-            }
+            if is_dark { rgba_col([255, 255, 255], 0.16) } else { rgba_col([0, 0, 0], 0.14) }
         } else if cfg.theme == BadgeTheme::MacOsPill {
             rgba_col([255, 255, 255], 0.10)
         } else {
@@ -415,29 +348,14 @@ pub(crate) fn build_live_badge_preview(
         };
 
         let inner_border_col = if is_sys {
-            if is_dark {
-                rgba_col([255, 255, 255], 0.28)
-            } else {
-                rgba_col([0, 0, 0], 0.24)
-            }
+            if is_dark { rgba_col([255, 255, 255], 0.28) } else { rgba_col([0, 0, 0], 0.24) }
         } else {
             let lum = 0.299 * (bg_rgb[0] as f32 / 255.0)
                 + 0.587 * (bg_rgb[1] as f32 / 255.0)
                 + 0.114 * (bg_rgb[2] as f32 / 255.0);
-            if lum > 0.72 {
-                rgba_col([0, 0, 0], 0.30)
-            } else {
-                rgba_col([255, 255, 255], 0.36)
-            }
+            if lum > 0.72 { rgba_col([0, 0, 0], 0.30) } else { rgba_col([255, 255, 255], 0.36) }
         };
 
-        let inner_radius = if radius <= 0.5 {
-            0.0
-        } else {
-            (radius - 2.5).max(1.0)
-        };
-
-        let bold = matches!(cfg.theme, BadgeTheme::Win8Classic | BadgeTheme::MacOsPill);
         BadgePreviewMetrics {
             glyph: spec.glyph,
             is_caps_arrow: spec.is_caps_arrow,
@@ -450,12 +368,11 @@ pub(crate) fn build_live_badge_preview(
             border_col,
             inner_border: cfg.inner_border,
             inner_border_col,
-            inner_radius,
-            bold,
+            inner_radius: if radius <= 0.5 { 0.0 } else { (radius - 2.5).max(1.0) },
+            bold: matches!(cfg.theme, BadgeTheme::Win8Classic | BadgeTheme::MacOsPill),
         }
     });
 
-    // Borrowed `.with(...)` reads avoid cloning BadgePreviewMetrics 11x per tick
     let is_caps_arrow = computed(move || badge_metrics.with(|m| m.is_caps_arrow));
     let has_inner_border = computed(move || badge_metrics.with(|m| m.inner_border));
 
@@ -515,49 +432,32 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
     .into_iter()
     .map(|(preset, desc)| {
         let selected = computed(move || cfg_sig.with(|c| c.theme == preset));
-        let (thumb_w, thumb_h, thumb_r, thumb_bg, thumb_fg, thumb_border, has_inner) =
-            match preset {
-                BadgeTheme::FluentCapsule => (
-                    26.0,
-                    26.0,
-                    6.0,
-                    rgba_col([236, 240, 247], 0.92),
-                    rgb_col([28, 32, 40]),
-                    rgba_col([0, 0, 0], 0.14),
-                    false,
-                ),
-                BadgeTheme::MacOsPill => (
-                    34.0,
-                    26.0,
-                    13.0,
-                    rgb_col([0, 122, 255]),
-                    rgb_col([255, 255, 255]),
-                    rgba_col([255, 255, 255], 0.12),
-                    false,
-                ),
-                BadgeTheme::Win8Classic => (
-                    26.0,
-                    26.0,
-                    0.0,
-                    rgba_col([236, 240, 247], 0.92),
-                    rgb_col([28, 32, 40]),
-                    rgba_col([0, 0, 0], 0.18),
-                    true,
-                ),
-            };
+        let (tw, th, tr, bg, fg, bdr, has_inner) = match preset {
+            BadgeTheme::FluentCapsule => (
+                26.0, 26.0, 6.0, rgba_col([236, 240, 247], 0.92),
+                rgb_col([28, 32, 40]), rgba_col([0, 0, 0], 0.14), false,
+            ),
+            BadgeTheme::MacOsPill => (
+                34.0, 26.0, 13.0, rgb_col([0, 122, 255]),
+                rgb_col([255, 255, 255]), rgba_col([255, 255, 255], 0.12), false,
+            ),
+            BadgeTheme::Win8Classic => (
+                26.0, 26.0, 0.0, rgba_col([236, 240, 247], 0.92),
+                rgb_col([28, 32, 40]), rgba_col([0, 0, 0], 0.18), true,
+            ),
+        };
 
         let mut thumb = view()
             .relative()
-            .w(px(thumb_w))
-            .h(px(thumb_h))
-            .rounded(px(thumb_r))
-            .bg(thumb_bg)
+            .w(px(tw))
+            .h(px(th))
+            .rounded(px(tr))
+            .bg(bg)
             .border_1()
-            .border_color(thumb_border)
+            .border_color(bdr)
             .items_center()
             .justify_center()
             .app_class(cls("shadow-sm"));
-
         if has_inner {
             thumb = thumb.child(
                 view()
@@ -568,12 +468,11 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
                     .pointer_events(PointerEvents::None),
             );
         }
-
         thumb = thumb.child(
             text("中")
                 .text_size(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(thumb_fg),
+                .text_color(fg),
         );
 
         view()
@@ -590,9 +489,7 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
                     cls("border border-border bg-card hover:bg-accent/50")
                 }
             })
-            .on_press(move || {
-                store.commit(|c| c.apply_theme_preset(preset));
-            })
+            .on_press(move || store.commit(|c| c.apply_theme_preset(preset)))
             .child(
                 view()
                     .w_full()
@@ -632,321 +529,175 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
     .collect();
 
     let mat_buttons: Vec<AnyElement> = [
-        (
-            BackdropMaterial::System,
-            "Win11 原生云母 / Win10 亚克力，自动跟随系统深浅色",
-        ),
-        (
-            BackdropMaterial::Solid,
-            "纯色卡片，支持任意圆角与柔和投影",
-        ),
+        (BackdropMaterial::System, "Win11 原生云母 / Win10 亚克力，自动跟随系统深浅色"),
+        (BackdropMaterial::Solid, "纯色卡片，支持任意圆角与柔和投影"),
     ]
     .into_iter()
     .map(|(mat, desc)| {
         let selected = computed(move || cfg_sig.with(|c| c.backdrop == mat));
-        view()
-            .flex_1()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2p5()
-            .rounded_lg()
-            .cursor_pointer()
-            .app_class(move || {
-                if selected.get() {
-                    cls("border-2 border-primary bg-primary/5")
-                } else {
-                    cls("border border-border bg-card hover:bg-accent/50")
-                }
-            })
-            .on_press(move || {
-                store.commit(|c| c.backdrop = mat);
-            })
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(mat.label())
-                            .font_weight(FontWeight::MEDIUM)
-                            .app_class(cls("text-sm text-foreground")),
-                    )
-                    .child(dynamic(move || {
-                        selected.get().then(|| {
-                            ui::icon(IconName::Check)
-                                .app_class(cls("size-4 text-primary"))
-                                .into_element()
-                        })
-                    })),
-            )
-            .child(text(desc).app_class(cls("text-xs text-muted-foreground")))
-            .into_element()
+        selectable_option_card(mat.label(), Some(desc), selected, move || {
+            store.commit(|c| c.backdrop = mat);
+        })
     })
     .collect();
 
-    ui::card()
-        .app_class(cls("gap-4 py-5"))
-        .child(
-            ui::card_header()
-                .child(ui::card_title("预设与材质"))
-                .child(ui::card_description("选择视觉预设快速应用，或自由切换背景材质。")),
-        )
-        .child(
-            ui::card_content().child(
+    section_card(
+        "预设与材质",
+        Some("选择视觉预设快速应用，或自由切换背景材质。"),
+        None,
+        divided_stack(
+            "gap-4",
+            vec![
+                view().flex_row().gap_3().children(preset_cards).into_element(),
                 view()
                     .flex_col()
-                    .gap_4()
-                    .child(view().flex_row().gap_3().children(preset_cards))
-                    .child(ui::separator())
+                    .gap_2()
                     .child(
-                        view()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                text("背景材质")
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .app_class(cls("text-sm text-foreground")),
-                            )
-                            .child(view().flex_row().gap_3().children(mat_buttons)),
-                    ),
-            ),
-        )
-        .into_element()
+                        text("背景材质")
+                            .font_weight(FontWeight::MEDIUM)
+                            .app_class(cls("text-sm text-foreground")),
+                    )
+                    .child(view().flex_row().gap_3().children(mat_buttons))
+                    .into_element(),
+            ],
+        ),
+    )
 }
 
 fn build_geometry_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
     let is_sys = computed(move || cfg_sig.with(|c| c.backdrop.is_system_material()));
 
-    ui::card()
-        .app_class(cls("gap-4 py-5"))
+    let ratio_block = view()
+        .flex_col()
+        .gap_2()
+        .child(slider_setting_row(
+            "宽高比",
+            None,
+            move || format_ratio(cfg_sig.with(|c| c.aspect_ratio)),
+            move || (cfg_sig.with(|c| c.aspect_ratio) * 100.0).round() as f64,
+            75.0,
+            220.0,
+            5.0,
+            move |v| store.preview(|c| c.aspect_ratio = (v as f32) / 100.0),
+            move |v| store.commit(|c| c.aspect_ratio = (v as f32) / 100.0),
+        ))
         .child(
-            ui::card_header()
-                .child(ui::card_title("尺寸与边框"))
-                .child(ui::card_description(
-                    "外框尺寸、文字大小与圆角均可独立微调，左侧边栏可实时对照效果。",
-                )),
-        )
-        .child(
-            ui::card_content().child(
-                view()
-                    .flex_col()
-                    .gap_4()
-                    .child(slider_setting_row(
-                        "外框高度",
-                        None,
-                        move || format_px(cfg_sig.with(|c| c.badge_height)),
-                        move || cfg_sig.with(|c| c.badge_height) as f64,
-                        18.0,
-                        56.0,
-                        1.0,
-                        move |v| store.preview(|c| c.badge_height = v as f32),
-                        move |v| store.commit(|c| c.badge_height = v as f32),
-                    ))
-                    .child(ui::separator())
-                    .child(slider_setting_row(
-                        "文字大小",
-                        None,
-                        move || format_px(cfg_sig.with(|c| c.font_size)),
-                        move || cfg_sig.with(|c| c.font_size) as f64,
-                        8.0,
-                        28.0,
-                        0.5,
-                        move |v| store.preview(|c| c.font_size = v as f32),
-                        move |v| store.commit(|c| c.font_size = v as f32),
-                    ))
-                    .child(ui::separator())
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap_2()
-                            .child(slider_setting_row(
-                                "宽高比",
-                                None,
-                                move || format_ratio(cfg_sig.with(|c| c.aspect_ratio)),
-                                move || (cfg_sig.with(|c| c.aspect_ratio) * 100.0).round() as f64,
-                                75.0,
-                                220.0,
-                                5.0,
-                                move |v| {
-                                    store.preview(|c| {
-                                        c.aspect_ratio = (v as f32) / 100.0;
-                                    });
-                                },
-                                move |v| {
-                                    store.commit(|c| {
-                                        c.aspect_ratio = (v as f32) / 100.0;
-                                    });
-                                },
-                            ))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(quick_f32_btn(
-                                        "1:1",
-                                        1.0,
-                                        store,
-                                        |c| c.aspect_ratio,
-                                        |c, v| c.aspect_ratio = v,
-                                    ))
-                                    .child(quick_f32_btn(
-                                        "1.3:1",
-                                        1.3,
-                                        store,
-                                        |c| c.aspect_ratio,
-                                        |c, v| c.aspect_ratio = v,
-                                    ))
-                                    .child(quick_f32_btn(
-                                        "1.5:1",
-                                        1.5,
-                                        store,
-                                        |c| c.aspect_ratio,
-                                        |c, v| c.aspect_ratio = v,
-                                    ))
-                                    .child(quick_f32_btn(
-                                        "1.8:1",
-                                        1.8,
-                                        store,
-                                        |c| c.aspect_ratio,
-                                        |c, v| c.aspect_ratio = v,
-                                    )),
-                            ),
-                    )
-                    .child(ui::separator())
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap_2()
-                            .child(slider_setting_row(
-                                "圆角",
-                                Some("系统材质下 0% 为 Win8 直角，大于 5% 启用 Windows 原生小圆角"),
-                                move || {
-                                    format!(
-                                        "{}%",
-                                        (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as i32
-                                    )
-                                },
-                                move || (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as f64,
-                                0.0,
-                                100.0,
-                                2.0,
-                                move |v| {
-                                    store.preview(|c| {
-                                        c.corner_radius = (v as f32) / 100.0;
-                                    });
-                                },
-                                move |v| {
-                                    store.commit(|c| {
-                                        c.corner_radius = (v as f32) / 100.0;
-                                    });
-                                },
-                            ))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(quick_f32_btn(
-                                        "0%",
-                                        0.0,
-                                        store,
-                                        |c| c.corner_radius,
-                                        |c, v| c.corner_radius = v,
-                                    ))
-                                    .child(quick_f32_btn(
-                                        "58%",
-                                        0.58,
-                                        store,
-                                        |c| c.corner_radius,
-                                        |c, v| c.corner_radius = v,
-                                    ))
-                                    .child(quick_f32_btn(
-                                        "100%",
-                                        1.0,
-                                        store,
-                                        |c| c.corner_radius,
-                                        |c, v| c.corner_radius = v,
-                                    )),
-                            ),
-                    )
-                    .child(ui::separator())
-                    .child(switch_setting_row(
-                        "内边框",
-                        Some("在浮窗内侧绘制经典 Win8 风格内嵌细边框"),
-                        move || cfg_sig.with(|c| c.inner_border),
-                        move |v| store.commit(|c| c.inner_border = v),
-                    ))
-                    .child(ui::separator())
-                    .child(dynamic(move || {
-                        if is_sys.get() {
-                            view()
-                                .flex_col()
-                                .gap_4()
-                                .child(slider_setting_row(
-                                    "材质染色",
-                                    Some("将当前输入法状态颜色以半透明色调混入系统材质表面"),
-                                    move || {
-                                        format!(
-                                            "{}%",
-                                            (cfg_sig.with(|c| c.material_tint) * 100.0).round()
-                                                as i32
-                                        )
-                                    },
-                                    move || {
-                                        (cfg_sig.with(|c| c.material_tint) * 100.0).round() as f64
-                                    },
-                                    0.0,
-                                    60.0,
-                                    1.0,
-                                    move |v| {
-                                        store.preview(|c| {
-                                            c.material_tint = (v as f32) / 100.0;
-                                        });
-                                    },
-                                    move |v| {
-                                        store.commit(|c| {
-                                            c.material_tint = (v as f32) / 100.0;
-                                        });
-                                    },
-                                ))
-                                .child(switch_setting_row(
-                                    "文字自动适配深浅色",
-                                    Some("系统材质下自动选择高对比度文字颜色，关闭后固定使用下方文字配色"),
-                                    move || cfg_sig.with(|c| c.auto_text_color),
-                                    move |v| store.commit(|c| c.auto_text_color = v),
-                                ))
-                                .into_element()
-                        } else {
-                            slider_setting_row(
-                                "不透明度",
-                                Some("控制纯色卡片的整体透明度"),
-                                move || {
-                                    format!(
-                                        "{}%",
-                                        (cfg_sig.with(|c| c.opacity) * 100.0).round() as i32
-                                    )
-                                },
-                                move || (cfg_sig.with(|c| c.opacity) * 100.0).round() as f64,
-                                40.0,
-                                100.0,
-                                1.0,
-                                move |v| {
-                                    store.preview(|c| {
-                                        c.opacity = (v as f32) / 100.0;
-                                    });
-                                },
-                                move |v| {
-                                    store.commit(|c| {
-                                        c.opacity = (v as f32) / 100.0;
-                                    });
-                                },
-                            )
-                        }
-                    })),
+            view().flex_row().gap_2().children(
+                [("1:1", 1.0), ("1.3:1", 1.3), ("1.5:1", 1.5), ("1.8:1", 1.8)]
+                    .into_iter()
+                    .map(|(lbl, val)| {
+                        quick_f32_btn(lbl, val, store, |c| c.aspect_ratio, |c, v| c.aspect_ratio = v)
+                    }),
             ),
         )
-        .into_element()
+        .into_element();
+
+    let radius_block = view()
+        .flex_col()
+        .gap_2()
+        .child(slider_setting_row(
+            "圆角",
+            Some("系统材质下 0% 为 Win8 直角，大于 5% 启用 Windows 原生小圆角"),
+            move || format!("{}%", (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as i32),
+            move || (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as f64,
+            0.0,
+            100.0,
+            2.0,
+            move |v| store.preview(|c| c.corner_radius = (v as f32) / 100.0),
+            move |v| store.commit(|c| c.corner_radius = (v as f32) / 100.0),
+        ))
+        .child(
+            view().flex_row().gap_2().children(
+                [("0%", 0.0), ("58%", 0.58), ("100%", 1.0)]
+                    .into_iter()
+                    .map(|(lbl, val)| {
+                        quick_f32_btn(lbl, val, store, |c| c.corner_radius, |c, v| c.corner_radius = v)
+                    }),
+            ),
+        )
+        .into_element();
+
+    let material_tail = dynamic(move || {
+        if is_sys.get() {
+            view()
+                .flex_col()
+                .gap_4()
+                .child(slider_setting_row(
+                    "材质染色",
+                    Some("将当前输入法状态颜色以半透明色调混入系统材质表面"),
+                    move || format!("{}%", (cfg_sig.with(|c| c.material_tint) * 100.0).round() as i32),
+                    move || (cfg_sig.with(|c| c.material_tint) * 100.0).round() as f64,
+                    0.0,
+                    60.0,
+                    1.0,
+                    move |v| store.preview(|c| c.material_tint = (v as f32) / 100.0),
+                    move |v| store.commit(|c| c.material_tint = (v as f32) / 100.0),
+                ))
+                .child(switch_setting_row(
+                    "文字自动适配深浅色",
+                    Some("系统材质下自动选择高对比度文字颜色，关闭后固定使用下方文字配色"),
+                    move || cfg_sig.with(|c| c.auto_text_color),
+                    move |v| store.commit(|c| c.auto_text_color = v),
+                ))
+                .into_element()
+        } else {
+            slider_setting_row(
+                "不透明度",
+                Some("控制纯色卡片的整体透明度"),
+                move || format!("{}%", (cfg_sig.with(|c| c.opacity) * 100.0).round() as i32),
+                move || (cfg_sig.with(|c| c.opacity) * 100.0).round() as f64,
+                40.0,
+                100.0,
+                1.0,
+                move |v| store.preview(|c| c.opacity = (v as f32) / 100.0),
+                move |v| store.commit(|c| c.opacity = (v as f32) / 100.0),
+            )
+        }
+    })
+    .into_element();
+
+    section_card(
+        "尺寸与边框",
+        Some("外框尺寸、文字大小与圆角均可独立微调，左侧边栏可实时对照效果。"),
+        None,
+        divided_stack(
+            "gap-4",
+            vec![
+                slider_setting_row(
+                    "外框高度",
+                    None,
+                    move || format_px(cfg_sig.with(|c| c.badge_height)),
+                    move || cfg_sig.with(|c| c.badge_height) as f64,
+                    18.0,
+                    56.0,
+                    1.0,
+                    move |v| store.preview(|c| c.badge_height = v as f32),
+                    move |v| store.commit(|c| c.badge_height = v as f32),
+                ),
+                slider_setting_row(
+                    "文字大小",
+                    None,
+                    move || format_px(cfg_sig.with(|c| c.font_size)),
+                    move || cfg_sig.with(|c| c.font_size) as f64,
+                    8.0,
+                    28.0,
+                    0.5,
+                    move |v| store.preview(|c| c.font_size = v as f32),
+                    move |v| store.commit(|c| c.font_size = v as f32),
+                ),
+                ratio_block,
+                radius_block,
+                switch_setting_row(
+                    "内边框",
+                    Some("在浮窗内侧绘制经典 Win8 风格内嵌细边框"),
+                    move || cfg_sig.with(|c| c.inner_border),
+                    move |v| store.commit(|c| c.inner_border = v),
+                ),
+                material_tail,
+            ],
+        ),
+    )
 }
 
 fn quick_f32_btn(
@@ -960,21 +711,17 @@ fn quick_f32_btn(
     ui::button(label)
         .xs()
         .variant(move || {
-            let cur = cfg_sig.with(get);
-            if (cur - target).abs() < 0.03 {
+            if (cfg_sig.with(get) - target).abs() < 0.03 {
                 ui::ButtonVariant::Secondary
             } else {
                 ui::ButtonVariant::Outline
             }
         })
-        .on_press(move || {
-            store.commit(|c| set(c, target));
-        })
+        .on_press(move || store.commit(|c| set(c, target)))
         .into_element()
 }
 
-/// Floating popover color picker using NSH's built-in `ui::popover()` + `nsh_base::color_picker()`
-/// with per-slot memoization so unrelated slider drags never re-format HEX labels.
+/// Floating popover color picker using NSH's built-in `ui::popover()` + `nsh_base::color_picker()`.
 pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
     let chips: Vec<AnyElement> = ColorSlot::ALL
@@ -1018,139 +765,106 @@ pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
                 .map(|sw| {
                     nsh_base::color_swatch()
                         .color(Some(rgb_to_hsla(sw)))
-                        .app_class(cls(
-                            "size-5 rounded-sm border border-border cursor-pointer",
-                        ))
+                        .app_class(cls("size-5 rounded-sm border border-border cursor-pointer"))
                         .into_element()
                 })
                 .collect();
+
+            let picker_body = view()
+                .flex_col()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .app_class(cls("border-border"))
+                                        .bg(move || rgb_col(slot_rgb.get())),
+                                )
+                                .child(
+                                    text(slot.label())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .app_class(cls("text-xs text-foreground")),
+                                ),
+                        )
+                        .child(
+                            text(move || format_hex(slot_rgb.get()))
+                                .app_class(cls("text-xs font-mono text-muted-foreground")),
+                        ),
+                )
+                .child(
+                    nsh_base::color_area()
+                        .app_class(cls("w-full h-36 rounded-md"))
+                        .panel_class(cls("rounded-md border border-border"))
+                        .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
+                        .fill_thumb(true),
+                )
+                .child(
+                    nsh_base::color_slider()
+                        .color_space(ColorSpace::Hsb)
+                        .channel(ColorChannel::Hue)
+                        .app_class(cls("w-full h-5 flex items-center"))
+                        .track_class(cls("h-3 w-full rounded-full"))
+                        .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
+                        .fill_thumb(true),
+                )
+                .child(view().flex_row().flex_wrap().gap_1p5().children(swatches))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(text("HEX").app_class(cls("text-xs text-muted-foreground shrink-0")))
+                        .child(
+                            nsh_base::color_field()
+                                .format(ColorFormat::Hex)
+                                .app_class(cls(
+                                    "h-8 flex-1 rounded-md border border-input \
+                                     bg-transparent px-2.5 text-xs font-mono text-foreground",
+                                )),
+                        ),
+                );
 
             ui::popover()
                 .side(Placement::Top)
                 .align(Align::Start)
                 .trigger(trigger)
                 .child(
-                    ui::popover_content()
-                        .app_class(cls("w-64 p-3"))
-                        .child(
-                            nsh_base::color_picker()
-                                .value(move || Some(rgb_to_hsla(slot_rgb.get())))
-                                .on_change(move |e: &ColorPickerEvent| {
-                                    if let ColorPickerEvent::Change(hsla, _) = e {
-                                        let rgb = hsla_to_rgb(*hsla);
-                                        store.preview(|c| slot.set(c, rgb));
-                                    }
-                                })
-                                .on_change_end(move |e: &ColorPickerEvent| {
-                                    if let ColorPickerEvent::ChangeEnd(hsla, _) = e {
-                                        let rgb = hsla_to_rgb(*hsla);
-                                        store.commit(|c| slot.set(c, rgb));
-                                    }
-                                })
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .gap_3()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            view()
-                                                                .w(px(14.0))
-                                                                .h(px(14.0))
-                                                                .rounded(px(4.0))
-                                                                .border_1()
-                                                                .app_class(cls("border-border"))
-                                                                .bg(move || {
-                                                                    rgb_col(slot_rgb.get())
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            text(slot.label())
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .app_class(cls(
-                                                                    "text-xs text-foreground",
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(move || format_hex(slot_rgb.get()))
-                                                        .app_class(cls(
-                                                            "text-xs font-mono text-muted-foreground",
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            nsh_base::color_area()
-                                                .app_class(cls("w-full h-36 rounded-md"))
-                                                .panel_class(cls(
-                                                    "rounded-md border border-border",
-                                                ))
-                                                .thumb_class(cls(
-                                                    "size-4 rounded-full border-2 border-white shadow-md",
-                                                ))
-                                                .fill_thumb(true),
-                                        )
-                                        .child(
-                                            nsh_base::color_slider()
-                                                .color_space(ColorSpace::Hsb)
-                                                .channel(ColorChannel::Hue)
-                                                .app_class(cls("w-full h-5 flex items-center"))
-                                                .track_class(cls("h-3 w-full rounded-full"))
-                                                .thumb_class(cls(
-                                                    "size-4 rounded-full border-2 border-white shadow-md",
-                                                ))
-                                                .fill_thumb(true),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap_1p5()
-                                                .children(swatches),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    text("HEX").app_class(cls(
-                                                        "text-xs text-muted-foreground shrink-0",
-                                                    )),
-                                                )
-                                                .child(
-                                                    nsh_base::color_field()
-                                                        .format(ColorFormat::Hex)
-                                                        .app_class(cls(
-                                                            "h-8 flex-1 rounded-md border border-input \
-                                                             bg-transparent px-2.5 text-xs font-mono text-foreground",
-                                                        )),
-                                                ),
-                                        ),
-                                ),
-                        ),
+                    ui::popover_content().app_class(cls("w-64 p-3")).child(
+                        nsh_base::color_picker()
+                            .value(move || Some(rgb_to_hsla(slot_rgb.get())))
+                            .on_change(move |e: &ColorPickerEvent| {
+                                if let ColorPickerEvent::Change(hsla, _) = e {
+                                    store.preview(|c| slot.set(c, hsla_to_rgb(*hsla)));
+                                }
+                            })
+                            .on_change_end(move |e: &ColorPickerEvent| {
+                                if let ColorPickerEvent::ChangeEnd(hsla, _) = e {
+                                    store.commit(|c| slot.set(c, hsla_to_rgb(*hsla)));
+                                }
+                            })
+                            .child(picker_body),
+                    ),
                 )
                 .into_element()
         })
         .collect();
 
-    ui::card()
-        .app_class(cls("gap-4 py-5"))
-        .child(
-            ui::card_header()
-                .child(ui::card_title("状态配色"))
-                .child(ui::card_description(
-                    "点击任意状态色块即可弹出浮层取色器，支持色域拖拽、色相条与 HEX 输入。",
-                )),
-        )
-        .child(ui::card_content().child(view().flex_row().flex_wrap().gap_2().children(chips)))
-        .into_element()
+    section_card(
+        "状态配色",
+        Some("点击任意状态色块即可弹出浮层取色器，支持色域拖拽、色相条与 HEX 输入。"),
+        None,
+        view().flex_row().flex_wrap().gap_2().children(chips).into_element(),
+    )
 }

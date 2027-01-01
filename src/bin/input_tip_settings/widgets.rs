@@ -1,6 +1,7 @@
 use input_tip::config::{AppConfig, notify_daemon_reload};
 use nsh_base::SliderValue;
 use nsh_core::{Color, prelude::*};
+use nsh_shadcn::{self as ui, IconName};
 use std::time::{Duration, Instant, SystemTime};
 
 /// macOS-style filled CapsLock up-arrow + base bar SVG (matches SDF vector glyph in overlay).
@@ -22,26 +23,30 @@ impl ConfigStore {
         self.cfg.set(next);
     }
 
-    /// Persist `config.toml` and notify daemon once without touching `HKCU\Run`.
-    pub(crate) fn commit(self, mutate: impl FnOnce(&mut AppConfig)) {
-        self.preview(mutate);
+    fn save_and_notify(self, sync_autostart: bool) {
         let cfg = self.cfg.get_untracked();
-        if cfg.save_config_only().is_ok() {
+        let ok = if sync_autostart {
+            cfg.save().is_ok()
+        } else {
+            cfg.save_config_only().is_ok()
+        };
+        if ok {
             self.last_mtime.set(AppConfig::config_mtime());
             self.last_local_commit.set(Some(Instant::now()));
             notify_daemon_reload();
         }
     }
 
+    /// Persist `config.toml` and notify daemon once without touching `HKCU\Run`.
+    pub(crate) fn commit(self, mutate: impl FnOnce(&mut AppConfig)) {
+        self.preview(mutate);
+        self.save_and_notify(false);
+    }
+
     /// Persist `config.toml` AND sync `HKCU\Run` autostart registry.
     pub(crate) fn commit_with_autostart(self, mutate: impl FnOnce(&mut AppConfig)) {
         self.preview(mutate);
-        let cfg = self.cfg.get_untracked();
-        if cfg.save().is_ok() {
-            self.last_mtime.set(AppConfig::config_mtime());
-            self.last_local_commit.set(Some(Instant::now()));
-            notify_daemon_reload();
-        }
+        self.save_and_notify(true);
     }
 
     pub(crate) fn recently_committed(self) -> bool {
@@ -82,15 +87,94 @@ pub(crate) fn format_hex(c: [u8; 3]) -> String {
 }
 
 pub(crate) fn format_ratio(r: f32) -> String {
-    let s = format!("{:.2}", r);
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}:1")
+    let s = format!("{r:.2}");
+    format!("{}:1", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
 pub(crate) fn format_px(v: f32) -> String {
-    let s = format!("{:.1}", v);
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed} px")
+    let s = format!("{v:.1}");
+    format!("{} px", s.trim_end_matches('0').trim_end_matches('.'))
+}
+
+pub(crate) fn section_card(
+    title: &'static str,
+    description: Option<&'static str>,
+    action: Option<AnyElement>,
+    body: AnyElement,
+) -> AnyElement {
+    let mut header = ui::card_header().child(ui::card_title(title));
+    if let Some(desc) = description {
+        header = header.child(ui::card_description(desc));
+    }
+    if let Some(act) = action {
+        header = header.action(ui::card_action().child(act));
+    }
+    ui::card()
+        .app_class(cls("gap-4 py-5"))
+        .child(header)
+        .child(ui::card_content().child(body))
+        .into_element()
+}
+
+pub(crate) fn divided_stack(gap_class: &'static str, items: Vec<AnyElement>) -> AnyElement {
+    let mut children = Vec::with_capacity(items.len().saturating_mul(2));
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            children.push(ui::separator().into_element());
+        }
+        children.push(item);
+    }
+    view()
+        .flex_col()
+        .app_class(cls(gap_class))
+        .children(children)
+        .into_element()
+}
+
+pub(crate) fn selectable_option_card(
+    title: &'static str,
+    description: Option<&'static str>,
+    selected: Memo<bool>,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let mut card = view()
+        .flex_1()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .cursor_pointer()
+        .app_class(move || {
+            if selected.get() {
+                cls("border-2 border-primary bg-primary/5")
+            } else {
+                cls("border border-border bg-card hover:bg-accent/50")
+            }
+        })
+        .on_press(on_press)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .app_class(cls("text-sm text-foreground")),
+                )
+                .child(dynamic(move || {
+                    selected.get().then(|| {
+                        ui::icon(IconName::Check)
+                            .app_class(cls("size-4 text-primary"))
+                            .into_element()
+                    })
+                })),
+        );
+    if let Some(desc) = description {
+        card = card.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
+    }
+    card.into_element()
 }
 
 pub(crate) fn native_switch(
@@ -129,9 +213,7 @@ pub(crate) fn native_slider(
         .value(move || Some(SliderValue::Single(value())))
         .on_change(move |v: &SliderValue| on_change(v.end()))
         .on_change_end(move |v: &SliderValue| on_commit(v.end()))
-        .app_class(cls(
-            "relative flex w-full items-center select-none disabled:opacity-50",
-        ))
+        .app_class(cls("relative flex w-full items-center select-none disabled:opacity-50"))
         .track_class(cls("relative flex flex-1 items-center h-6 cursor-pointer"))
         .indicator_class(cls("relative h-1.5 w-full rounded-full bg-muted"))
         .range_class(cls("absolute h-full rounded-full bg-primary"))
@@ -141,28 +223,31 @@ pub(crate) fn native_slider(
         ))
 }
 
+fn setting_label_col(title: &'static str, description: Option<&'static str>) -> AnyElement {
+    let mut col = view().flex_col().gap_0p5().flex_1().child(
+        text(title)
+            .font_weight(FontWeight::MEDIUM)
+            .app_class(cls("text-sm text-foreground")),
+    );
+    if let Some(desc) = description {
+        col = col.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
+    }
+    col.into_element()
+}
+
 pub(crate) fn switch_setting_row(
     title: &'static str,
     description: Option<&'static str>,
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
-    let mut label_col = view().flex_col().gap_0p5().flex_1().child(
-        text(title)
-            .font_weight(FontWeight::MEDIUM)
-            .app_class(cls("text-sm text-foreground")),
-    );
-    if let Some(desc) = description {
-        label_col = label_col.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
-    }
-
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_4()
         .py_0p5()
-        .child(label_col)
+        .child(setting_label_col(title, description))
         .child(native_switch(checked, on_change))
         .into_element()
 }
@@ -179,16 +264,6 @@ pub(crate) fn slider_setting_row(
     on_change: impl Fn(f64) + 'static,
     on_commit: impl Fn(f64) + 'static,
 ) -> AnyElement {
-    let mut header_left = view().flex_col().gap_0p5().flex_1().child(
-        text(title)
-            .font_weight(FontWeight::MEDIUM)
-            .app_class(cls("text-sm text-foreground")),
-    );
-    if let Some(desc) = description {
-        header_left =
-            header_left.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
-    }
-
     view()
         .flex_col()
         .gap_1()
@@ -198,7 +273,7 @@ pub(crate) fn slider_setting_row(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(header_left)
+                .child(setting_label_col(title, description))
                 .child(
                     view()
                         .px_2()
