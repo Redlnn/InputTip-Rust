@@ -798,6 +798,36 @@ fn resolve_caret_and_source(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_is_editable(
+    win32_class: &str,
+    has_chromium_render_hwnd: bool,
+    any_readonly: bool,
+    uia_succeeded: bool,
+    uia_editable: bool,
+    chromium_a11y_state: ChromiumA11yState,
+    has_gui_caret: bool,
+    has_msaa_caret: bool,
+    is_win32_edit: bool,
+) -> bool {
+    if any_readonly {
+        return false;
+    }
+    let is_shared_wpf_hwnd = win32_class.starts_with("HwndWrapper[");
+    // On shared-HWND Chromium/Electron windows where UIA already returned an active semantic DOM
+    // node (not a cold bare Win32 container), trust UIA's editability verdict instead of letting
+    // a stale tab-wide `OBJID_CARET` on `Chrome_RenderWidgetHostHWND` mark non-input web areas editable.
+    let is_active_chromium_uia = (has_chromium_render_hwnd
+        || win32_class.starts_with("Chrome_WidgetWin"))
+        && uia_succeeded
+        && chromium_a11y_state == ChromiumA11yState::Active;
+    if is_shared_wpf_hwnd || is_active_chromium_uia {
+        uia_succeeded && uia_editable
+    } else {
+        has_gui_caret || uia_editable || has_msaa_caret || is_win32_edit
+    }
+}
+
 fn is_prefer_uia_class(win32_class: &str) -> bool {
     win32_class.starts_with("Windows.UI.")
         || win32_class.starts_with("Microsoft.UI.")
@@ -1313,13 +1343,17 @@ fn run_full_caret_probe(
         uia_out.synthesized_edit_caret,
     );
 
-    let is_shared_wpf_hwnd = win32_class.starts_with("HwndWrapper[");
-    let is_editable = !any_readonly
-        && if is_shared_wpf_hwnd {
-            uia_out.succeeded && uia_out.editable
-        } else {
-            gui_caret.is_some() || uia_out.editable || msaa_caret.is_some() || is_win32_edit
-        };
+    let is_editable = resolve_is_editable(
+        win32_class,
+        chromium_render_hwnd.is_some(),
+        any_readonly,
+        uia_out.succeeded,
+        uia_out.editable,
+        uia_out.chromium_a11y_state,
+        gui_caret.is_some(),
+        msaa_caret.is_some(),
+        is_win32_edit,
+    );
 
     if trigger != TriggerKind::CaretFollow {
         state.last_editable_focus = (is_editable && focus_hwnd_raw != 0).then_some(LastEditableFocus {
@@ -1446,6 +1480,49 @@ mod tests {
             should_advance_chromium_wake(&mut stages, 0x100, ChromiumA11yState::ColdNeedsMsaaWake),
             None
         );
+    }
+
+    #[test]
+    fn active_chromium_uia_non_editable_node_is_not_overridden_by_stale_msaa_caret() {
+        // Clicking a non-input Chrome webpage element (Document / Group / Button) with a stale
+        // tab-wide MSAA OBJID_CARET must stay non-editable.
+        assert!(!resolve_is_editable(
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            true,
+            false,
+            ChromiumA11yState::Active,
+            false,
+            true,
+            false,
+        ));
+
+        // Genuine editable Chrome / VS Code / NTQQ input stays editable.
+        assert!(resolve_is_editable(
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            true,
+            true,
+            ChromiumA11yState::Active,
+            false,
+            true,
+            false,
+        ));
+
+        // Cold bare Chromium container (before UIA tree wakes) can still use live MSAA caret.
+        assert!(resolve_is_editable(
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            true,
+            false,
+            ChromiumA11yState::ColdNeedsMsaaWake,
+            false,
+            true,
+            false,
+        ));
     }
 
     #[test]

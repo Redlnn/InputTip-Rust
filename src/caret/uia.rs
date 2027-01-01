@@ -260,12 +260,18 @@ pub(super) struct UiaProbeOutcome {
     pub uia_class: String,
 }
 
+fn is_native_chromium_framework(framework_id: &str) -> bool {
+    framework_id.eq_ignore_ascii_case("Chrome")
+        || framework_id.eq_ignore_ascii_case("MicrosoftEdge")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_uia_editable_and_terminal(
     ctrl_type: UIA_CONTROLTYPE_ID,
     uia_cls: &str,
     auto_id: &str,
     win32_class: &str,
+    is_native_chromium_uia: bool,
     has_value_pattern: bool,
     has_text_edit_pattern: bool,
     tp2_active: bool,
@@ -275,12 +281,16 @@ fn classify_uia_editable_and_terminal(
     let is_edit_ctrl = ctrl_type == UIA_EditControlTypeId;
     let is_root_web_area = auto_id == "RootWebArea";
     let is_writable_combo_or_doc = if is_root_web_area {
-        // A read-only browser page RootWebArea exposes a URL ValuePattern;
-        // only treat RootWebArea as editable when an active caret/TextEdit pattern exists.
-        tp2_active || has_text_edit_pattern || msaa_render_caret
+        // A read-only browser page RootWebArea exposes a URL ValuePattern, and on native
+        // Chromium UIA can also expose TextPattern2 or a stale render-HWND MSAA caret from
+        // a previously focused input on the same tab. Require TextEditPattern on native
+        // Chromium UIA; allow TP2 / render-HWND MSAA only on legacy MSAA-bridge hosts.
+        has_text_edit_pattern || (!is_native_chromium_uia && (tp2_active || msaa_render_caret))
     } else if ctrl_type == UIA_DocumentControlTypeId {
-        // Read-only Firefox / browser documents expose ValuePattern; require an active caret or TextEdit.
-        tp2_active || has_text_edit_pattern
+        // Read-only browser / iframe documents can expose ValuePattern (and TextPattern2 on
+        // native Chromium UIA); require TextEditPattern on native Chromium UIA, or active TP2
+        // / TextEdit on non-Chromium document editors (Word, RichEdit, WPF, Firefox).
+        has_text_edit_pattern || (!is_native_chromium_uia && tp2_active)
     } else if ctrl_type == UIA_ComboBoxControlTypeId {
         // Non-editable HTML `<select>` / dropdowns lack TextPattern2 / TextEditPattern;
         // editable combo boxes expose an inner Edit child or TextPattern2 / TextEditPattern.
@@ -300,8 +310,10 @@ fn classify_uia_editable_and_terminal(
         || (win32_class == "CASCADIA_HOSTING_WINDOW_CLASS"
             && (uia_cls.is_empty() || ctrl_type == UIA_DocumentControlTypeId));
 
+    let allow_tp2_alone =
+        !is_root_web_area && !(is_native_chromium_uia && ctrl_type == UIA_DocumentControlTypeId);
     let editable = is_edit_ctrl
-        || tp2_active
+        || (allow_tp2_alone && tp2_active)
         || has_text_edit_pattern
         || is_writable_combo_or_doc
         || is_terminal_cls;
@@ -379,9 +391,10 @@ pub(super) fn probe_uia_focused_element(
             .is_ok()
     };
     let is_root_web_area = auto_id == "RootWebArea";
-    // Exempt browser `RootWebArea` whose URL `ValuePattern` reports `IsReadOnly == true` even when
-    // an inner contenteditable / editor is active.
-    if has_value_pattern && !is_root_web_area {
+    let is_native_chromium_uia = is_native_chromium_framework(&framework_id);
+    // Respect `Value.IsReadOnly == true` on `RootWebArea` unless the document itself exposes
+    // `TextEditPattern` (e.g. a full-page `designMode="on"` / `contenteditable` document).
+    if has_value_pattern && (!is_root_web_area || !has_text_edit_pattern) {
         out.readonly = unsafe { el.GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId) }
             .ok()
             .and_then(|v| variant_to_bool(&v))
@@ -475,6 +488,7 @@ pub(super) fn probe_uia_focused_element(
         &uia_cls,
         &auto_id,
         input.win32_class,
+        is_native_chromium_uia,
         has_value_pattern,
         has_text_edit_pattern,
         tp2_active,
@@ -924,9 +938,7 @@ fn classify_chromium_a11y_state(
     if !is_bare_container {
         return ChromiumA11yState::Active;
     }
-    if framework_id.eq_ignore_ascii_case("Chrome")
-        || framework_id.eq_ignore_ascii_case("MicrosoftEdge")
-    {
+    if is_native_chromium_framework(framework_id) {
         ChromiumA11yState::NativeUiaWarmingUp
     } else {
         ChromiumA11yState::ColdNeedsMsaaWake
@@ -1063,6 +1075,7 @@ mod tests {
             "",
             "",
             "MozillaWindowClass",
+            false,
             true,
             false,
             false,
@@ -1071,12 +1084,74 @@ mod tests {
         );
         assert!(!doc_ed);
 
+        // Read-only Chrome RootWebArea / iframe Document must NOT become editable even if
+        // Chromium exposes TextPattern2 or a stale render-HWND MSAA caret from an earlier input.
+        let (chrome_root_ed, _) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "",
+            "RootWebArea",
+            "Chrome_WidgetWin_1",
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!chrome_root_ed);
+
+        let (chrome_iframe_ed, _) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "",
+            "",
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!chrome_iframe_ed);
+
+        // Full-page editable Chrome document (designMode="on" / contenteditable) with TextEditPattern IS editable.
+        let (chrome_editable_doc, _) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "",
+            "RootWebArea",
+            "Chrome_WidgetWin_1",
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(chrome_editable_doc);
+
+        // Legacy MSAA-bridge Electron RootWebArea (non-native Chromium UIA, e.g. NTQQ) with live
+        // render-HWND MSAA caret remains editable.
+        let (legacy_electron_ed, _) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "",
+            "RootWebArea",
+            "Chrome_WidgetWin_1",
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(legacy_electron_ed);
+
         // HTML `<select>` ComboBox with ValuePattern but no TextEdit/TP2 is NOT editable
         let (sel_ed, _) = classify_uia_editable_and_terminal(
             UIA_ComboBoxControlTypeId,
             "",
             "",
             "Chrome_WidgetWin_1",
+            true,
             true,
             false,
             false,
@@ -1096,6 +1171,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(!tab_ed && !tab_term);
 
@@ -1105,6 +1181,7 @@ mod tests {
             "TermControl",
             "",
             "CASCADIA_HOSTING_WINDOW_CLASS",
+            false,
             false,
             false,
             true,
