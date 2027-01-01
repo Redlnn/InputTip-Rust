@@ -18,8 +18,9 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use uia::{
-    UiaProbeInput, UiaProbeOutcome, build_cache_request, build_follow_cache_request,
-    create_focus_handler, probe_uia_caret_follow, probe_uia_focused_element,
+    ChromiumA11yState, UiaProbeInput, UiaProbeOutcome, build_cache_request,
+    build_follow_cache_request, create_focus_handler, probe_uia_caret_follow,
+    probe_uia_focused_element,
 };
 use win32::{
     extract_gui_caret, extract_msaa_caret, find_chromium_render_hwnd, rect_within_bounds,
@@ -626,24 +627,31 @@ fn maybe_schedule_a11y_retry(
     target: &FocusTarget,
     is_shell_ui: bool,
     chromium_render_hwnd: Option<HWND>,
+    chromium_a11y_state: ChromiumA11yState,
     state: &mut ProbeWorkerState,
 ) -> bool {
-    // Electron / Chromium (e.g. NTQQ `QQ.exe`) keeps AXMode::kNone until `Chrome_RenderWidgetHostHWND`
-    // receives WM_GETOBJECT(OBJID_CLIENT) / AccessibleObjectFromWindow(OBJID_CLIENT).
-    // Wake it once per render HWND and request a single 180ms follow-up probe!
-    if let Some(render_hwnd) = chromium_render_hwnd {
+    // Older Electron / Chromium (e.g. NTQQ) keeps AXMode::kNone on `Chrome_RenderWidgetHostHWND`
+    // until it receives `OBJID_CLIENT`. Only send `OBJID_CLIENT` when UIA failed or returned a
+    // bare Win32/Views container (`ColdNeedsMsaaWake`); when Chromium's native UIA provider
+    // already answered (`Active` / `NativeUiaWarmingUp`), avoid forcing legacy MSAA `OBJID_CLIENT`,
+    // which escalates Chromium/Electron into full screen-reader mode (`kAXModeComplete`).
+    if chromium_a11y_state != ChromiumA11yState::Active
+        && let Some(render_hwnd) = chromium_render_hwnd
+    {
         if state.woken_chromium_hwnds.len() > 64 {
             state
                 .woken_chromium_hwnds
                 .retain(|&raw| unsafe { IsWindow(Some(HWND(raw as *mut c_void))).as_bool() });
         }
         if state.woken_chromium_hwnds.insert(render_hwnd.0 as isize) {
-            wake_chromium_accessibility(render_hwnd);
+            if chromium_a11y_state == ChromiumA11yState::ColdNeedsMsaaWake {
+                wake_chromium_accessibility(render_hwnd);
+            }
             if logger::is_enabled() {
                 logger::log_event(
                     "chromium_a11y",
                     &format!(
-                        "woke proc='{}' render_hwnd=0x{:X}",
+                        "retry state={chromium_a11y_state:?} proc='{}' render_hwnd=0x{:X}",
                         target.process_name, render_hwnd.0 as usize
                     ),
                 );
@@ -656,6 +664,38 @@ fn maybe_schedule_a11y_retry(
     // animate focus into `SearchTextBox` ~80–150ms after foreground switch; schedule one retry
     // when the initial probe hasn't found the search Edit yet.
     is_shell_ui && should_retry_shell_probe(&mut state.shell_retry_state, target.fg_hwnd.0 as isize)
+}
+
+fn resolve_caret_and_source(
+    prefer_uia: bool,
+    gui_caret: Option<ScreenRect>,
+    uia_caret: Option<ScreenRect>,
+    msaa_caret: Option<ScreenRect>,
+    synthesized_caret: Option<ScreenRect>,
+) -> (Option<ScreenRect>, CaretSource) {
+    if prefer_uia {
+        if uia_caret.is_some() {
+            (uia_caret, CaretSource::Uia)
+        } else if gui_caret.is_some() {
+            (gui_caret, CaretSource::Gui)
+        } else if msaa_caret.is_some() {
+            (msaa_caret, CaretSource::Msaa)
+        } else if synthesized_caret.is_some() {
+            (synthesized_caret, CaretSource::Synthesized)
+        } else {
+            (None, CaretSource::None)
+        }
+    } else if gui_caret.is_some() {
+        (gui_caret, CaretSource::Gui)
+    } else if uia_caret.is_some() {
+        (uia_caret, CaretSource::Uia)
+    } else if msaa_caret.is_some() {
+        (msaa_caret, CaretSource::Msaa)
+    } else if synthesized_caret.is_some() {
+        (synthesized_caret, CaretSource::Synthesized)
+    } else {
+        (None, CaretSource::None)
+    }
 }
 
 fn is_prefer_uia_class(win32_class: &str) -> bool {
@@ -920,9 +960,12 @@ unsafe fn execute_probe(
         && prev.focus_hwnd == focus_hwnd_raw
         && !prev.is_password
     {
-        if prev.caret_source == CaretSource::Msaa
-            && let Some(mc) = probe_msaa_fallback(&target, chromium_render_hwnd, prev.element_bounds, false)
-        {
+        if prev.caret_source == CaretSource::Msaa {
+            // Stay strictly on MSAA `OBJID_CARET` for confirmed MSAA-backed editors (e.g.
+            // Chromium/Electron `AXSystemCaretWin`): never fall through to `TextPattern::GetSelection`,
+            // which on virtualized editors can return the start-of-line rect and cause horizontal jumps.
+            // Omit stale `prev.element_bounds` so cursor movement across lines is not clipped.
+            let mc = probe_msaa_fallback(&target, chromium_render_hwnd, None, false);
             return Some(ProbeSnapshot {
                 trigger,
                 fg_hwnd: target.fg_hwnd.0 as isize,
@@ -935,7 +978,7 @@ unsafe fn execute_probe(
                 is_fullscreen,
                 terminal_awaiting_prompt: false,
                 retry_a11y_probe: false,
-                caret_rect: Some(mc),
+                caret_rect: mc,
                 status,
             });
         }
@@ -997,42 +1040,28 @@ unsafe fn execute_probe(
     });
 
     // Stage 4: MSAA AccessibleObjectFromWindow(OBJID_CARET)
-    let msaa_caret = if gui_caret.is_none() && uia_out.caret.is_none() {
-        probe_msaa_fallback(
-            &target,
-            chromium_render_hwnd,
-            uia_out.element_bounds,
-            uia_out.msaa_tried_focus_and_render,
-        )
-    } else {
-        None
-    };
+    let msaa_caret = uia_out.msaa_caret.or_else(|| {
+        if gui_caret.is_none() && uia_out.caret.is_none() {
+            probe_msaa_fallback(
+                &target,
+                chromium_render_hwnd,
+                uia_out.element_bounds,
+                uia_out.msaa_tried_focus_and_render,
+            )
+        } else {
+            None
+        }
+    });
 
     // Prefer UIA caret on modern UWP/WinUI/WPF windows, otherwise GUI -> UIA -> MSAA,
     // and finally synthesized single-line Edit box caret (empty XAML SearchBox / WinUI TextBox).
-    let (caret_rect, caret_source) = if prefer_uia {
-        if uia_out.caret.is_some() {
-            (uia_out.caret, CaretSource::Uia)
-        } else if gui_caret.is_some() {
-            (gui_caret, CaretSource::Gui)
-        } else if msaa_caret.is_some() {
-            (msaa_caret, CaretSource::Msaa)
-        } else if uia_out.synthesized_edit_caret.is_some() {
-            (uia_out.synthesized_edit_caret, CaretSource::Synthesized)
-        } else {
-            (None, CaretSource::None)
-        }
-    } else if gui_caret.is_some() {
-        (gui_caret, CaretSource::Gui)
-    } else if uia_out.caret.is_some() {
-        (uia_out.caret, CaretSource::Uia)
-    } else if msaa_caret.is_some() {
-        (msaa_caret, CaretSource::Msaa)
-    } else if uia_out.synthesized_edit_caret.is_some() {
-        (uia_out.synthesized_edit_caret, CaretSource::Synthesized)
-    } else {
-        (None, CaretSource::None)
-    };
+    let (caret_rect, caret_source) = resolve_caret_and_source(
+        prefer_uia,
+        gui_caret,
+        uia_out.caret,
+        msaa_caret,
+        uia_out.synthesized_edit_caret,
+    );
 
     let is_win32_edit = is_native_single_control_edit || is_edit_like_hwnd;
     let is_shared_wpf_hwnd = win32_class.starts_with("HwndWrapper[");
@@ -1056,7 +1085,13 @@ unsafe fn execute_probe(
 
     let retry_a11y_probe = (!is_editable || caret_rect.is_none())
         && trigger != TriggerKind::CaretFollow
-        && maybe_schedule_a11y_retry(&target, is_shell_ui, chromium_render_hwnd, state);
+        && maybe_schedule_a11y_retry(
+            &target,
+            is_shell_ui,
+            chromium_render_hwnd,
+            uia_out.chromium_a11y_state,
+            state,
+        );
 
     if logger::is_enabled() {
         let src = match caret_source {
@@ -1069,17 +1104,21 @@ unsafe fn execute_probe(
         logger::log_event(
             "probe",
             &format!(
-                "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} hash=0x{:X} edit={} pwd={} retry={} src={} rect={:?} status={:?}",
+                "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} uia_ok={} ct={} uia_cls='{}' hash=0x{:X} edit={} pwd={} retry={} src={} rect={:?} bounds={:?} status={:?}",
                 trigger,
                 target.process_name,
                 win32_class,
                 target.focus_hwnd.0 as usize,
+                uia_out.succeeded,
+                uia_out.ctrl_type,
+                uia_out.uia_class,
                 uia_out.element_hash,
                 is_editable,
                 is_password,
                 retry_a11y_probe,
                 src,
                 caret_rect,
+                uia_out.element_bounds,
                 status
             ),
         );
@@ -1120,6 +1159,49 @@ fn should_retry_shell_probe(state: &mut Option<(isize, Instant)>, fg_hwnd_raw: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_caret_and_source_preserves_msaa_classification_separately_from_uia() {
+        let msaa_rect = ScreenRect {
+            left: 1095,
+            top: 200,
+            right: 1096,
+            bottom: 241,
+        };
+        let uia_rect = ScreenRect {
+            left: 864,
+            top: 201,
+            right: 866,
+            bottom: 240,
+        };
+        let gui_rect = ScreenRect {
+            left: 300,
+            top: 100,
+            right: 302,
+            bottom: 120,
+        };
+
+        // When UIA TextPattern2 misses and MSAA succeeds, source MUST be CaretSource::Msaa
+        // so CaretFollow stays on OBJID_CARET instead of falling back to TextPattern1.
+        assert_eq!(
+            resolve_caret_and_source(false, None, None, Some(msaa_rect), None),
+            (Some(msaa_rect), CaretSource::Msaa)
+        );
+        assert_eq!(
+            resolve_caret_and_source(true, None, None, Some(msaa_rect), None),
+            (Some(msaa_rect), CaretSource::Msaa)
+        );
+
+        // Native UIA / GUI preference ordering stays intact.
+        assert_eq!(
+            resolve_caret_and_source(false, Some(gui_rect), Some(uia_rect), Some(msaa_rect), None),
+            (Some(gui_rect), CaretSource::Gui)
+        );
+        assert_eq!(
+            resolve_caret_and_source(true, Some(gui_rect), Some(uia_rect), Some(msaa_rect), None),
+            (Some(uia_rect), CaretSource::Uia)
+        );
+    }
 
     #[test]
     fn caret_follow_gui_fast_path_accepts_custom_windows_and_rejects_wpf_uwp_and_stale_carets() {

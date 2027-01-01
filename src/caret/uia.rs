@@ -12,18 +12,19 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Character, TextUnit_Line, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_IsPasswordPropertyId,
-    UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId,
-    UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
+    UIA_GroupControlTypeId, UIA_IsPasswordPropertyId, UIA_PaneControlTypeId,
+    UIA_RuntimeIdPropertyId, UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BOOL, BSTR, Ref, implement};
@@ -64,6 +65,8 @@ pub(super) unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutom
         let _ = req.AddProperty(UIA_ValueIsReadOnlyPropertyId);
         let _ = req.AddProperty(UIA_ClassNamePropertyId);
         let _ = req.AddProperty(UIA_AutomationIdPropertyId);
+        let _ = req.AddProperty(UIA_RuntimeIdPropertyId);
+        let _ = req.AddProperty(UIA_FrameworkIdPropertyId);
         let _ = req.AddPattern(UIA_TextPattern2Id);
         let _ = req.AddPattern(UIA_TextPatternId);
         let _ = req.AddPattern(UIA_TextEditPatternId);
@@ -181,6 +184,21 @@ pub(super) struct UiaProbeInput<'a> {
     pub chromium_render_hwnd: Option<HWND>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ChromiumA11yState {
+    /// UIA already returned a real semantic node (not a bare Win32/Views container).
+    Active,
+    /// Native Chromium UIA provider already responded (`Chrome` / `MicrosoftEdge`), but only
+    /// exposes a bare container right now (e.g. web AX tree still warming up asynchronously):
+    /// allow one passive retry without forcing MSAA `OBJID_CLIENT`.
+    NativeUiaWarmingUp,
+    /// UIA failed or only reached the bare Win32/MSAA host proxy (`Chrome_WidgetWin*` /
+    /// `Chrome_RenderWidgetHostHWND`), indicating the Chromium render HWND is still cold in
+    /// `AXMode::kNone` (e.g. older Electron) and needs one MSAA `OBJID_CLIENT` wake + retry.
+    #[default]
+    ColdNeedsMsaaWake,
+}
+
 #[derive(Default)]
 pub(super) struct UiaProbeOutcome {
     pub succeeded: bool,
@@ -189,10 +207,14 @@ pub(super) struct UiaProbeOutcome {
     pub readonly: bool,
     pub element_hash: u64,
     pub caret: Option<ScreenRect>,
+    pub msaa_caret: Option<ScreenRect>,
     pub synthesized_edit_caret: Option<ScreenRect>,
     pub element_bounds: Option<ScreenRect>,
     pub terminal_awaiting_prompt: bool,
     pub msaa_tried_focus_and_render: bool,
+    pub chromium_a11y_state: ChromiumA11yState,
+    pub ctrl_type: i32,
+    pub uia_class: String,
 }
 
 pub(super) unsafe fn probe_uia_focused_element(
@@ -217,17 +239,31 @@ pub(super) unsafe fn probe_uia_focused_element(
     let auto_id = unsafe { el.CachedAutomationId() }
         .map(|b| String::from_utf16_lossy(&b))
         .unwrap_or_default();
+    let framework_id = unsafe { el.CachedFrameworkId() }
+        .map(|b| String::from_utf16_lossy(&b))
+        .unwrap_or_default();
+
+    out.chromium_a11y_state = classify_chromium_a11y_state(ctrl_type, &uia_cls, &framework_id);
+    out.ctrl_type = ctrl_type.0;
+    if crate::logger::is_enabled() {
+        out.uia_class = uia_cls.clone();
+    }
 
     let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
-    out.element_hash = hash_cached_element_identity(
-        ctrl_type.0,
-        &uia_cls,
-        &auto_id,
-        br_raw.left,
-        br_raw.top,
-        br_raw.right,
-        br_raw.bottom,
-    );
+    out.element_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
+        .ok()
+        .and_then(|v| unsafe { hash_cached_runtime_id(ctrl_type.0, &v) })
+        .unwrap_or_else(|| {
+            hash_cached_element_identity(
+                ctrl_type.0,
+                &uia_cls,
+                &auto_id,
+                br_raw.left,
+                br_raw.top,
+                br_raw.right,
+                br_raw.bottom,
+            )
+        });
 
     let sr = ScreenRect {
         left: br_raw.left,
@@ -303,13 +339,14 @@ pub(super) unsafe fn probe_uia_focused_element(
                 .map(|eb| rect_within_bounds(*mc, eb, 16))
                 .unwrap_or(true)
         }) {
-            out.caret = Some(mc);
+            out.msaa_caret = Some(mc);
         }
     }
 
     // Fallback to TextPattern::GetSelection when GUI, TextPattern2, and MSAA all missed
     if valid_gui_in_el.is_none()
         && out.caret.is_none()
+        && out.msaa_caret.is_none()
         && let Ok(tp) =
             unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(sel) = unsafe { tp.GetSelection() }
@@ -353,7 +390,7 @@ pub(super) unsafe fn probe_uia_focused_element(
 
     // Detect cold-starting terminal where shell prompt hasn't printed on the cursor's line yet!
     if is_terminal_cls {
-        let resolved_term_caret = valid_gui_in_el.or(out.caret);
+        let resolved_term_caret = valid_gui_in_el.or(out.caret).or(out.msaa_caret);
         let at_col_zero_geometrically = match (resolved_term_caret, out.element_bounds) {
             (Some(cr), Some(eb)) => (cr.left - eb.left) <= 26,
             _ => false,
@@ -371,6 +408,7 @@ pub(super) unsafe fn probe_uia_focused_element(
     let mut wpf_caret = None;
     if valid_gui_in_el.is_none()
         && out.caret.is_none()
+        && out.msaa_caret.is_none()
         && input.win32_class.starts_with("HwndWrapper[")
         && (ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_DocumentControlTypeId)
     {
@@ -380,11 +418,12 @@ pub(super) unsafe fn probe_uia_focused_element(
         out.caret = wpf_caret;
     }
 
-    // Fallback for empty single-line WinUI/XAML Edit controls (e.g. Windows 11
-    // Start Menu / Taskbar Search `SearchTextBox` / `AutoSuggestBox`) where
-    // `GetGUIThreadInfo`, MSAA, and degenerate UIA TextRange all return 0 rects.
+    // Fallback for empty UIA Edit controls (single-line WinUI/XAML SearchBox, Qt QLineEdit,
+    // and multi-line empty Qt QTextEdit / rich-text Edit boxes) where `GetGUIThreadInfo`, MSAA,
+    // and degenerate UIA TextRange all return 0 rects.
     if valid_gui_in_el.is_none()
         && out.caret.is_none()
+        && out.msaa_caret.is_none()
         && is_edit_ctrl
         && let Some(eb) = out.element_bounds
     {
@@ -393,11 +432,15 @@ pub(super) unsafe fn probe_uia_focused_element(
                 .ok()
                 .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
                 .map(|b| String::from_utf16_lossy(&b))
-        } else if let Some(ref rng) = active_caret_range {
-            unsafe { is_text_range_empty(rng) }.and_then(|empty| empty.then(String::new))
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            active_caret_range
+                .as_ref()
+                .and_then(|rng| unsafe { is_text_range_empty(rng) })
+                .and_then(|empty| empty.then(String::new))
+        });
         out.synthesized_edit_caret =
             synthesize_edit_box_caret(eb, value_text.as_deref(), input.is_shell_ui);
     }
@@ -416,22 +459,45 @@ unsafe fn extract_range_rect(
     range: &IUIAutomationTextRange,
     el_bounds: Option<ScreenRect>,
 ) -> Option<ScreenRect> {
+    let normalize = |r: ScreenRect| match el_bounds {
+        Some(eb) => normalize_single_line_edit_caret(r, eb),
+        None => r,
+    };
     unsafe {
         // 1. Direct collapsed caret range query (supported natively by Chromium & WinUI)
         if let Ok(psa) = range.GetBoundingRectangles()
             && let Some(r) = safearray_first_rect(psa, false, Some(2.0), None)
         {
-            return Some(r);
+            return Some(normalize(r));
         }
 
-        // 2. Expand forward by 1 Character (works when caret is before an existing character;
-        // reject whole-box fallback rects where w > 3.2 * h!)
+        // 2. Expand by 1 Character: when caret sits before a character, Start stays at the
+        // caret and we take the character's left edge; when caret sits at end-of-text and the
+        // provider (e.g. Qt) expands Start backward onto the preceding character, take its right edge.
         if let Ok(cloned) = range.Clone() {
             let _ = cloned.ExpandToEnclosingUnit(TextUnit_Character);
-            if let Ok(psa) = cloned.GetBoundingRectangles()
-                && let Some(r) = safearray_first_rect(psa, false, Some(3.2), None)
+            let expanded_backward = cloned
+                .CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    range,
+                    TextPatternRangeEndpoint_Start,
+                )
+                .map(|cmp| cmp < 0)
+                .unwrap_or(false);
+            let backward_is_newline = expanded_backward
+                && cloned
+                    .GetText(4)
+                    .ok()
+                    .map(|b| {
+                        let s = String::from_utf16_lossy(&b);
+                        s.ends_with('\n') || s.ends_with('\r')
+                    })
+                    .unwrap_or(false);
+            if !backward_is_newline
+                && let Ok(psa) = cloned.GetBoundingRectangles()
+                && let Some(r) = safearray_first_rect(psa, expanded_backward, Some(3.2), None)
             {
-                return Some(r);
+                return Some(normalize(r));
             }
         }
 
@@ -454,7 +520,7 @@ unsafe fn extract_range_rect(
                 && let Ok(psa) = cloned.GetBoundingRectangles()
                 && let Some(r) = safearray_first_rect(psa, true, Some(3.5), None)
             {
-                return Some(r);
+                return Some(normalize(r));
             }
         }
 
@@ -467,11 +533,35 @@ unsafe fn extract_range_rect(
             if let Ok(psa) = cloned.GetBoundingRectangles()
                 && let Some(r) = safearray_first_rect(psa, true, None, max_line_w)
             {
-                return Some(r);
+                return Some(normalize(r));
             }
         }
         None
     }
+}
+
+/// Corrects UIA providers (such as Qt's `QAccessibleLineEdit::characterRect`) that pin a
+/// single-line input's character rectangle flush to `eb.top` without vertical centering,
+/// causing bottom-anchored badges to overlap the lower half of the input box.
+/// Requires `eb_h < caret_h * 2` so compact multi-line editors are never falsely centered.
+fn normalize_single_line_edit_caret(caret: ScreenRect, eb: ScreenRect) -> ScreenRect {
+    let eb_h = eb.bottom - eb.top;
+    let caret_h = caret.bottom - caret.top;
+    if (24..=64).contains(&eb_h)
+        && caret_h >= 10
+        && eb_h < caret_h * 2
+        && caret_h <= eb_h - 10
+        && (caret.top - eb.top).abs() <= 1
+    {
+        let top = eb.top + (eb_h - caret_h) / 2;
+        return ScreenRect {
+            left: caret.left,
+            top,
+            right: caret.right,
+            bottom: top + caret_h,
+        };
+    }
+    caret
 }
 
 unsafe fn safearray_first_rect(
@@ -565,9 +655,13 @@ unsafe fn is_text_range_empty(caret_range: &IUIAutomationTextRange) -> Option<bo
     }
 }
 
-/// Synthesizes a caret anchor inside a focused single-line UIA `Edit` box when all real caret
-/// APIs (GUI, TextPattern2, MSAA, TextPattern) return `None` — most notably empty WinUI/XAML
-/// search boxes (`SearchHost.exe` / `StartMenuExperienceHost.exe` `SearchTextBox`).
+/// Synthesizes a caret anchor inside a focused UIA `Edit` box when all real caret APIs
+/// (GUI, TextPattern2, MSAA, TextPattern) return `None`:
+/// - Single-line (`16..=96px`): empty inputs (WinUI SearchBox, Qt `QLineEdit`) anchor vertically
+///   centered on the left; Shell search boxes also estimate advance when non-empty.
+/// - Multi-line (`97..=1200px`): ONLY when confirmed empty (`Some("")`), anchors at line 1
+///   top-left (e.g. empty Qt `QTextEdit` / rich-text chat inputs whose `GetBoundingRectangles`
+///   returns empty on 0-char documents).
 fn synthesize_edit_box_caret(
     eb: ScreenRect,
     value_text: Option<&str>,
@@ -575,8 +669,25 @@ fn synthesize_edit_box_caret(
 ) -> Option<ScreenRect> {
     let eb_w = eb.right - eb.left;
     let eb_h = eb.bottom - eb.top;
-    if !(16..=96).contains(&eb_h) || eb_w < 40 {
+    if !(16..=1200).contains(&eb_h) || eb_w < 40 {
         return None;
+    }
+
+    if eb_h > 96 {
+        if value_text != Some("") {
+            return None;
+        }
+        let max_left = (eb.right - 16).max(eb.left + 2);
+        let left = (eb.left + 8).clamp(eb.left + 2, max_left);
+        let top = eb.top + 6;
+        let caret_h = 24.min(eb_h - 10).max(16);
+        let rect = ScreenRect {
+            left,
+            top,
+            right: left + 2,
+            bottom: top + caret_h,
+        };
+        return rect.is_valid().then_some(rect);
     }
 
     let left_pad = 14;
@@ -640,6 +751,86 @@ unsafe fn find_wpf_caret(
     }
 }
 
+fn classify_chromium_a11y_state(
+    ctrl_type: UIA_CONTROLTYPE_ID,
+    uia_cls: &str,
+    framework_id: &str,
+) -> ChromiumA11yState {
+    let is_bare_container = (ctrl_type == UIA_PaneControlTypeId
+        || ctrl_type == UIA_WindowControlTypeId)
+        && (uia_cls.is_empty()
+            || uia_cls.starts_with("Chrome_WidgetWin")
+            || uia_cls == "Chrome_RenderWidgetHostHWND"
+            || uia_cls == "RootView"
+            || uia_cls == "WebView");
+    if !is_bare_container {
+        return ChromiumA11yState::Active;
+    }
+    if framework_id.eq_ignore_ascii_case("Chrome")
+        || framework_id.eq_ignore_ascii_case("MicrosoftEdge")
+    {
+        ChromiumA11yState::NativeUiaWarmingUp
+    } else {
+        ChromiumA11yState::ColdNeedsMsaaWake
+    }
+}
+
+fn hash_runtime_id_slice(ctrl_type: i32, runtime_id: &[i32]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    // Domain tag separates RuntimeId hashes from geometry fallback hashes.
+    feed(&[0x52, 0x49, 0x44, 0x01]);
+    feed(&ctrl_type.to_le_bytes());
+    feed(&(runtime_id.len() as u32).to_le_bytes());
+    for &id in runtime_id {
+        feed(&id.to_le_bytes());
+    }
+    hash
+}
+
+/// Extracts and hashes a cached `UIA_RuntimeIdPropertyId` (`VT_ARRAY | VT_I4`) without taking
+/// ownership of the `SAFEARRAY` — `VARIANT::drop` frees it via `VariantClear`.
+unsafe fn hash_cached_runtime_id(ctrl_type: i32, v: &VARIANT) -> Option<u64> {
+    unsafe {
+        if v.Anonymous.Anonymous.vt.0 != (VT_ARRAY.0 | VT_I4.0) {
+            return None;
+        }
+        let psa: *mut SAFEARRAY = v.Anonymous.Anonymous.Anonymous.parray;
+        if psa.is_null()
+            || (*psa).cDims != 1
+            || (*psa).cbElements as usize != size_of::<i32>()
+        {
+            return None;
+        }
+        let lbound = SafeArrayGetLBound(psa, 1).ok()?;
+        let ubound = SafeArrayGetUBound(psa, 1).ok()?;
+        let count = ubound
+            .checked_sub(lbound)
+            .and_then(|d| d.checked_add(1))
+            .unwrap_or(0);
+        if !(1..=64).contains(&count) {
+            return None;
+        }
+        let mut data_ptr: *mut c_void = null_mut();
+        if SafeArrayAccessData(psa, &mut data_ptr).is_err() || data_ptr.is_null() {
+            return None;
+        }
+        let n = count as usize;
+        let mut buf = [0i32; 64];
+        let src = data_ptr as *const i32;
+        for (i, dst) in buf[..n].iter_mut().enumerate() {
+            *dst = ptr::read_unaligned(src.add(i));
+        }
+        let _ = SafeArrayUnaccessData(psa);
+        Some(hash_runtime_id_slice(ctrl_type, &buf[..n]))
+    }
+}
+
 fn hash_cached_element_identity(
     ctrl_type: i32,
     cls: &str,
@@ -684,6 +875,86 @@ unsafe fn variant_to_bool(v: &VARIANT) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+
+    #[test]
+    fn runtime_id_hash_is_geometry_invariant_and_distinguishes_controls() {
+        let editor_a = hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
+        let editor_a_again =
+            hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
+        let find_box = hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 202]);
+        let diff_type =
+            hash_runtime_id_slice(UIA_DocumentControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
+
+        assert_eq!(editor_a, editor_a_again);
+        assert_ne!(editor_a, find_box);
+        assert_ne!(editor_a, diff_type);
+    }
+
+    #[test]
+    fn chromium_a11y_state_wakes_cold_win32_containers_without_escalating_active_uia() {
+        // Cold older Electron (e.g. NTQQ in AXMode::kNone): Win32/Oleacc proxy exposes only a
+        // bare Chrome host Pane/Window -> must wake via MSAA OBJID_CLIENT.
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_PaneControlTypeId, "Chrome_WidgetWin_1", "Win32"),
+            ChromiumA11yState::ColdNeedsMsaaWake
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(
+                UIA_PaneControlTypeId,
+                "Chrome_RenderWidgetHostHWND",
+                "Win32"
+            ),
+            ChromiumA11yState::ColdNeedsMsaaWake
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_WindowControlTypeId, "Chrome_WidgetWin_1", ""),
+            ChromiumA11yState::ColdNeedsMsaaWake
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_PaneControlTypeId, "RootView", "Win32"),
+            ChromiumA11yState::ColdNeedsMsaaWake
+        );
+
+        // Native Chromium UIA warming up on a bare host container -> passive retry, NO OBJID_CLIENT.
+        assert_eq!(
+            classify_chromium_a11y_state(
+                UIA_PaneControlTypeId,
+                "Chrome_RenderWidgetHostHWND",
+                "Chrome"
+            ),
+            ChromiumA11yState::NativeUiaWarmingUp
+        );
+
+        // Real semantic controls (tabs, tree items, buttons, editors, documents, styled panes) ->
+        // already active; never blast OBJID_CLIENT or schedule spurious retries.
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_EditControlTypeId, "inputarea", "Chrome"),
+            ChromiumA11yState::Active
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_TreeItemControlTypeId, "monaco-list-row", "Chrome"),
+            ChromiumA11yState::Active
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_TabItemControlTypeId, "tab", "Chrome"),
+            ChromiumA11yState::Active
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_ButtonControlTypeId, "", "Win32"),
+            ChromiumA11yState::Active
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_DocumentControlTypeId, "", "Chrome"),
+            ChromiumA11yState::Active
+        );
+        assert_eq!(
+            classify_chromium_a11y_state(UIA_PaneControlTypeId, "monaco-workbench", "Chrome"),
+            ChromiumA11yState::Active
+        );
+    }
 
     #[test]
     fn synthesizes_caret_for_empty_single_line_edit_and_shell_search_box() {
@@ -709,13 +980,59 @@ mod tests {
         assert!(shell_typed.left > empty.left);
         assert!(shell_typed.right <= search_box.right);
 
-        // Multi-line editor (> 96px tall) is never synthesized
+        // Multi-line empty Edit (e.g. empty Qt QTextEdit / rich-text chat input) anchors at
+        // line 1 top-left ONLY when confirmed empty, and never fabricates a caret when non-empty.
         let multiline = ScreenRect {
-            left: 100,
-            top: 100,
-            right: 900,
-            bottom: 700,
+            left: 856,
+            top: 1767,
+            right: 1666,
+            bottom: 1945,
         };
-        assert!(synthesize_edit_box_caret(multiline, Some(""), true).is_none());
+        let empty_multi = synthesize_edit_box_caret(multiline, Some(""), false)
+            .expect("confirmed empty multi-line edit should anchor at line 1 top-left");
+        assert_eq!(empty_multi.left, 864);
+        assert_eq!(empty_multi.top, 1773);
+        assert_eq!(empty_multi.bottom - empty_multi.top, 24);
+        assert!(synthesize_edit_box_caret(multiline, Some("hello"), true).is_none());
+        assert!(synthesize_edit_box_caret(multiline, None, true).is_none());
+    }
+
+    #[test]
+    fn normalizes_top_pinned_single_line_caret_without_touching_multiline_or_centered_boxes() {
+        // Qt 6 QLineEdit (40px tall) returning characterRect pinned to eb.top (471..495)
+        let qline = ScreenRect {
+            left: 2020,
+            top: 471,
+            right: 2320,
+            bottom: 511,
+        };
+        let pinned = ScreenRect {
+            left: 2038,
+            top: 471,
+            right: 2040,
+            bottom: 495,
+        };
+        let centered = normalize_single_line_edit_caret(pinned, qline);
+        assert_eq!(centered.left, 2038);
+        assert_eq!(centered.top, 479);
+        assert_eq!(centered.bottom, 503);
+
+        // Already-centered single-line caret stays untouched
+        assert_eq!(normalize_single_line_edit_caret(centered, qline), centered);
+
+        // Compact 2-line editor (56px >= 2 * 24px) must NOT be centered
+        let two_line = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 400,
+            bottom: 256,
+        };
+        let line1 = ScreenRect {
+            left: 110,
+            top: 200,
+            right: 112,
+            bottom: 224,
+        };
+        assert_eq!(normalize_single_line_edit_caret(line1, two_line), line1);
     }
 }

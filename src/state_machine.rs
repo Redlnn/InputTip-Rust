@@ -1000,6 +1000,83 @@ mod tests {
     }
 
     #[test]
+    fn stable_runtime_id_prevents_repop_when_moving_caret_in_repositioned_textarea() {
+        let cfg = AppConfig::default();
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+
+        // 1. Initial click into a code editor whose hidden <textarea> moves on every click,
+        //    but retains the same stable UIA RuntimeId hash.
+        let mut click_line_10 = editable_snap(900, 0xCAFE_BABE, InputStatus::EnglishLayout);
+        click_line_10.element_bounds = Some(ScreenRect {
+            left: 200,
+            top: 200,
+            right: 220,
+            bottom: 220,
+        });
+        click_line_10.caret_rect = Some(ScreenRect {
+            left: 200,
+            top: 200,
+            right: 202,
+            bottom: 220,
+        });
+        assert!(matches!(
+            sm.on_snapshot_at(click_line_10, &cfg, None, None, t0),
+            StateAction::ShowBadge {
+                status: InputStatus::EnglishLayout,
+                ..
+            }
+        ));
+
+        // 2. Clicking another line moves both element_bounds and caret_rect, while keeping the
+        //    same (focus_hwnd, element_hash): must NOT re-pop on click, yet must silently refresh
+        //    last_caret so a subsequent mode toggle pops at the new line.
+        let line_76_caret = ScreenRect {
+            left: 420,
+            top: 680,
+            right: 422,
+            bottom: 700,
+        };
+        let mut click_line_76 = editable_snap(900, 0xCAFE_BABE, InputStatus::EnglishLayout);
+        click_line_76.element_bounds = Some(ScreenRect {
+            left: 420,
+            top: 680,
+            right: 440,
+            bottom: 700,
+        });
+        click_line_76.caret_rect = Some(line_76_caret);
+        assert!(matches!(
+            sm.on_snapshot_at(click_line_76, &cfg, None, None, t0 + Duration::from_secs(2)),
+            StateAction::None
+        ));
+
+        // 3. Switching IME mode right after clicking line 76 pops at line 76's caret.
+        let mut mode_toggle = editable_snap(900, 0xCAFE_BABE, InputStatus::ChineseNative);
+        mode_toggle.trigger = TriggerKind::ModeProbe;
+        mode_toggle.caret_rect = None;
+        match sm.on_snapshot_at(mode_toggle, &cfg, None, None, t0 + Duration::from_secs(3)) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                rect,
+                anchor_mode: BadgeAnchorMode::Caret,
+                ..
+            } => assert_eq!(rect, line_76_caret),
+            other => panic!("expected ShowBadge at refreshed line 76 caret, got {other:?}"),
+        }
+
+        // 4. Focusing a different input in the same window (e.g. Find box, different RuntimeId)
+        //    still pops normally.
+        let find_box = editable_snap(900, 0xDEAD_BEEF, InputStatus::ChineseNative);
+        assert!(matches!(
+            sm.on_snapshot_at(find_box, &cfg, None, None, t0 + Duration::from_secs(4)),
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn macos_aligned_labels_distinguish_combo_and_pure_english_caps() {
         let cfg = AppConfig::default();
         assert_eq!(InputStatus::ChineseNative.display_text(&cfg), "中");
