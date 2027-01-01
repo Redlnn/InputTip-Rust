@@ -2,30 +2,87 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetWindowTextW, PostMessageW, RegisterWindowMessageW, WM_CLOSE,
+};
+use windows::core::{BOOL, PCWSTR, w};
 
 pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("InputTipRsDaemonMsgWnd");
+pub const SETTINGS_WINDOW_TITLE: &str = "InputTip 设置";
 pub const SETTINGS_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsSettingsMutex_v1");
 pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsDaemonMutex_v1");
+
+pub const DAEMON_EXE_NAME: &str = "input-tip.exe";
+pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
+
+const DAEMON_TITLE_RUNNING: &str = "InputTipRsDaemon";
+const DAEMON_TITLE_PAUSED: &str = "InputTipRsDaemon|PAUSED";
+const DAEMON_TITLE_AC_PREFIX: &str = "InputTipRsDaemon|AC:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonRuntimeState {
+    NotRunning,
+    Running,
+    Paused,
+    AutoPaused(String),
+}
+
+pub fn format_daemon_window_title(enabled: bool, anticheat_hit: Option<&str>) -> String {
+    if !enabled {
+        DAEMON_TITLE_PAUSED.to_string()
+    } else if let Some(ac) = anticheat_hit {
+        format!("{DAEMON_TITLE_AC_PREFIX}{ac}")
+    } else {
+        DAEMON_TITLE_RUNNING.to_string()
+    }
+}
+
+pub fn parse_daemon_window_title(title: &str) -> DaemonRuntimeState {
+    if title == DAEMON_TITLE_PAUSED {
+        DaemonRuntimeState::Paused
+    } else if let Some(ac) = title.strip_prefix(DAEMON_TITLE_AC_PREFIX) {
+        DaemonRuntimeState::AutoPaused(ac.to_string())
+    } else {
+        DaemonRuntimeState::Running
+    }
+}
+
+pub fn query_daemon_runtime_state() -> DaemonRuntimeState {
+    let Some(hwnd) = find_daemon_window() else {
+        return DaemonRuntimeState::NotRunning;
+    };
+    unsafe {
+        let mut buf = [0u16; 160];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return DaemonRuntimeState::Running;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        parse_daemon_window_title(&title)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BadgeTheme {
-    Win8Classic,
     FluentCapsule,
+    MacOsPill,
+    Win8Classic,
 }
 
 impl BadgeTheme {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Win8Classic => "Win8 经典扁平方块",
-            Self::FluentCapsule => "Fluent 现代圆角卡片",
+            Self::FluentCapsule => "Fluent",
+            Self::MacOsPill => "macOS",
+            Self::Win8Classic => "Win8",
         }
     }
 }
@@ -33,25 +90,26 @@ impl BadgeTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropMaterial {
-    #[serde(alias = "auto_system")]
-    Mica,
-    MicaAlt,
-    Acrylic,
+    #[serde(
+        alias = "auto_system",
+        alias = "mica",
+        alias = "mica_alt",
+        alias = "acrylic"
+    )]
+    System,
     Solid,
 }
 
 impl BackdropMaterial {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mica => "云母 (Mica)",
-            Self::MicaAlt => "云母深色 (MicaAlt)",
-            Self::Acrylic => "亚克力 (Acrylic)",
+            Self::System => "系统材质",
             Self::Solid => "纯色卡片",
         }
     }
 
     pub fn is_system_material(self) -> bool {
-        !matches!(self, Self::Solid)
+        matches!(self, Self::System)
     }
 }
 
@@ -67,10 +125,10 @@ pub enum BadgeAnchor {
 impl BadgeAnchor {
     pub fn label(self) -> &'static str {
         match self {
-            Self::BottomRight => "光标右下方",
-            Self::TopRight => "光标右上方",
-            Self::BottomLeft => "光标左下方",
-            Self::TopLeft => "光标左上方",
+            Self::BottomRight => "右下方",
+            Self::TopRight => "右上方",
+            Self::BottomLeft => "左下方",
+            Self::TopLeft => "左上方",
         }
     }
 }
@@ -81,8 +139,11 @@ pub struct AppConfig {
     pub enabled: bool,
     pub theme: BadgeTheme,
     pub backdrop: BackdropMaterial,
-    pub scale: f32,
+    pub badge_height: f32,
     pub font_size: f32,
+    pub aspect_ratio: f32,
+    pub corner_radius: f32,
+    pub inner_border: bool,
     pub opacity: f32,
     pub material_tint: f32,
     pub auto_text_color: bool,
@@ -93,12 +154,10 @@ pub struct AppConfig {
     pub hide_on_typing: bool,
     pub ignore_password: bool,
     pub ignore_repeat_same_input: bool,
-    pub distinguish_us_keyboard: bool,
 
     pub anchor: BadgeAnchor,
     pub offset_x: i32,
     pub offset_y: i32,
-    pub fallback_to_mouse: bool,
 
     pub launch_at_startup: bool,
 
@@ -124,9 +183,12 @@ impl Default for AppConfig {
         Self {
             enabled: true,
             theme: BadgeTheme::FluentCapsule,
-            backdrop: BackdropMaterial::Mica,
-            scale: 1.0,
-            font_size: 16.0,
+            backdrop: BackdropMaterial::System,
+            badge_height: 26.0,
+            font_size: 12.0,
+            aspect_ratio: 1.0,
+            corner_radius: 0.58,
+            inner_border: false,
             opacity: 0.96,
             material_tint: 0.0,
             auto_text_color: true,
@@ -137,12 +199,10 @@ impl Default for AppConfig {
             hide_on_typing: true,
             ignore_password: true,
             ignore_repeat_same_input: true,
-            distinguish_us_keyboard: false,
 
             anchor: BadgeAnchor::BottomRight,
             offset_x: 6,
             offset_y: 4,
-            fallback_to_mouse: true,
 
             launch_at_startup: false,
 
@@ -199,6 +259,18 @@ pub fn default_anticheat_processes() -> Vec<String> {
         "pnkbstrb.exe",
         "neacclient.exe",
         "equ8_helper.exe",
+        // Game-loaded session kernel drivers (.sys, loaded when game starts & unloaded on exit;
+        // boot-persistent 24/7 drivers like vgk.sys are intentionally excluded so desktop use isn't blocked)
+        "hoyokprotect.sys",
+        "mhyprot2.sys",
+        "mhyprot3.sys",
+        "bedaisy.sys",
+        "easyanticheat_eos.sys",
+        "easyanticheat.sys",
+        "ace-game.sys",
+        "neacsafe64.sys",
+        "randgrid.sys",
+        "xhunter1.sys",
     ]
     .into_iter()
     .map(String::from)
@@ -228,9 +300,64 @@ pub fn default_game_blacklist() -> Vec<String> {
 }
 
 impl AppConfig {
+    pub fn apply_theme_preset(&mut self, theme: BadgeTheme) {
+        self.theme = theme;
+        self.badge_height = 26.0;
+        self.font_size = 12.0;
+        match theme {
+            BadgeTheme::FluentCapsule => {
+                self.backdrop = BackdropMaterial::System;
+                self.aspect_ratio = 1.0;
+                self.corner_radius = 0.58;
+                self.inner_border = false;
+                self.opacity = 0.96;
+                self.material_tint = 0.0;
+                self.auto_text_color = true;
+                self.color_cn = [0, 120, 212];
+                self.color_en = [42, 46, 54];
+                self.color_jp = [16, 137, 62];
+                self.color_kr = [122, 56, 178];
+                self.color_caps = [212, 107, 8];
+                self.color_text = [255, 255, 255];
+            }
+            BadgeTheme::MacOsPill => {
+                self.backdrop = BackdropMaterial::Solid;
+                self.aspect_ratio = 1.3;
+                self.corner_radius = 1.0;
+                self.inner_border = false;
+                self.opacity = 0.98;
+                self.material_tint = 0.0;
+                self.auto_text_color = false;
+                self.color_cn = [0, 122, 255]; // macOS Vibrant Blue (#007AFF)
+                self.color_en = [58, 58, 60]; // macOS Dark Gray (#3A3A3C)
+                self.color_jp = [52, 199, 89]; // macOS Green (#34C759)
+                self.color_kr = [175, 82, 222]; // macOS Purple (#AF52DE)
+                self.color_caps = [255, 149, 0]; // macOS Orange (#FF9500)
+                self.color_text = [255, 255, 255];
+            }
+            BadgeTheme::Win8Classic => {
+                self.backdrop = BackdropMaterial::System;
+                self.aspect_ratio = 1.0;
+                self.corner_radius = 0.0;
+                self.inner_border = true;
+                self.opacity = 0.96;
+                self.material_tint = 0.0;
+                self.auto_text_color = true;
+                self.color_cn = [0, 120, 212];
+                self.color_en = [42, 46, 54];
+                self.color_jp = [16, 137, 62];
+                self.color_kr = [122, 56, 178];
+                self.color_caps = [212, 107, 8];
+                self.color_text = [255, 255, 255];
+            }
+        }
+    }
+
     pub fn sanitize(&mut self) {
-        self.scale = self.scale.clamp(0.65, 2.00);
-        self.font_size = self.font_size.clamp(10.0, 32.0);
+        self.badge_height = self.badge_height.clamp(18.0, 64.0);
+        self.font_size = self.font_size.clamp(8.0, 32.0);
+        self.aspect_ratio = self.aspect_ratio.clamp(0.75, 2.20);
+        self.corner_radius = self.corner_radius.clamp(0.0, 1.0);
         self.opacity = self.opacity.clamp(0.35, 1.00);
         self.material_tint = self.material_tint.clamp(0.00, 0.65);
         self.duration_ms = self.duration_ms.clamp(350, 4000);
@@ -254,45 +381,58 @@ impl AppConfig {
         if process_name.is_empty() {
             return false;
         }
-        let lower = process_name.to_ascii_lowercase();
-        self.blacklist_processes.iter().any(|p| p == &lower)
+        self.blacklist_processes
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(process_name))
     }
 
-    pub fn config_path() -> PathBuf {
-        if let Ok(exe) = env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let portable = dir.join("config.toml");
-            if portable.exists() {
-                return portable;
+    pub fn config_path() -> &'static PathBuf {
+        static CACHE: OnceLock<PathBuf> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            if let Ok(exe) = env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let portable = dir.join("config.toml");
+                if portable.exists() {
+                    return portable;
+                }
+                if !dir
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("\\program files")
+                {
+                    return portable;
+                }
             }
-            // Prefer portable config next to exe if directory is writable
-            if !dir.to_string_lossy().contains("\\Program Files") {
-                return portable;
+            if let Ok(appdata) = env::var("APPDATA") {
+                let dir = PathBuf::from(appdata).join("InputTipRs");
+                let _ = fs::create_dir_all(&dir);
+                return dir.join("config.toml");
             }
-        }
-        if let Ok(appdata) = env::var("APPDATA") {
-            let dir = PathBuf::from(appdata).join("InputTipRs");
-            let _ = fs::create_dir_all(&dir);
-            return dir.join("config.toml");
-        }
-        PathBuf::from("config.toml")
+            PathBuf::from("config.toml")
+        })
+    }
+
+    pub fn config_mtime() -> Option<std::time::SystemTime> {
+        fs::metadata(Self::config_path())
+            .ok()
+            .and_then(|m| m.modified().ok())
     }
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(&path)
+        if let Ok(text) = fs::read_to_string(path)
             && let Ok(mut cfg) = toml::from_str::<Self>(&text)
         {
             cfg.sanitize();
             return cfg;
         }
         let cfg = Self::default();
-        let _ = cfg.save();
+        let _ = cfg.save_config_only();
         cfg
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save_config_only(&self) -> Result<(), String> {
         let mut clean = self.clone();
         clean.sanitize();
         let path = Self::config_path();
@@ -300,18 +440,97 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let content = toml::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-        fs::write(&path, content).map_err(|e| e.to_string())?;
-        sync_autostart(clean.launch_at_startup);
+        fs::write(path, content).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_config_only()?;
+        sync_autostart(self.launch_at_startup);
         Ok(())
     }
 }
 
+/// Resolves the sibling `input-tip.exe` daemon binary path regardless of whether called from
+/// `input-tip.exe` or `input-tip-settings.exe`.
+pub fn daemon_exe_path() -> Option<PathBuf> {
+    let cur = env::current_exe().ok()?;
+    let sibling = cur.parent()?.join(DAEMON_EXE_NAME);
+    if sibling.exists() {
+        Some(sibling)
+    } else {
+        Some(cur)
+    }
+}
+
+/// Resolves the sibling `input-tip-settings.exe` GUI binary path.
+pub fn settings_exe_path() -> Option<PathBuf> {
+    let cur = env::current_exe().ok()?;
+    let sibling = cur.parent()?.join(SETTINGS_EXE_NAME);
+    if sibling.exists() {
+        Some(sibling)
+    } else {
+        None
+    }
+}
+
+/// Computes shared badge card dimensions `(card_w, card_h, font_size)` for both the live
+/// overlay and settings preview. Preserves 1:1 squares for compact ASCII labels like `"EN"`
+/// at default sizes while expanding automatically when large font sizes would otherwise clip.
+pub fn compute_badge_card_size(
+    text: &str,
+    is_caps_arrow: bool,
+    badge_height: f32,
+    font_size_logical: f32,
+    aspect_ratio: f32,
+    dpi_scale: f32,
+) -> (i32, i32, f32) {
+    let char_count = if is_caps_arrow {
+        1
+    } else {
+        text.chars().count()
+    };
+    let card_h = (badge_height.clamp(18.0, 64.0) * dpi_scale)
+        .round()
+        .max(16.0);
+    let font_size = if char_count <= 1 {
+        font_size_logical * dpi_scale
+    } else {
+        font_size_logical * dpi_scale * 0.85
+    };
+    let desired_w = (card_h * aspect_ratio.clamp(0.75, 2.20)).round().max(16.0);
+    let card_w = if char_count <= 1 {
+        desired_w as i32
+    } else {
+        let text_advance: f32 = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    font_size * 0.65
+                } else {
+                    font_size * 1.02
+                }
+            })
+            .sum();
+        let min_text_w = (text_advance + (6.0 * dpi_scale).max(font_size * 0.55)).round();
+        desired_w.max(min_text_w) as i32
+    };
+    (card_w, card_h as i32, font_size)
+}
+
 pub fn msg_reload_config() -> u32 {
-    unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_RELOAD_V1")) }
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_RELOAD_V1")) })
 }
 
 pub fn msg_preview_badge() -> u32 {
-    unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_PREVIEW_V1")) }
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_PREVIEW_V1")) })
+}
+
+pub fn msg_exit_daemon() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_EXIT_V1")) })
 }
 
 pub fn notify_daemon_reload() {
@@ -324,13 +543,39 @@ pub fn notify_daemon_reload() {
     }
 }
 
-pub fn notify_daemon_preview_state(code: usize) {
+pub fn notify_daemon_exit() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
             && !hwnd.is_invalid()
         {
-            let _ = PostMessageW(Some(hwnd), msg_preview_badge(), WPARAM(code), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), msg_exit_daemon(), WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+pub fn close_settings_window() {
+    unsafe extern "system" fn enum_close_settings(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == SETTINGS_WINDOW_TITLE {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_close_settings), LPARAM(0));
+    }
+}
+
+pub fn spawn_daemon_subprocess() {
+    if let Some(exe) = daemon_exe_path() {
+        let _ = Command::new(exe).spawn();
     }
 }
 
@@ -381,7 +626,7 @@ pub fn sync_autostart(enable: bool) {
         .is_ok()
         {
             if enable {
-                if let Ok(exe) = env::current_exe() {
+                if let Some(exe) = daemon_exe_path() {
                     let quoted = format!("\"{}\"", exe.display());
                     let mut wide: Vec<u16> = quoted.encode_utf16().collect();
                     wide.push(0);
@@ -394,5 +639,109 @@ pub fn sync_autostart(enable: bool) {
             }
             let _ = RegCloseKey(hkey);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_system_materials_and_removed_keys_parse_cleanly() {
+        for legacy in ["mica", "mica_alt", "acrylic", "auto_system", "system"] {
+            let raw = format!(
+                "backdrop = \"{legacy}\"\ndistinguish_us_keyboard = true\nscale = 1.2\n"
+            );
+            let cfg: AppConfig = toml::from_str(&raw).expect("parse legacy config");
+            assert_eq!(cfg.backdrop, BackdropMaterial::System);
+        }
+        let solid: AppConfig = toml::from_str("backdrop = \"solid\"").expect("parse solid");
+        assert_eq!(solid.backdrop, BackdropMaterial::Solid);
+    }
+
+    #[test]
+    fn daemon_window_title_roundtrips_runtime_states() {
+        let t_run = format_daemon_window_title(true, None);
+        assert_eq!(parse_daemon_window_title(&t_run), DaemonRuntimeState::Running);
+
+        let t_pause = format_daemon_window_title(false, None);
+        assert_eq!(parse_daemon_window_title(&t_pause), DaemonRuntimeState::Paused);
+
+        let t_ac = format_daemon_window_title(true, Some("hoyokprotect.sys"));
+        assert_eq!(
+            parse_daemon_window_title(&t_ac),
+            DaemonRuntimeState::AutoPaused("hoyokprotect.sys".to_string())
+        );
+
+        // Manual pause takes precedence over AC marker when disabled
+        let t_paused_ac = format_daemon_window_title(false, Some("hoyokprotect.sys"));
+        assert_eq!(
+            parse_daemon_window_title(&t_paused_ac),
+            DaemonRuntimeState::Paused
+        );
+    }
+
+    #[test]
+    fn presets_share_uniform_size_and_expected_materials() {
+        let def = AppConfig::default();
+        assert_eq!(def.badge_height, 26.0);
+        assert_eq!(def.font_size, 12.0);
+        assert_eq!(def.backdrop, BackdropMaterial::System);
+
+        for theme in [
+            BadgeTheme::FluentCapsule,
+            BadgeTheme::MacOsPill,
+            BadgeTheme::Win8Classic,
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_theme_preset(theme);
+            assert_eq!(cfg.badge_height, 26.0);
+            assert_eq!(cfg.font_size, 12.0);
+        }
+
+        let mut mac = AppConfig::default();
+        mac.apply_theme_preset(BadgeTheme::MacOsPill);
+        assert_eq!(mac.theme, BadgeTheme::MacOsPill);
+        assert_eq!(mac.backdrop, BackdropMaterial::Solid);
+        assert_eq!(mac.color_cn, [0, 122, 255]);
+        assert!((mac.aspect_ratio - 1.3).abs() < 0.001);
+        assert!((mac.corner_radius - 1.0).abs() < 0.001);
+        assert!(!mac.inner_border);
+
+        let mut win8 = AppConfig::default();
+        win8.apply_theme_preset(BadgeTheme::Win8Classic);
+        assert_eq!(win8.backdrop, BackdropMaterial::System);
+        assert_eq!(win8.corner_radius, 0.0);
+        assert!(win8.auto_text_color);
+        assert!(win8.inner_border);
+        assert!(
+            win8.anticheat_processes
+                .contains(&"hoyokprotect.sys".to_string())
+        );
+
+        mac.aspect_ratio = 9.0;
+        mac.corner_radius = -2.0;
+        mac.badge_height = 200.0;
+        mac.sanitize();
+        assert_eq!(mac.aspect_ratio, 2.20);
+        assert_eq!(mac.corner_radius, 0.0);
+        assert_eq!(mac.badge_height, 64.0);
+    }
+
+    #[test]
+    fn badge_card_size_keeps_en_square_at_defaults_and_expands_for_large_fonts() {
+        let def = AppConfig::default();
+        // Default 1:1 Fluent/Win8 (26px height, 12px font) keeps "EN" at 26x26
+        let (w_cn, h_cn, _) =
+            compute_badge_card_size("中", false, def.badge_height, def.font_size, def.aspect_ratio, 1.0);
+        let (w_en, h_en, _) =
+            compute_badge_card_size("EN", false, def.badge_height, def.font_size, def.aspect_ratio, 1.0);
+        assert_eq!((w_cn, h_cn), (26, 26));
+        assert_eq!((w_en, h_en), (26, 26));
+
+        // Large font inside compact box widens automatically to prevent clipping
+        let (w_big, h_big, _) = compute_badge_card_size("EN", false, 26.0, 24.0, 1.0, 1.0);
+        assert_eq!(h_big, 26);
+        assert!(w_big > 26, "expected EN to widen at 24px font, got {w_big}");
     }
 }

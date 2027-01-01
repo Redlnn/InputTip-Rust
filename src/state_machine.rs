@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub enum InputStatus {
     ChineseNative,
     ChineseAscii,
+    ComboCapsLock,
     EnglishLayout,
     JapaneseHiragana,
     JapaneseKatakanaFull,
@@ -17,26 +18,23 @@ pub enum InputStatus {
 }
 
 impl InputStatus {
-    pub fn display_text(self, cfg: &AppConfig) -> &'static str {
+    pub fn display_text(self, _cfg: &AppConfig) -> &'static str {
         match self {
             Self::ChineseNative => "中",
-            Self::ChineseAscii => "英",
-            Self::EnglishLayout => {
-                if cfg.distinguish_us_keyboard {
-                    "EN"
-                } else {
-                    "英"
-                }
-            }
+            Self::ChineseAscii | Self::JapaneseAlphaHalf | Self::KoreanAlpha => "a",
+            Self::ComboCapsLock => "A",
+            Self::EnglishLayout => "EN",
             Self::JapaneseHiragana => "あ",
             Self::JapaneseKatakanaFull => "カ",
             Self::JapaneseKatakanaHalf => "ｶ",
             Self::JapaneseAlphaFull => "Ａ",
-            Self::JapaneseAlphaHalf => "A",
             Self::KoreanHangul => "가",
-            Self::KoreanAlpha => "A",
-            Self::CapsLock => "大写",
+            Self::CapsLock => "⇪",
         }
+    }
+
+    pub fn is_caps_arrow(self) -> bool {
+        matches!(self, Self::CapsLock)
     }
 
     pub fn badge_color(self, cfg: &AppConfig) -> [u8; 3] {
@@ -49,7 +47,7 @@ impl InputStatus {
             Self::JapaneseAlphaFull | Self::JapaneseAlphaHalf => cfg.color_en,
             Self::KoreanHangul => cfg.color_kr,
             Self::KoreanAlpha => cfg.color_en,
-            Self::CapsLock => cfg.color_caps,
+            Self::ComboCapsLock | Self::CapsLock => cfg.color_caps,
         }
     }
 }
@@ -89,6 +87,7 @@ pub struct ProbeSnapshot {
     pub is_editable: bool,
     pub is_password: bool,
     pub terminal_awaiting_prompt: bool,
+    pub retry_a11y_probe: bool,
     pub caret_rect: Option<ScreenRect>,
     pub status: InputStatus,
 }
@@ -109,6 +108,7 @@ pub enum StateAction {
     None,
 }
 
+#[derive(Default)]
 pub struct Win8StateMachine {
     active_focus_key: Option<(isize, u64)>,
     active_editable: bool,
@@ -261,6 +261,7 @@ impl Win8StateMachine {
             self.active_editable = true;
             self.active_password = true;
             self.last_status = Some(snap.status);
+            self.last_caret = None;
             self.last_editable_key = None;
             return if was_showing {
                 StateAction::FadeOutNormal
@@ -358,6 +359,7 @@ impl Win8StateMachine {
             }
         }
 
+        let was_showing = self.active_editable && !self.active_password;
         self.active_focus_key = Some(new_key);
         self.active_editable = true;
         self.active_password = snap.is_password;
@@ -375,22 +377,10 @@ impl Win8StateMachine {
         let resolved_rect = snap
             .caret_rect
             .filter(|r| r.is_valid())
-            .or(if !focus_entered { self.last_caret } else { None })
-            .or_else(|| {
-                if cfg.fallback_to_mouse {
-                    last_mouse_click.map(|(mx, my, _)| ScreenRect {
-                        left: mx,
-                        top: my - 9,
-                        right: mx + 2,
-                        bottom: my + 9,
-                    })
-                } else {
-                    None
-                }
-            });
+            .or(if !focus_entered { self.last_caret } else { None });
 
-        if let Some(r) = resolved_rect {
-            self.last_caret = Some(r);
+        if focus_entered || resolved_rect.is_some() {
+            self.last_caret = resolved_rect;
         }
 
         let should_show = (focus_entered && cfg.show_on_focus)
@@ -401,6 +391,10 @@ impl Win8StateMachine {
                 status: snap.status,
                 rect,
             };
+        }
+
+        if focus_entered && resolved_rect.is_none() && was_showing {
+            return StateAction::FadeOutNormal;
         }
 
         StateAction::None
@@ -451,6 +445,7 @@ mod tests {
             is_editable: true,
             is_password: false,
             terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
             caret_rect: Some(sample_rect()),
             status,
         }
@@ -654,5 +649,73 @@ mod tests {
             StateAction::RelocateBadge { rect } => assert_eq!(rect.left, 340),
             other => panic!("expected RelocateBadge, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hides_instead_of_falling_back_to_mouse_click_when_caret_unavailable() {
+        let cfg = AppConfig::default();
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+        let click = Some((900, 460, t0));
+
+        // 1. Entering a window with no caret rect does NOT fall back to mouse click
+        let mut no_caret = editable_snap(888, 7, InputStatus::ChineseNative);
+        no_caret.caret_rect = None;
+        assert!(matches!(
+            sm.on_snapshot_at(no_caret.clone(), &cfg, click, t0 + Duration::from_millis(20)),
+            StateAction::None
+        ));
+
+        // 2. Mode switch in that same no-caret window also does NOT show at mouse click
+        let mut mode_change = no_caret.clone();
+        mode_change.trigger = TriggerKind::ModeProbe;
+        mode_change.status = InputStatus::ChineseAscii;
+        assert!(matches!(
+            sm.on_snapshot_at(mode_change, &cfg, click, t0 + Duration::from_millis(200)),
+            StateAction::None
+        ));
+
+        // 3. Switching from a valid caret editor to a no-caret editor clears stale caret and fades out old badge
+        let _ = sm.on_snapshot_at(
+            editable_snap(101, 1, InputStatus::ChineseNative),
+            &cfg,
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        let mut no_caret_other = no_caret;
+        no_caret_other.fg_hwnd = 7777;
+        no_caret_other.focus_hwnd = 7777;
+        assert!(matches!(
+            sm.on_snapshot_at(
+                no_caret_other.clone(),
+                &cfg,
+                click,
+                t0 + Duration::from_secs(2)
+            ),
+            StateAction::FadeOutNormal
+        ));
+        // Subsequent mode switch must NOT reuse Notepad's stale caret from step 3
+        no_caret_other.trigger = TriggerKind::ModeProbe;
+        no_caret_other.status = InputStatus::ChineseAscii;
+        assert!(matches!(
+            sm.on_snapshot_at(no_caret_other, &cfg, click, t0 + Duration::from_secs(3)),
+            StateAction::None
+        ));
+    }
+
+    #[test]
+    fn macos_aligned_labels_distinguish_combo_and_pure_english_caps() {
+        let cfg = AppConfig::default();
+        assert_eq!(InputStatus::ChineseNative.display_text(&cfg), "中");
+        assert_eq!(InputStatus::ChineseAscii.display_text(&cfg), "a");
+        assert_eq!(InputStatus::JapaneseAlphaHalf.display_text(&cfg), "a");
+        assert_eq!(InputStatus::KoreanAlpha.display_text(&cfg), "a");
+        assert_eq!(InputStatus::ComboCapsLock.display_text(&cfg), "A");
+        assert_eq!(InputStatus::EnglishLayout.display_text(&cfg), "EN");
+        assert_eq!(InputStatus::CapsLock.display_text(&cfg), "⇪");
+        assert!(InputStatus::CapsLock.is_caps_arrow());
+        assert!(!InputStatus::ComboCapsLock.is_caps_arrow());
+        assert_eq!(InputStatus::ComboCapsLock.badge_color(&cfg), cfg.color_caps);
+        assert_eq!(InputStatus::CapsLock.badge_color(&cfg), cfg.color_caps);
     }
 }
