@@ -5,7 +5,8 @@ mod hooks;
 mod overlay;
 
 use caret::{
-    CaretWorkerHandle, ProbeRequest, WM_APP_SNAPSHOT_READY, WorkerGuardConfig, spawn_caret_worker,
+    CaretWorkerHandle, KvmPrecheckOutcome, ProbeRequest, WM_APP_SNAPSHOT_READY, WorkerGuardConfig,
+    evaluate_kvm_or_hkl_precheck, query_last_input_tick, spawn_caret_worker,
 };
 use hooks::{
     RawInputAction, RawInputTracker, WM_APP_WIN_FOCUS_EVENT, WinEventHookGuard,
@@ -13,9 +14,10 @@ use hooks::{
 };
 use input_tip::config::{
     AppConfig, BadgeTheme, DAEMON_MUTEX_NAME, DAEMON_WINDOW_CLASS, SingleInstanceLock,
-    acquire_single_instance_mutex, close_settings_window, format_daemon_window_title,
-    init_process_app_user_model_id, msg_exit_daemon, msg_open_settings, msg_preview_badge,
-    msg_reload_config, notify_daemon_open_settings,
+    WM_APP_ANTICHEAT_RESULT, acquire_single_instance_mutex, clear_daemon_session_token,
+    close_settings_window, format_daemon_window_title, init_process_app_user_model_id,
+    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config,
+    notify_daemon_open_settings, publish_daemon_session_token, verify_ipc_token,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::ime::query_keyboard_layout_hkl;
@@ -27,9 +29,11 @@ use input_tip::tray;
 use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
-use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,13 +41,12 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, KillTimer, MSG, MSGFLT_ALLOW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,12 +60,13 @@ const TIMER_ID_KVM_MODE_SYNC: usize = 0x3007;
 const TIMER_ID_CARET_FOLLOW: usize = 0x3008;
 const TIMER_ID_A11Y_RETRY: usize = 0x3009;
 const TIMER_ID_MOUSE_FOLLOW: usize = 0x300A;
+const TIMER_ID_TRAY_RETRY: usize = 0x300B;
 
 fn query_raw_cursor_pos() -> Option<(i32, i32)> {
-    unsafe {
-        let mut pt = POINT::default();
-        GetCursorPos(&mut pt).is_ok().then_some((pt.x, pt.y))
-    }
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }
+        .is_ok()
+        .then_some((pt.x, pt.y))
 }
 
 fn query_live_cursor_pos() -> Option<(i32, i32)> {
@@ -72,14 +76,112 @@ fn query_live_cursor_pos() -> Option<(i32, i32)> {
     query_raw_cursor_pos()
 }
 
-fn query_last_input_tick() -> Option<u32> {
-    let mut lii = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    unsafe { GetLastInputInfo(&mut lii) }
-        .as_bool()
-        .then_some(lii.dwTime)
+/// Side effects that invoke Win32 APIs capable of synchronously re-entering `daemon_wnd_proc`
+/// (`SetWindowTextW`, `Shell_NotifyIconW`, `TrackPopupMenu`). Collected while `DAEMON_CTX` is
+/// borrowed mutably and flushed immediately AFTER releasing the `RefCell` borrow.
+#[derive(Default)]
+struct DeferredWndEffects {
+    window_title: Option<String>,
+    tray_update: Option<(bool, bool, Option<String>)>,
+    tray_menu: Option<(AppConfig, Option<String>)>,
+}
+
+enum AnticheatWorkMsg {
+    Scan(CompiledAnticheatList),
+    Shutdown,
+}
+
+/// Dedicated background scanner so ToolHelp/SCM/PSAPI anti-cheat checks never stall the Win32
+/// daemon message loop. Sleeps at 0% CPU between scan triggers and coalesces bursts.
+struct AnticheatWorkerHandle {
+    req_tx: Sender<AnticheatWorkMsg>,
+    res_rx: Receiver<Option<String>>,
+    daemon_hwnd_shared: Arc<AtomicIsize>,
+    exited: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AnticheatWorkerHandle {
+    fn spawn(daemon_hwnd: HWND) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<AnticheatWorkMsg>();
+        let (res_tx, res_rx) = mpsc::channel::<Option<String>>();
+        let daemon_hwnd_shared = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
+        let exited = Arc::new(AtomicBool::new(false));
+        let hwnd_ref = daemon_hwnd_shared.clone();
+        let exited_ref = exited.clone();
+
+        let join_handle = thread::Builder::new()
+            .name("input-tip-ac-scan".into())
+            .spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = ExitGuard(exited_ref);
+
+                while let Ok(first) = req_rx.recv() {
+                    let mut latest = match first {
+                        AnticheatWorkMsg::Scan(list) => Some(list),
+                        AnticheatWorkMsg::Shutdown => break,
+                    };
+                    while let Ok(next) = req_rx.try_recv() {
+                        match next {
+                            AnticheatWorkMsg::Scan(list) => latest = Some(list),
+                            AnticheatWorkMsg::Shutdown => return,
+                        }
+                    }
+                    if let Some(list) = latest {
+                        let hit = list.detect_running();
+                        let raw = hwnd_ref.load(Ordering::Acquire);
+                        if raw != 0 && res_tx.send(hit).is_ok() {
+                            let dst = HWND(raw as *mut c_void);
+                            let _ = unsafe {
+                                PostMessageW(
+                                    Some(dst),
+                                    WM_APP_ANTICHEAT_RESULT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            req_tx,
+            res_rx,
+            daemon_hwnd_shared,
+            exited,
+            join_handle,
+        }
+    }
+
+    fn request_scan(&self, compiled: &CompiledAnticheatList) {
+        let _ = self.req_tx.send(AnticheatWorkMsg::Scan(compiled.clone()));
+    }
+
+    fn detach_hwnd(&self) {
+        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
+        let _ = self.req_tx.send(AnticheatWorkMsg::Shutdown);
+        drop(self.req_tx);
+        if let Some(h) = self.join_handle.take() {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if self.exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 struct DaemonContext {
@@ -94,15 +196,19 @@ struct DaemonContext {
     last_key_activity_tick: Arc<AtomicU32>,
     caps_dirty: Arc<AtomicBool>,
     anticheat_stopped_by: Option<String>,
+    anticheat_scan_in_flight: bool,
     last_ac_scan: Instant,
     anticheat_timer_ms: u32,
     kvm_timer_on: bool,
+    tray_retry_count: u8,
+    system_suspended: bool,
     last_observed_focus_hkl: Option<(isize, usize)>,
     last_kvm_precheck_tick: u32,
     last_window_title: String,
     state_machine: Win8StateMachine,
     overlay: BadgeOverlay,
     worker: CaretWorkerHandle,
+    ac_worker: AnticheatWorkerHandle,
     tray: tray::TrayIcon,
     last_mouse_click: Option<(i32, i32, Instant)>,
     mouse_follow_active: bool,
@@ -110,6 +216,7 @@ struct DaemonContext {
     last_follow_cursor: Option<(i32, i32)>,
     caret_follow_started_at: Option<Instant>,
     caret_follow_last_input_tick: Option<u32>,
+    ipc_session_token: Option<u64>,
     msg_reload: u32,
     msg_preview: u32,
     msg_exit: u32,
@@ -118,7 +225,7 @@ struct DaemonContext {
 
 impl DaemonContext {
     fn is_monitoring_active(&self) -> bool {
-        self.cfg.enabled && self.anticheat_stopped_by.is_none()
+        self.cfg.enabled && self.anticheat_stopped_by.is_none() && !self.system_suspended
     }
 
     fn stop_mouse_follow(&mut self) {
@@ -149,19 +256,19 @@ impl DaemonContext {
     }
 
     fn sync_anticheat_timer(&mut self) {
-        let want_ms =
-            if self.cfg.enabled && self.cfg.stop_on_anticheat && !self.compiled_anticheat.is_empty()
-            {
-                // Foreground switches already trigger immediate scans while monitoring is active;
-                // use a slower 6s fallback when active and 2.5s while auto-paused (hooks unloaded).
-                if self.anticheat_stopped_by.is_some() {
-                    2500
-                } else {
-                    6000
-                }
+        let want_ms = if !self.system_suspended
+            && self.cfg.enabled
+            && self.cfg.is_anticheat_guard_enabled()
+            && !self.compiled_anticheat.is_empty()
+        {
+            if self.anticheat_stopped_by.is_some() {
+                2500
             } else {
-                0
-            };
+                6000
+            }
+        } else {
+            0
+        };
         if want_ms == self.anticheat_timer_ms {
             return;
         }
@@ -192,17 +299,33 @@ impl DaemonContext {
         self.kvm_timer_on = want;
     }
 
-    fn update_window_title_if_changed(&mut self) {
+    fn queue_window_title_if_changed(&mut self, effects: &mut DeferredWndEffects) {
         let title =
             format_daemon_window_title(self.cfg.enabled, self.anticheat_stopped_by.as_deref());
         if self.last_window_title == title {
             return;
         }
         self.last_window_title = title.clone();
-        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+        effects.window_title = Some(title);
+    }
+
+    fn schedule_anticheat_scan(&mut self, force: bool) {
+        if self.system_suspended
+            || !self.cfg.enabled
+            || !self.cfg.is_anticheat_guard_enabled()
+            || self.compiled_anticheat.is_empty()
+        {
+            return;
         }
+        if self.anticheat_scan_in_flight {
+            return;
+        }
+        if !force && self.last_ac_scan.elapsed() < Duration::from_millis(800) {
+            return;
+        }
+        self.last_ac_scan = Instant::now();
+        self.anticheat_scan_in_flight = true;
+        self.ac_worker.request_scan(&self.compiled_anticheat);
     }
 
     /// Cleanly terminates the daemon AND closes any open settings window, uninstalling hooks,
@@ -223,52 +346,44 @@ impl DaemonContext {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_KVM_MODE_SYNC);
                 self.kvm_timer_on = false;
             }
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_TRAY_RETRY);
         }
         self.overlay.hide_immediate(self.hwnd);
         self.worker.detach_hwnd();
+        self.ac_worker.detach_hwnd();
         let _ = self.worker.req_tx.send(ProbeRequest::Shutdown);
+        let _ = self.ac_worker.req_tx.send(AnticheatWorkMsg::Shutdown);
+        clear_daemon_session_token();
         close_settings_window();
         unsafe {
             PostQuitMessage(0);
         }
     }
 
-    /// Scans running processes/drivers for anti-cheats (throttled unless `force_ac_scan` is true),
-    /// unloads or restores all hooks/RawInput/UIA handlers accordingly, and returns `true`
-    /// if the daemon should terminate immediately (`exit_on_anticheat`).
-    fn sync_runtime_hooks_and_anticheat(&mut self, force_ac_scan: bool) -> bool {
-        if self.cfg.enabled && self.cfg.stop_on_anticheat {
-            if force_ac_scan || self.last_ac_scan.elapsed() >= Duration::from_millis(800) {
-                self.last_ac_scan = Instant::now();
-                let prev = self.anticheat_stopped_by.clone();
-                self.anticheat_stopped_by = self.compiled_anticheat.detect_running();
-
-                if self.anticheat_stopped_by != prev && logger::is_enabled() {
-                    logger::log_event(
-                        "anticheat",
-                        &format!("state changed: {:?} -> {:?}", prev, self.anticheat_stopped_by),
-                    );
-                }
-
-                if self.anticheat_stopped_by.is_some() && self.cfg.exit_on_anticheat {
-                    self.shutdown_all();
-                    return true;
-                }
-            }
-        } else {
+    /// Synchronizes WinEvent hooks, RawInput, worker suspension, timers, title, and tray state.
+    /// Anti-cheat scans run asynchronously on `ac_worker` so the Win32 message loop never stalls.
+    fn sync_runtime_state(
+        &mut self,
+        request_ac_scan: bool,
+        force_ac_scan: bool,
+        effects: &mut DeferredWndEffects,
+    ) {
+        if !self.cfg.enabled || !self.cfg.is_anticheat_guard_enabled() {
             self.anticheat_stopped_by = None;
+        } else if request_ac_scan {
+            self.schedule_anticheat_scan(force_ac_scan);
         }
 
         if self.is_monitoring_active() {
             let mut newly_resumed = false;
             if self.hook_guard.is_none() {
-                self.hook_guard = Some(WinEventHookGuard::install(self.hwnd));
-                newly_resumed = true;
-            }
-            if !self.raw_input_registered {
-                if register_raw_input(self.hwnd).is_ok() {
-                    self.raw_input_registered = true;
+                self.hook_guard = WinEventHookGuard::install(self.hwnd);
+                if self.hook_guard.is_some() {
+                    newly_resumed = true;
                 }
+            }
+            if !self.raw_input_registered && register_raw_input(self.hwnd).is_ok() {
+                self.raw_input_registered = true;
                 newly_resumed = true;
             }
             if newly_resumed {
@@ -293,18 +408,432 @@ impl DaemonContext {
 
         self.sync_anticheat_timer();
         self.sync_kvm_timer();
-        self.update_window_title_if_changed();
-        self.tray.add_or_update(
-            false,
-            self.cfg.enabled,
-            self.anticheat_stopped_by.as_deref(),
-        );
-        false
+        self.queue_window_title_if_changed(effects);
+        effects.tray_update = Some((false, self.cfg.enabled, self.anticheat_stopped_by.clone()));
+    }
+
+    fn handle_anticheat_results(&mut self, effects: &mut DeferredWndEffects) {
+        let mut latest_hit: Option<Option<String>> = None;
+        while let Ok(hit) = self.ac_worker.res_rx.try_recv() {
+            latest_hit = Some(hit);
+        }
+        self.anticheat_scan_in_flight = false;
+
+        let Some(hit) = latest_hit else {
+            return;
+        };
+        let effective_hit = if self.cfg.enabled && self.cfg.is_anticheat_guard_enabled() {
+            hit
+        } else {
+            None
+        };
+
+        if effective_hit != self.anticheat_stopped_by && logger::is_enabled() {
+            logger::log_event(
+                "anticheat",
+                &format!(
+                    "state changed: {:?} -> {:?}",
+                    self.anticheat_stopped_by, effective_hit
+                ),
+            );
+        }
+        self.anticheat_stopped_by = effective_hit;
+
+        if self.anticheat_stopped_by.is_some() && self.cfg.exit_on_anticheat {
+            self.shutdown_all();
+            return;
+        }
+        self.sync_runtime_state(false, false, effects);
+    }
+
+    fn handle_reload_config(&mut self, effects: &mut DeferredWndEffects) {
+        let Some(reloaded) = AppConfig::try_load() else {
+            return;
+        };
+        self.cfg = reloaded;
+        self.compiled_anticheat = CompiledAnticheatList::from_list(&self.cfg.anticheat_processes);
+        if let Ok(mut wg) = self.worker_guard_cfg.write() {
+            *wg = WorkerGuardConfig::from_app_config(&self.cfg);
+        }
+        self.sync_runtime_state(true, true, effects);
+    }
+
+    fn handle_focus_event(&mut self, event: usize, effects: &mut DeferredWndEffects) {
+        if event == EVENT_SYSTEM_FOREGROUND as usize {
+            self.sync_runtime_state(true, false, effects);
+        }
+        if self.is_monitoring_active() {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 16, None);
+            }
+        }
+    }
+
+    fn handle_raw_input(&mut self, lparam: LPARAM) {
+        if !self.is_monitoring_active() {
+            return;
+        }
+        let decoded = self
+            .raw_tracker
+            .decode_raw_input(lparam, &self.caps_dirty);
+        if decoded.is_input {
+            let tick = unsafe { GetTickCount() };
+            self.last_raw_input_tick.store(tick, Ordering::Relaxed);
+            if decoded.is_keyboard {
+                self.last_key_activity_tick.store(tick, Ordering::Relaxed);
+            }
+        }
+        match decoded.action {
+            RawInputAction::TypingKey => {
+                if matches!(
+                    self.state_machine.on_typing_key(&self.cfg),
+                    StateAction::FadeOutFast
+                ) {
+                    self.stop_mouse_follow();
+                    self.overlay.fade_out_fast(self.hwnd);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                }
+            }
+            RawInputAction::ModeSwitchTrigger => unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FAST, 24, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE, 95, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FINAL, 190, None);
+            },
+            RawInputAction::FocusFollowUp => unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 35, None);
+            },
+            RawInputAction::MouseLeftUp(x, y) => unsafe {
+                self.last_mouse_click = Some((x, y, Instant::now()));
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_CHECK, 55, None);
+            },
+            RawInputAction::None => {}
+        }
+    }
+
+    fn handle_timer(&mut self, timer_id: usize, effects: &mut DeferredWndEffects) {
+        match timer_id {
+            TIMER_ID_ANIM => {
+                self.overlay.on_anim_tick(self.hwnd);
+            }
+            TIMER_ID_HOLD => {
+                self.overlay.on_hold_timeout(self.hwnd);
+            }
+            TIMER_ID_TRAY_RETRY => {
+                if self.tray.is_added() || self.tray_retry_count >= 10 {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_TRAY_RETRY);
+                    }
+                } else {
+                    self.tray_retry_count += 1;
+                    effects.tray_update =
+                        Some((true, self.cfg.enabled, self.anticheat_stopped_by.clone()));
+                }
+            }
+            TIMER_ID_ANTICHEAT_CHECK => {
+                self.schedule_anticheat_scan(true);
+            }
+            TIMER_ID_KVM_MODE_SYNC => {
+                if self.is_monitoring_active()
+                    && self.cfg.show_on_mode_change
+                    && self.state_machine.is_active_editable()
+                {
+                    match evaluate_kvm_or_hkl_precheck(
+                        self.last_observed_focus_hkl,
+                        &self.last_raw_input_tick,
+                        &self.last_key_activity_tick,
+                        self.last_kvm_precheck_tick,
+                    ) {
+                        KvmPrecheckOutcome::Idle => {}
+                        KvmPrecheckOutcome::HklInvalidated => {
+                            self.last_observed_focus_hkl = None;
+                        }
+                        KvmPrecheckOutcome::HklChanged(new_hkl) => {
+                            if let Some((hwnd_raw, _)) = self.last_observed_focus_hkl {
+                                self.last_observed_focus_hkl = Some((hwnd_raw, new_hkl));
+                            }
+                            let _ = self.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                        }
+                        KvmPrecheckOutcome::KvmInputSettled(tick) => {
+                            self.last_kvm_precheck_tick = tick;
+                            let _ = self.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                        }
+                    }
+                } else {
+                    self.sync_kvm_timer();
+                }
+            }
+            TIMER_ID_CARET_FOLLOW => {
+                if !self.is_monitoring_active() {
+                    self.caret_follow_started_at = None;
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                } else if self.state_machine.is_awaiting_terminal_prompt() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+                } else if self.overlay.is_active_for_follow()
+                    && self.state_machine.is_active_editable()
+                {
+                    let in_settle_window = self
+                        .caret_follow_started_at
+                        .is_none_or(|ts| ts.elapsed() < Duration::from_millis(260));
+                    let cur_input = query_last_input_tick();
+                    let input_moved = match (cur_input, self.caret_follow_last_input_tick) {
+                        (Some(cur), Some(prev)) => cur != prev,
+                        _ => true,
+                    };
+                    if in_settle_window || input_moved {
+                        self.caret_follow_last_input_tick = cur_input;
+                        let _ = self.worker.req_tx.send(ProbeRequest::CaretFollow);
+                    }
+                } else {
+                    self.caret_follow_started_at = None;
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                }
+            }
+            TIMER_ID_MOUSE_FOLLOW => {
+                if !self.is_monitoring_active()
+                    || !self.mouse_follow_active
+                    || self.overlay.is_hidden()
+                {
+                    self.stop_mouse_follow();
+                } else if guard::is_cursor_suppressed_by_touch() {
+                    self.stop_mouse_follow();
+                    self.overlay.fade_out_fast(self.hwnd);
+                } else if let Some((mx, my)) = query_raw_cursor_pos()
+                    && self.last_follow_cursor != Some((mx, my))
+                {
+                    self.last_follow_cursor = Some((mx, my));
+                    self.overlay.relocate_to(
+                        mouse_anchor_rect(mx, my),
+                        &self.cfg,
+                        self.mouse_follow_full_monitor,
+                    );
+                }
+            }
+            TIMER_ID_FOCUS_DEBOUNCE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE);
+                }
+                if self.is_monitoring_active() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+                }
+            }
+            TIMER_ID_MODE_PROBE_FAST | TIMER_ID_MODE_PROBE_LATE | TIMER_ID_MODE_PROBE_FINAL => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), timer_id);
+                }
+                if self.is_monitoring_active() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::ModeProbe);
+                }
+            }
+            TIMER_ID_MOUSE_CHECK | TIMER_ID_A11Y_RETRY => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), timer_id);
+                }
+                if self.is_monitoring_active() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_snapshot_ready(&mut self) {
+        while let Ok(snap) = self.worker.snap_rx.try_recv() {
+            if !self.is_monitoring_active() && snap.trigger != TriggerKind::Preview {
+                continue;
+            }
+            let trigger = snap.trigger;
+            if trigger != TriggerKind::CaretFollow {
+                if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
+                    let hkl = query_keyboard_layout_hkl(HWND(snap.focus_hwnd as *mut c_void));
+                    self.last_observed_focus_hkl = (hkl != 0).then_some((snap.focus_hwnd, hkl));
+                } else {
+                    self.last_observed_focus_hkl = None;
+                }
+            }
+            if snap.retry_a11y_probe {
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_ID_A11Y_RETRY, 180, None);
+                }
+            }
+            let cursor_pos = query_live_cursor_pos();
+            let action = self.state_machine.on_snapshot(
+                snap,
+                &self.cfg,
+                self.last_mouse_click,
+                cursor_pos,
+            );
+            self.sync_kvm_timer();
+            if logger::is_enabled() {
+                logger::log_event("action", &format!("{action:?}"));
+            }
+            match action {
+                StateAction::ShowBadge {
+                    status,
+                    rect,
+                    anchor_mode,
+                    full_monitor_clamp,
+                } => {
+                    if trigger == TriggerKind::ModeProbe {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE);
+                            let _ = KillTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FINAL);
+                        }
+                    }
+                    self.overlay
+                        .show_at(self.hwnd, status, rect, &self.cfg, full_monitor_clamp);
+                    match anchor_mode {
+                        BadgeAnchorMode::Caret => {
+                            self.stop_mouse_follow();
+                            self.caret_follow_started_at = Some(Instant::now());
+                            self.caret_follow_last_input_tick = query_last_input_tick();
+                            unsafe {
+                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW, 85, None);
+                            }
+                        }
+                        BadgeAnchorMode::Mouse => {
+                            self.mouse_follow_active = true;
+                            self.mouse_follow_full_monitor = full_monitor_clamp;
+                            self.last_follow_cursor = cursor_pos;
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 16, None);
+                            }
+                        }
+                    }
+                }
+                StateAction::RelocateBadge {
+                    rect,
+                    full_monitor_clamp,
+                } => {
+                    self.overlay
+                        .relocate_to(rect, &self.cfg, full_monitor_clamp);
+                }
+                StateAction::DeferPrompt => unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW, 75, None);
+                },
+                StateAction::FadeOutNormal => {
+                    self.stop_mouse_follow();
+                    self.overlay.fade_out_normal(self.hwnd);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                }
+                StateAction::FadeOutFast => {
+                    self.stop_mouse_follow();
+                    self.overlay.fade_out_fast(self.hwnd);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                }
+                StateAction::HideImmediate => {
+                    self.overlay.hide_immediate(self.hwnd);
+                    self.stop_mouse_follow();
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                }
+                StateAction::None => {}
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: usize, effects: &mut DeferredWndEffects) {
+        match cmd {
+            tray::CMD_OPEN_SETTINGS => {
+                tray::spawn_settings_subprocess();
+            }
+            tray::CMD_PREVIEW_BADGE => {
+                if self.anticheat_stopped_by.is_none() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::Preview(None));
+                }
+            }
+            tray::CMD_TOGGLE_ENABLED => {
+                if self.anticheat_stopped_by.is_none() {
+                    self.cfg.enabled = !self.cfg.enabled;
+                    let _ = self.cfg.save_config_only();
+                    self.sync_runtime_state(true, true, effects);
+                }
+            }
+            tray::CMD_THEME_FLUENT => {
+                self.cfg.apply_theme_preset(BadgeTheme::FluentCapsule);
+                let _ = self.cfg.save_config_only();
+                if self.anticheat_stopped_by.is_none() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::Preview(None));
+                }
+            }
+            tray::CMD_THEME_MACOS => {
+                self.cfg.apply_theme_preset(BadgeTheme::MacOsPill);
+                let _ = self.cfg.save_config_only();
+                if self.anticheat_stopped_by.is_none() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::Preview(None));
+                }
+            }
+            tray::CMD_THEME_WIN8 => {
+                self.cfg.apply_theme_preset(BadgeTheme::Win8Classic);
+                let _ = self.cfg.save_config_only();
+                if self.anticheat_stopped_by.is_none() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::Preview(None));
+                }
+            }
+            tray::CMD_OPEN_CONFIG_DIR => {
+                tray::open_config_location();
+            }
+            tray::CMD_EXIT => {
+                self.shutdown_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_power_broadcast(&mut self, event: usize, effects: &mut DeferredWndEffects) {
+        match event {
+            // PBT_APMSUSPEND (0x0004): pause timers and hide badge cleanly before sleep.
+            0x0004 => {
+                self.system_suspended = true;
+                self.last_observed_focus_hkl = None;
+                self.sync_runtime_state(false, false, effects);
+            }
+            // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012):
+            // Clear stale timers, reset input state, and refresh focus after waking from sleep.
+            0x0007 | 0x0012 => {
+                self.system_suspended = false;
+                self.kill_probe_timers();
+                self.raw_tracker.reset();
+                self.caps_dirty.store(true, Ordering::Release);
+                self.last_observed_focus_hkl = None;
+                self.state_machine.reset();
+                self.overlay.hide_immediate(self.hwnd);
+                self.overlay.invalidate_theme_cache();
+                self.sync_runtime_state(true, true, effects);
+                if self.is_monitoring_active() {
+                    let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 thread_local! {
     static DAEMON_CTX: RefCell<Option<DaemonContext>> = const { RefCell::new(None) };
+}
+
+fn notify_running_daemon_open_settings_with_retry() -> bool {
+    for attempt in 0..10 {
+        if notify_daemon_open_settings() {
+            return true;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    false
 }
 
 fn main() {
@@ -314,7 +843,6 @@ fn main() {
     init_process_app_user_model_id();
 
     let args: Vec<String> = env::args().collect();
-    logger::init_if_requested(&args);
     if args.iter().any(|a| a == "--settings") {
         if !notify_daemon_open_settings() {
             tray::spawn_settings_subprocess();
@@ -322,16 +850,16 @@ fn main() {
         return;
     }
 
-    run_daemon();
+    run_daemon(&args);
 }
 
-fn run_daemon() {
+fn run_daemon(args: &[String]) {
     let _mutex_guard = match acquire_single_instance_mutex(DAEMON_MUTEX_NAME) {
         SingleInstanceLock::Acquired(g) => Some(g),
         SingleInstanceLock::AlreadyRunning => {
-            // Daemon is already running in tray: ask the live daemon to focus/spawn settings
-            // so the settings UI stays parented to the running daemon instead of becoming an orphan.
-            if !notify_daemon_open_settings() {
+            // Wait briefly for a cold-starting daemon to finish creating its message window so
+            // settings stays cleanly parented instead of launching as an orphan process.
+            if !notify_running_daemon_open_settings_with_retry() {
                 tray::spawn_settings_subprocess();
             }
             return;
@@ -339,31 +867,37 @@ fn run_daemon() {
         SingleInstanceLock::Unavailable => None,
     };
 
+    // Initialize debug logger AFTER acquiring single-instance lock so a duplicate launch never
+    // truncates the live daemon's log file.
+    logger::init_if_requested(args);
+
+    let cfg = AppConfig::load();
+    let compiled_anticheat = CompiledAnticheatList::from_list(&cfg.anticheat_processes);
+    let initial_ac = if cfg.enabled && cfg.is_anticheat_guard_enabled() {
+        compiled_anticheat.detect_running()
+    } else {
+        None
+    };
+    if initial_ac.is_some() && cfg.exit_on_anticheat {
+        return;
+    }
+
+    let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(daemon_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: DAEMON_WINDOW_CLASS,
+        ..Default::default()
+    };
     unsafe {
-        let cfg = AppConfig::load();
-        let compiled_anticheat = CompiledAnticheatList::from_list(&cfg.anticheat_processes);
-        let initial_ac = if cfg.enabled && cfg.stop_on_anticheat {
-            compiled_anticheat.detect_running()
-        } else {
-            None
-        };
-        if initial_ac.is_some() && cfg.exit_on_anticheat {
-            return;
-        }
-
-        let Ok(hinstance) = GetModuleHandleW(None) else {
-            return;
-        };
-
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(daemon_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: DAEMON_WINDOW_CLASS,
-            ..Default::default()
-        };
         let _ = RegisterClassW(&wc);
+    }
 
-        let Ok(hwnd) = CreateWindowExW(
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             DAEMON_WINDOW_CLASS,
             w!("InputTipRsDaemon"),
@@ -376,115 +910,173 @@ fn run_daemon() {
             None,
             Some(hinstance.into()),
             None,
-        ) else {
-            return;
-        };
+        )
+    }) else {
+        return;
+    };
 
-        let Ok(overlay) = BadgeOverlay::new() else {
+    let Ok(overlay) = BadgeOverlay::new() else {
+        unsafe {
             let _ = DestroyWindow(hwnd);
-            return;
-        };
-        let worker_guard_cfg = Arc::new(RwLock::new(WorkerGuardConfig::from_app_config(&cfg)));
-        let now_tick = GetTickCount();
-        let last_raw_input_tick = Arc::new(AtomicU32::new(now_tick));
-        let last_key_activity_tick = Arc::new(AtomicU32::new(0));
-        let caps_dirty = Arc::new(AtomicBool::new(true));
-        let start_suspended = !cfg.enabled || initial_ac.is_some();
-        let worker = spawn_caret_worker(
-            hwnd,
-            worker_guard_cfg.clone(),
-            last_raw_input_tick.clone(),
-            last_key_activity_tick.clone(),
-            caps_dirty.clone(),
-            start_suspended,
-        );
-        let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
+        }
+        return;
+    };
+    let worker_guard_cfg = Arc::new(RwLock::new(WorkerGuardConfig::from_app_config(&cfg)));
+    let now_tick = unsafe { GetTickCount() };
+    let last_raw_input_tick = Arc::new(AtomicU32::new(now_tick));
+    let last_key_activity_tick = Arc::new(AtomicU32::new(0));
+    let caps_dirty = Arc::new(AtomicBool::new(true));
+    let start_suspended = !cfg.enabled || initial_ac.is_some();
+    let worker = spawn_caret_worker(
+        hwnd,
+        worker_guard_cfg.clone(),
+        last_raw_input_tick.clone(),
+        last_key_activity_tick.clone(),
+        caps_dirty.clone(),
+        start_suspended,
+    );
+    let ac_worker = AnticheatWorkerHandle::spawn(hwnd);
+    let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
+    if !tray.is_added() {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_ID_TRAY_RETRY, 1500, None);
+        }
+    }
 
-        let (hook_guard, raw_input_registered) = if !start_suspended {
-            let hg = Some(WinEventHookGuard::install(hwnd));
-            let ri = register_raw_input(hwnd).is_ok();
-            let _ = worker.req_tx.send(ProbeRequest::FocusChanged);
-            (hg, ri)
-        } else {
-            (None, false)
-        };
+    let (hook_guard, raw_input_registered) = if !start_suspended {
+        let hg = WinEventHookGuard::install(hwnd);
+        let ri = register_raw_input(hwnd).is_ok();
+        let _ = worker.req_tx.send(ProbeRequest::FocusChanged);
+        (hg, ri)
+    } else {
+        (None, false)
+    };
 
-        let mut ctx = DaemonContext {
-            hwnd,
-            cfg,
-            compiled_anticheat,
-            worker_guard_cfg,
-            hook_guard,
-            raw_input_registered,
-            raw_tracker: RawInputTracker::new(),
-            last_raw_input_tick,
-            last_key_activity_tick,
-            caps_dirty,
-            anticheat_stopped_by: initial_ac,
-            last_ac_scan: Instant::now(),
-            anticheat_timer_ms: 0,
-            kvm_timer_on: false,
-            last_observed_focus_hkl: None,
-            last_kvm_precheck_tick: 0,
-            last_window_title: String::new(),
-            state_machine: Win8StateMachine::new(),
-            overlay,
-            worker,
-            tray,
-            last_mouse_click: None,
-            mouse_follow_active: false,
-            mouse_follow_full_monitor: false,
-            last_follow_cursor: None,
-            caret_follow_started_at: None,
-            caret_follow_last_input_tick: None,
-            msg_reload: msg_reload_config(),
-            msg_preview: msg_preview_badge(),
-            msg_exit: msg_exit_daemon(),
-            msg_open_settings: msg_open_settings(),
-        };
-        // Allow all settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1)
-        for ipc_msg in [
-            ctx.msg_reload,
-            ctx.msg_preview,
-            ctx.msg_exit,
-            ctx.msg_open_settings,
-        ] {
+    let ipc_session_token = publish_daemon_session_token();
+    let initial_title = format_daemon_window_title(cfg.enabled, initial_ac.as_deref());
+    let mut ctx = DaemonContext {
+        hwnd,
+        cfg,
+        compiled_anticheat,
+        worker_guard_cfg,
+        hook_guard,
+        raw_input_registered,
+        raw_tracker: RawInputTracker::new(),
+        last_raw_input_tick,
+        last_key_activity_tick,
+        caps_dirty,
+        anticheat_stopped_by: initial_ac,
+        anticheat_scan_in_flight: false,
+        last_ac_scan: Instant::now(),
+        anticheat_timer_ms: 0,
+        kvm_timer_on: false,
+        tray_retry_count: 0,
+        system_suspended: false,
+        last_observed_focus_hkl: None,
+        last_kvm_precheck_tick: 0,
+        last_window_title: initial_title.clone(),
+        state_machine: Win8StateMachine::new(),
+        overlay,
+        worker,
+        ac_worker,
+        tray,
+        last_mouse_click: None,
+        mouse_follow_active: false,
+        mouse_follow_full_monitor: false,
+        last_follow_cursor: None,
+        caret_follow_started_at: None,
+        caret_follow_last_input_tick: None,
+        ipc_session_token,
+        msg_reload: msg_reload_config(),
+        msg_preview: msg_preview_badge(),
+        msg_exit: msg_exit_daemon(),
+        msg_open_settings: msg_open_settings(),
+    };
+    // Allow settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1);
+    // `msg_exit` is protected by the per-session HKCU token (`ipc_session_token`).
+    for ipc_msg in [
+        ctx.msg_reload,
+        ctx.msg_preview,
+        ctx.msg_exit,
+        ctx.msg_open_settings,
+    ] {
+        unsafe {
             let _ = ChangeWindowMessageFilterEx(hwnd, ipc_msg, MSGFLT_ALLOW, None);
         }
-        ctx.sync_anticheat_timer();
-        ctx.update_window_title_if_changed();
+    }
+    ctx.sync_anticheat_timer();
+    set_window_title_raw(hwnd, &initial_title);
 
-        DAEMON_CTX.with(|cell| {
-            *cell.borrow_mut() = Some(ctx);
-        });
+    DAEMON_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(ctx);
+    });
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    let mut msg = MSG::default();
+    // Strictly check `> 0` so a Win32 `-1` error never triggers a 100% CPU infinite loop.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
 
-        DAEMON_CTX.with(|cell| {
-            if let Some(ctx) = cell.borrow_mut().take() {
-                let DaemonContext {
-                    hwnd: daemon_hwnd,
-                    hook_guard,
-                    raw_input_registered,
-                    overlay,
-                    worker,
-                    tray,
-                    ..
-                } = ctx;
-                drop(hook_guard);
-                if raw_input_registered {
-                    let _ = unregister_raw_input();
-                }
-                drop(overlay);
-                drop(tray);
-                worker.shutdown_and_join();
+    clear_daemon_session_token();
+    DAEMON_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().take() {
+            let DaemonContext {
+                hwnd: daemon_hwnd,
+                hook_guard,
+                raw_input_registered,
+                overlay,
+                worker,
+                ac_worker,
+                tray,
+                ..
+            } = ctx;
+            drop(hook_guard);
+            if raw_input_registered {
+                let _ = unregister_raw_input();
+            }
+            drop(overlay);
+            drop(tray);
+            ac_worker.shutdown_and_join();
+            worker.shutdown_and_join();
+            unsafe {
                 let _ = DestroyWindow(daemon_hwnd);
             }
+        }
+    });
+}
+
+fn set_window_title_raw(hwnd: HWND, title: &str) {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+fn flush_deferred_effects(hwnd: HWND, effects: DeferredWndEffects) {
+    if let Some(title) = effects.window_title {
+        set_window_title_raw(hwnd, &title);
+    }
+    if let Some((force_add, enabled, ac_hit)) = effects.tray_update {
+        let added = DAEMON_CTX.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return true;
+            };
+            let Some(ctx) = borrow.as_mut() else {
+                return true;
+            };
+            ctx.tray.add_or_update(force_add, enabled, ac_hit.as_deref())
         });
+        if added {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_TRAY_RETRY);
+            }
+        }
+    }
+    if let Some((cfg, ac_hit)) = effects.tray_menu {
+        tray::show_tray_context_menu(hwnd, &cfg, ac_hit.as_deref());
     }
 }
 
@@ -494,7 +1086,7 @@ unsafe extern "system" fn daemon_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let mut show_tray_menu_info: Option<(AppConfig, Option<String>)> = None;
+    let mut effects = DeferredWndEffects::default();
 
     let handled = DAEMON_CTX.with(|cell| -> Option<LRESULT> {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
@@ -503,18 +1095,14 @@ unsafe extern "system" fn daemon_wnd_proc(
         let ctx = borrow.as_mut()?;
 
         if msg == ctx.msg_reload {
-            ctx.cfg = AppConfig::load();
-            ctx.compiled_anticheat =
-                CompiledAnticheatList::from_list(&ctx.cfg.anticheat_processes);
-            if let Ok(mut wg) = ctx.worker_guard_cfg.write() {
-                *wg = WorkerGuardConfig::from_app_config(&ctx.cfg);
-            }
-            let _ = ctx.sync_runtime_hooks_and_anticheat(true);
+            ctx.handle_reload_config(&mut effects);
             return Some(LRESULT(0));
         }
 
         if msg == ctx.msg_exit {
-            ctx.shutdown_all();
+            if verify_ipc_token(ctx.ipc_session_token, wparam, lparam) {
+                ctx.shutdown_all();
+            }
             return Some(LRESULT(0));
         }
 
@@ -524,338 +1112,46 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
 
         if msg == ctx.msg_preview {
-            let forced = match wparam.0 {
-                1 => Some(InputStatus::ChineseNative),
-                2 => Some(InputStatus::ChineseAscii),
-                3 => Some(InputStatus::ComboCapsLock),
-                4 => Some(InputStatus::EnglishLayout),
-                5 => Some(InputStatus::CapsLock),
-                6 => Some(InputStatus::JapaneseHiragana),
-                7 => Some(InputStatus::KoreanHangul),
-                _ => None,
-            };
-            let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(forced));
+            if ctx.anticheat_stopped_by.is_none() {
+                let forced = match wparam.0 {
+                    1 => Some(InputStatus::ChineseNative),
+                    2 => Some(InputStatus::ChineseAscii),
+                    3 => Some(InputStatus::ComboCapsLock),
+                    4 => Some(InputStatus::EnglishLayout),
+                    5 => Some(InputStatus::CapsLock),
+                    6 => Some(InputStatus::JapaneseHiragana),
+                    7 => Some(InputStatus::KoreanHangul),
+                    _ => None,
+                };
+                let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(forced));
+            }
             return Some(LRESULT(0));
         }
 
         if msg == ctx.tray.msg_taskbar_created && ctx.tray.msg_taskbar_created != 0 {
-            ctx.tray.add_or_update(
-                true,
-                ctx.cfg.enabled,
-                ctx.anticheat_stopped_by.as_deref(),
-            );
+            effects.tray_update = Some((true, ctx.cfg.enabled, ctx.anticheat_stopped_by.clone()));
             return Some(LRESULT(0));
         }
 
         match msg {
             WM_APP_WIN_FOCUS_EVENT => {
-                if wparam.0 == EVENT_SYSTEM_FOREGROUND as usize
-                    && ctx.sync_runtime_hooks_and_anticheat(false)
-                {
-                    return Some(LRESULT(0));
-                }
-                if ctx.is_monitoring_active() {
-                    unsafe {
-                        let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 16, None);
-                    }
-                }
+                ctx.handle_focus_event(wparam.0, &mut effects);
+                Some(LRESULT(0))
+            }
+            WM_APP_ANTICHEAT_RESULT => {
+                ctx.handle_anticheat_results(&mut effects);
                 Some(LRESULT(0))
             }
             WM_INPUT => {
-                if ctx.is_monitoring_active() {
-                    let decoded = ctx.raw_tracker.decode_raw_input(lparam, &ctx.caps_dirty);
-                    if decoded.is_input {
-                        let tick = unsafe { GetTickCount() };
-                        ctx.last_raw_input_tick.store(tick, Ordering::Relaxed);
-                        if decoded.is_keyboard {
-                            ctx.last_key_activity_tick.store(tick, Ordering::Relaxed);
-                        }
-                    }
-                    match decoded.action {
-                        RawInputAction::TypingKey => {
-                            if matches!(
-                                ctx.state_machine.on_typing_key(&ctx.cfg),
-                                StateAction::FadeOutFast
-                            ) {
-                                ctx.overlay.fade_out_fast(ctx.hwnd);
-                                unsafe {
-                                    let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                                }
-                            }
-                        }
-                        RawInputAction::ModeSwitchTrigger => unsafe {
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FAST, 24, None);
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_LATE, 95, None);
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FINAL, 190, None);
-                        },
-                        RawInputAction::FocusFollowUp => unsafe {
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 35, None);
-                        },
-                        RawInputAction::MouseLeftUp(x, y) => unsafe {
-                            ctx.last_mouse_click = Some((x, y, Instant::now()));
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_CHECK, 55, None);
-                        },
-                        RawInputAction::None => {}
-                    }
-                }
+                ctx.handle_raw_input(lparam);
                 None // Let DefWindowProcW clean up WM_INPUT
             }
             WM_TIMER => {
-                let timer_id = wparam.0;
-                match timer_id {
-                    TIMER_ID_ANIM => {
-                        ctx.overlay.on_anim_tick(ctx.hwnd);
-                    }
-                    TIMER_ID_HOLD => {
-                        ctx.overlay.on_hold_timeout(ctx.hwnd);
-                    }
-                    TIMER_ID_ANTICHEAT_CHECK => {
-                        let _ = ctx.sync_runtime_hooks_and_anticheat(true);
-                    }
-                    TIMER_ID_KVM_MODE_SYNC => {
-                        if ctx.is_monitoring_active()
-                            && ctx.cfg.show_on_mode_change
-                            && ctx.state_machine.is_active_editable()
-                        {
-                            // Pre-filter on the daemon thread with pure read-only kernel queries so
-                            // the MTA worker thread stays 100% asleep on idle 500ms ticks.
-                            let hkl_changed = if let Some((prev_hwnd_raw, prev_hkl)) =
-                                ctx.last_observed_focus_hkl
-                            {
-                                let cur_hkl = query_keyboard_layout_hkl(HWND(
-                                    prev_hwnd_raw as *mut std::ffi::c_void,
-                                ));
-                                cur_hkl != 0 && cur_hkl != prev_hkl
-                            } else {
-                                false
-                            };
-                            let kvm_settled = if !hkl_changed {
-                                let now_tick = unsafe { GetTickCount() };
-                                let key_tick = ctx.last_key_activity_tick.load(Ordering::Relaxed);
-                                if key_tick != 0 && now_tick.wrapping_sub(key_tick) < 1000 {
-                                    false
-                                } else if let Some(lii_tick) = query_last_input_tick() {
-                                    let raw_tick =
-                                        ctx.last_raw_input_tick.load(Ordering::Relaxed);
-                                    let synth_ahead_ms = lii_tick.wrapping_sub(raw_tick) as i32;
-                                    let idle_ms = now_tick.wrapping_sub(lii_tick);
-                                    if synth_ahead_ms > 80
-                                        && lii_tick != ctx.last_kvm_precheck_tick
-                                        && idle_ms >= 200
-                                    {
-                                        ctx.last_kvm_precheck_tick = lii_tick;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-
-                            if hkl_changed || kvm_settled {
-                                let _ = ctx.worker.req_tx.send(ProbeRequest::LightweightModeSync);
-                            }
-                        } else {
-                            ctx.sync_kvm_timer();
-                        }
-                    }
-                    TIMER_ID_CARET_FOLLOW => unsafe {
-                        if !ctx.is_monitoring_active() {
-                            ctx.caret_follow_started_at = None;
-                            let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                        } else if ctx.state_machine.is_awaiting_terminal_prompt() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
-                        } else if ctx.overlay.is_active_for_follow()
-                            && ctx.state_machine.is_active_editable()
-                        {
-                            // Poll freely during the initial 260ms settle window (catches async
-                            // layout shifts right after focus); thereafter only re-probe when
-                            // keyboard/mouse/wheel/KVM input actually occurred.
-                            let in_settle_window = ctx
-                                .caret_follow_started_at
-                                .is_none_or(|ts| ts.elapsed() < Duration::from_millis(260));
-                            let cur_input = query_last_input_tick();
-                            let input_moved = match (cur_input, ctx.caret_follow_last_input_tick) {
-                                (Some(cur), Some(prev)) => cur != prev,
-                                _ => true,
-                            };
-                            if in_settle_window || input_moved {
-                                ctx.caret_follow_last_input_tick = cur_input;
-                                let _ = ctx.worker.req_tx.send(ProbeRequest::CaretFollow);
-                            }
-                        } else {
-                            ctx.caret_follow_started_at = None;
-                            let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                        }
-                    },
-                    TIMER_ID_MOUSE_FOLLOW => {
-                        if !ctx.is_monitoring_active()
-                            || !ctx.mouse_follow_active
-                            || ctx.overlay.is_hidden()
-                        {
-                            ctx.stop_mouse_follow();
-                        } else if guard::is_cursor_suppressed_by_touch() {
-                            // Touch/pen hid the mouse pointer: pause mouse-anchored badge cleanly.
-                            ctx.stop_mouse_follow();
-                            ctx.overlay.fade_out_fast(ctx.hwnd);
-                        } else if let Some((mx, my)) = query_raw_cursor_pos()
-                            && ctx.last_follow_cursor != Some((mx, my))
-                        {
-                            ctx.last_follow_cursor = Some((mx, my));
-                            ctx.overlay.relocate_to(
-                                mouse_anchor_rect(mx, my),
-                                &ctx.cfg,
-                                ctx.mouse_follow_full_monitor,
-                            );
-                        }
-                    }
-                    TIMER_ID_FOCUS_DEBOUNCE => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
-                        }
-                    },
-                    TIMER_ID_MODE_PROBE_FAST => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FAST);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
-                        }
-                    },
-                    TIMER_ID_MODE_PROBE_LATE => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_LATE);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
-                        }
-                    },
-                    TIMER_ID_MODE_PROBE_FINAL => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FINAL);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::ModeProbe);
-                        }
-                    },
-                    TIMER_ID_MOUSE_CHECK => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_CHECK);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
-                        }
-                    },
-                    TIMER_ID_A11Y_RETRY => unsafe {
-                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_A11Y_RETRY);
-                        if ctx.is_monitoring_active() {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
-                        }
-                    },
-                    _ => {}
-                }
+                ctx.handle_timer(wparam.0, &mut effects);
                 Some(LRESULT(0))
             }
             WM_APP_SNAPSHOT_READY => {
-                while let Ok(snap) = ctx.worker.snap_rx.try_recv() {
-                    if !ctx.is_monitoring_active() && snap.trigger != TriggerKind::Preview {
-                        continue;
-                    }
-                    let trigger = snap.trigger;
-                    if trigger != TriggerKind::CaretFollow {
-                        if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
-                            let hkl = query_keyboard_layout_hkl(HWND(
-                                snap.focus_hwnd as *mut std::ffi::c_void,
-                            ));
-                            ctx.last_observed_focus_hkl = Some((snap.focus_hwnd, hkl));
-                        } else {
-                            ctx.last_observed_focus_hkl = None;
-                        }
-                    }
-                    if snap.retry_a11y_probe {
-                        unsafe {
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_A11Y_RETRY, 180, None);
-                        }
-                    }
-                    let cursor_pos = query_live_cursor_pos();
-                    let action = ctx.state_machine.on_snapshot(
-                        snap,
-                        &ctx.cfg,
-                        ctx.last_mouse_click,
-                        cursor_pos,
-                    );
-                    ctx.sync_kvm_timer();
-                    if logger::is_enabled() {
-                        logger::log_event("action", &format!("{action:?}"));
-                    }
-                    match action {
-                        StateAction::ShowBadge {
-                            status,
-                            rect,
-                            anchor_mode,
-                            full_monitor_clamp,
-                        } => {
-                            if trigger == TriggerKind::ModeProbe {
-                                // Short-circuit redundant 95ms/190ms follow-up mode probes once matched!
-                                unsafe {
-                                    let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_LATE);
-                                    let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MODE_PROBE_FINAL);
-                                }
-                            }
-                            ctx.overlay
-                                .show_at(ctx.hwnd, status, rect, &ctx.cfg, full_monitor_clamp);
-                            unsafe {
-                                match anchor_mode {
-                                    BadgeAnchorMode::Caret => {
-                                        ctx.stop_mouse_follow();
-                                        ctx.caret_follow_started_at = Some(Instant::now());
-                                        ctx.caret_follow_last_input_tick = query_last_input_tick();
-                                        let _ = SetTimer(
-                                            Some(ctx.hwnd),
-                                            TIMER_ID_CARET_FOLLOW,
-                                            85,
-                                            None,
-                                        );
-                                    }
-                                    BadgeAnchorMode::Mouse => {
-                                        ctx.mouse_follow_active = true;
-                                        ctx.mouse_follow_full_monitor = full_monitor_clamp;
-                                        ctx.last_follow_cursor = cursor_pos;
-                                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                                        let _ = SetTimer(
-                                            Some(ctx.hwnd),
-                                            TIMER_ID_MOUSE_FOLLOW,
-                                            16,
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        StateAction::RelocateBadge { rect } => {
-                            ctx.overlay.relocate_to(rect, &ctx.cfg, false);
-                        }
-                        StateAction::DeferPrompt => unsafe {
-                            let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW, 75, None);
-                        },
-                        StateAction::FadeOutNormal => {
-                            ctx.overlay.fade_out_normal(ctx.hwnd);
-                            unsafe {
-                                let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                            }
-                        }
-                        StateAction::FadeOutFast => {
-                            ctx.overlay.fade_out_fast(ctx.hwnd);
-                            unsafe {
-                                let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                            }
-                        }
-                        StateAction::HideImmediate => {
-                            ctx.overlay.hide_immediate(ctx.hwnd);
-                            ctx.stop_mouse_follow();
-                            unsafe {
-                                let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                            }
-                        }
-                        StateAction::None => {}
-                    }
-                }
+                ctx.handle_snapshot_ready();
                 Some(LRESULT(0))
             }
             tray::WM_APP_TRAY_ICON => {
@@ -863,57 +1159,19 @@ unsafe extern "system" fn daemon_wnd_proc(
                 if event == WM_LBUTTONUP {
                     tray::spawn_settings_subprocess();
                 } else if event == WM_RBUTTONUP {
-                    show_tray_menu_info =
+                    effects.tray_menu =
                         Some((ctx.cfg.clone(), ctx.anticheat_stopped_by.clone()));
                 }
                 Some(LRESULT(0))
             }
             WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    tray::CMD_OPEN_SETTINGS => {
-                        tray::spawn_settings_subprocess();
-                    }
-                    tray::CMD_PREVIEW_BADGE => {
-                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
-                    }
-                    tray::CMD_TOGGLE_ENABLED => {
-                        // Guard against manual toggle while anti-cheat auto-pause is active
-                        if ctx.anticheat_stopped_by.is_none() {
-                            ctx.cfg.enabled = !ctx.cfg.enabled;
-                            let _ = ctx.cfg.save_config_only();
-                            let _ = ctx.sync_runtime_hooks_and_anticheat(true);
-                        }
-                    }
-                    tray::CMD_THEME_FLUENT => {
-                        ctx.cfg.apply_theme_preset(BadgeTheme::FluentCapsule);
-                        let _ = ctx.cfg.save_config_only();
-                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
-                    }
-                    tray::CMD_THEME_MACOS => {
-                        ctx.cfg.apply_theme_preset(BadgeTheme::MacOsPill);
-                        let _ = ctx.cfg.save_config_only();
-                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
-                    }
-                    tray::CMD_THEME_WIN8 => {
-                        ctx.cfg.apply_theme_preset(BadgeTheme::Win8Classic);
-                        let _ = ctx.cfg.save_config_only();
-                        let _ = ctx.worker.req_tx.send(ProbeRequest::Preview(None));
-                    }
-                    tray::CMD_OPEN_CONFIG_DIR => {
-                        tray::open_config_location();
-                    }
-                    tray::CMD_EXIT => {
-                        ctx.shutdown_all();
-                    }
-                    _ => {}
-                }
+                ctx.handle_command(wparam.0 & 0xFFFF, &mut effects);
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE => {
-                // Monitor layout or DPI scaling changed: hide stale badge & clear cached coordinates.
                 ctx.kill_probe_timers();
                 ctx.state_machine.reset();
+                ctx.last_observed_focus_hkl = None;
                 ctx.overlay.hide_immediate(ctx.hwnd);
                 ctx.overlay.invalidate_theme_cache();
                 Some(LRESULT(0))
@@ -923,20 +1181,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                 Some(LRESULT(0))
             }
             WM_POWERBROADCAST => {
-                // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012):
-                // Clear stale timers, reset input state, and refresh focus after waking from sleep.
-                if matches!(wparam.0, 0x0007 | 0x0012) {
-                    ctx.kill_probe_timers();
-                    ctx.raw_tracker.reset();
-                    ctx.caps_dirty.store(true, Ordering::Release);
-                    ctx.state_machine.reset();
-                    ctx.overlay.hide_immediate(ctx.hwnd);
-                    ctx.overlay.invalidate_theme_cache();
-                    let _ = ctx.sync_runtime_hooks_and_anticheat(true);
-                    if ctx.is_monitoring_active() {
-                        let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
-                    }
-                }
+                ctx.handle_power_broadcast(wparam.0, &mut effects);
                 Some(LRESULT(1))
             }
             WM_ENDSESSION => {
@@ -953,10 +1198,7 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
     });
 
-    if let Some((cfg, ac_hit)) = show_tray_menu_info {
-        tray::show_tray_context_menu(hwnd, &cfg, ac_hit.as_deref());
-        return LRESULT(0);
-    }
+    flush_deferred_effects(hwnd, effects);
 
     if let Some(res) = handled {
         res

@@ -1,5 +1,5 @@
 use super::win32::{extract_msaa_caret, rect_within_bounds};
-use crate::hooks::WM_APP_WIN_FOCUS_EVENT;
+use input_tip::config::WM_APP_WIN_FOCUS_EVENT;
 use input_tip::state_machine::ScreenRect;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -14,7 +14,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
@@ -56,7 +56,7 @@ pub(super) fn create_focus_handler(
     UiaFocusHandler { daemon_hwnd_shared }.into()
 }
 
-pub(super) unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+pub(super) fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
     unsafe {
         let req = uia.CreateCacheRequest().ok()?;
         let _ = req.AddProperty(UIA_ControlTypePropertyId);
@@ -78,9 +78,7 @@ pub(super) unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutom
 /// Minimal cache request used strictly during `CaretFollow` on UIA-only controls: omits
 /// `ValuePattern`, `TextEditPattern`, and string properties to avoid redundant cross-process
 /// `GetPatternProvider` RPCs while tracking caret geometry.
-pub(super) unsafe fn build_follow_cache_request(
-    uia: &IUIAutomation,
-) -> Option<IUIAutomationCacheRequest> {
+pub(super) fn build_follow_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
     unsafe {
         let req = uia.CreateCacheRequest().ok()?;
         let _ = req.AddProperty(UIA_IsPasswordPropertyId);
@@ -91,6 +89,39 @@ pub(super) unsafe fn build_follow_cache_request(
     }
 }
 
+/// Pre-built COM condition & cache request for WPF `WpfCaret` descendant lookup so we never
+/// allocate 3 fresh COM objects on every 85ms `CaretFollow` tick.
+pub(super) struct WpfCaretQueryCache {
+    cache: IUIAutomationCacheRequest,
+    cond: IUIAutomationCondition,
+}
+
+impl WpfCaretQueryCache {
+    pub(super) fn new(uia: &IUIAutomation) -> Option<Self> {
+        unsafe {
+            let cache = uia.CreateCacheRequest().ok()?;
+            let raw_cond = uia.RawViewCondition().ok()?;
+            let _ = cache.SetTreeFilter(&raw_cond);
+            let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+            let val = VARIANT::from(BSTR::from("WpfCaret"));
+            let cond = uia
+                .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
+                .ok()?;
+            Some(Self { cache, cond })
+        }
+    }
+}
+
+#[inline]
+fn should_skip_uia_caret(prefer_uia: bool, valid_gui_in_el: Option<ScreenRect>) -> bool {
+    !prefer_uia && valid_gui_in_el.is_some()
+}
+
+#[inline]
+fn scaled_margin(dpi_scale: f32, base_px: f32) -> i32 {
+    (base_px * dpi_scale.max(1.0)).round() as i32
+}
+
 #[derive(Default)]
 pub(super) struct UiaFollowOutcome {
     pub caret: Option<ScreenRect>,
@@ -98,10 +129,13 @@ pub(super) struct UiaFollowOutcome {
     pub is_password: bool,
 }
 
-pub(super) unsafe fn probe_uia_caret_follow(
+pub(super) fn probe_uia_caret_follow(
     uia: &IUIAutomation,
     follow_cache_req: &IUIAutomationCacheRequest,
+    wpf_cache: Option<&WpfCaretQueryCache>,
     win32_class: &str,
+    prefer_uia: bool,
+    dpi_scale: f32,
     raw_gui_caret: Option<ScreenRect>,
 ) -> UiaFollowOutcome {
     let mut out = UiaFollowOutcome::default();
@@ -123,17 +157,22 @@ pub(super) unsafe fn probe_uia_caret_follow(
         right: br_raw.right,
         bottom: br_raw.bottom,
     };
-    if sr.is_valid() && (br_raw.right - br_raw.left) > 4 && (br_raw.bottom - br_raw.top) > 4 {
+    if sr.is_valid()
+        && br_raw.right.saturating_sub(br_raw.left) > 4
+        && br_raw.bottom.saturating_sub(br_raw.top) > 4
+    {
         out.element_bounds = Some(sr);
     }
 
+    let margin = scaled_margin(dpi_scale, 16.0);
     let valid_gui_in_el = raw_gui_caret.filter(|gc| {
         out.element_bounds
-            .map(|eb| rect_within_bounds(*gc, eb, 16))
+            .map(|eb| rect_within_bounds(*gc, eb, margin))
             .unwrap_or(true)
     });
+    let skip_uia_caret = should_skip_uia_caret(prefer_uia, valid_gui_in_el);
 
-    if valid_gui_in_el.is_none()
+    if !skip_uia_caret
         && let Ok(tp2) =
             unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
@@ -141,11 +180,11 @@ pub(super) unsafe fn probe_uia_caret_follow(
         if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) }
             && is_active.as_bool()
         {
-            out.caret = unsafe { extract_range_rect(&range, out.element_bounds) };
+            out.caret = extract_range_rect(&range, out.element_bounds, dpi_scale);
         }
     }
 
-    if valid_gui_in_el.is_none()
+    if !skip_uia_caret
         && out.caret.is_none()
         && let Ok(tp) =
             unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
@@ -154,21 +193,22 @@ pub(super) unsafe fn probe_uia_caret_follow(
         && len > 0
         && let Ok(range) = unsafe { sel.GetElement(len - 1) }
     {
-        unsafe {
-            let _ = range.MoveEndpointByRange(
+        let _ = unsafe {
+            range.MoveEndpointByRange(
                 TextPatternRangeEndpoint_Start,
                 &range,
                 TextPatternRangeEndpoint_End,
-            );
-            out.caret = extract_range_rect(&range, out.element_bounds);
-        }
+            )
+        };
+        out.caret = extract_range_rect(&range, out.element_bounds, dpi_scale);
     }
 
-    if valid_gui_in_el.is_none()
+    if !skip_uia_caret
         && out.caret.is_none()
         && win32_class.starts_with("HwndWrapper[")
+        && let Some(wc) = wpf_cache
     {
-        out.caret = unsafe { find_wpf_caret(uia, &el) };
+        out.caret = find_wpf_caret(wc, &el);
     }
 
     out
@@ -179,7 +219,10 @@ pub(super) struct UiaProbeInput<'a> {
     pub win32_class: &'a str,
     pub win32_password: bool,
     pub win32_readonly: bool,
-    pub is_shell_ui: bool,
+    pub ignore_password: bool,
+    pub prefer_uia: bool,
+    pub dpi_scale: f32,
+    pub is_shell_search: bool,
     pub raw_gui_caret: Option<ScreenRect>,
     pub chromium_render_hwnd: Option<HWND>,
 }
@@ -217,9 +260,58 @@ pub(super) struct UiaProbeOutcome {
     pub uia_class: String,
 }
 
-pub(super) unsafe fn probe_uia_focused_element(
+#[allow(clippy::too_many_arguments)]
+fn classify_uia_editable_and_terminal(
+    ctrl_type: UIA_CONTROLTYPE_ID,
+    uia_cls: &str,
+    auto_id: &str,
+    win32_class: &str,
+    has_value_pattern: bool,
+    has_text_edit_pattern: bool,
+    tp2_active: bool,
+    msaa_render_caret: bool,
+    readonly: bool,
+) -> (bool, bool) {
+    let is_edit_ctrl = ctrl_type == UIA_EditControlTypeId;
+    let is_root_web_area = auto_id == "RootWebArea";
+    let is_writable_combo_or_doc = if is_root_web_area {
+        // A read-only browser page RootWebArea exposes a URL ValuePattern;
+        // only treat RootWebArea as editable when an active caret/TextEdit pattern exists.
+        tp2_active || has_text_edit_pattern || msaa_render_caret
+    } else if ctrl_type == UIA_DocumentControlTypeId {
+        // Read-only Firefox / browser documents expose ValuePattern; require an active caret or TextEdit.
+        tp2_active || has_text_edit_pattern
+    } else if ctrl_type == UIA_ComboBoxControlTypeId {
+        // Non-editable HTML `<select>` / dropdowns lack TextPattern2 / TextEditPattern;
+        // editable combo boxes expose an inner Edit child or TextPattern2 / TextEditPattern.
+        !readonly && (tp2_active || has_text_edit_pattern)
+    } else {
+        (ctrl_type == UIA_GroupControlTypeId || ctrl_type == UIA_CustomControlTypeId)
+            && !readonly
+            && (has_value_pattern || tp2_active || has_text_edit_pattern)
+    };
+
+    // Only treat Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`) as a terminal prompt when
+    // focus is inside the terminal pane itself (not on top tab bar buttons/TabItems).
+    let is_terminal_cls = matches!(
+        uia_cls,
+        "TermControl" | "WpTermControl" | "ConsoleWindowClass"
+    ) || matches!(win32_class, "ConsoleWindowClass" | "mintty")
+        || (win32_class == "CASCADIA_HOSTING_WINDOW_CLASS"
+            && (uia_cls.is_empty() || ctrl_type == UIA_DocumentControlTypeId));
+
+    let editable = is_edit_ctrl
+        || tp2_active
+        || has_text_edit_pattern
+        || is_writable_combo_or_doc
+        || is_terminal_cls;
+    (editable, is_terminal_cls)
+}
+
+pub(super) fn probe_uia_focused_element(
     uia: &IUIAutomation,
     cache_req: &IUIAutomationCacheRequest,
+    wpf_cache: Option<&WpfCaretQueryCache>,
     input: &UiaProbeInput<'_>,
 ) -> UiaProbeOutcome {
     let mut out = UiaProbeOutcome::default();
@@ -252,7 +344,7 @@ pub(super) unsafe fn probe_uia_focused_element(
     let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
     out.element_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
         .ok()
-        .and_then(|v| unsafe { hash_cached_runtime_id(ctrl_type.0, &v) })
+        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v))
         .unwrap_or_else(|| {
             hash_cached_element_identity(
                 ctrl_type.0,
@@ -271,7 +363,10 @@ pub(super) unsafe fn probe_uia_focused_element(
         right: br_raw.right,
         bottom: br_raw.bottom,
     };
-    if sr.is_valid() && (br_raw.right - br_raw.left) > 4 && (br_raw.bottom - br_raw.top) > 4 {
+    if sr.is_valid()
+        && br_raw.right.saturating_sub(br_raw.left) > 4
+        && br_raw.bottom.saturating_sub(br_raw.top) > 4
+    {
         out.element_bounds = Some(sr);
     }
 
@@ -283,25 +378,33 @@ pub(super) unsafe fn probe_uia_focused_element(
         el.GetCachedPatternAs::<windows::core::IUnknown>(UIA_TextEditPatternId)
             .is_ok()
     };
-    if has_value_pattern {
+    let is_root_web_area = auto_id == "RootWebArea";
+    // Exempt browser `RootWebArea` whose URL `ValuePattern` reports `IsReadOnly == true` even when
+    // an inner contenteditable / editor is active.
+    if has_value_pattern && !is_root_web_area {
         out.readonly = unsafe { el.GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId) }
             .ok()
-            .and_then(|v| unsafe { variant_to_bool(&v) })
+            .and_then(|v| variant_to_bool(&v))
             .unwrap_or(false);
     }
 
-    // Short-circuit expensive pattern / tree queries on password or read-only fields!
-    if out.password || input.win32_password || out.readonly || input.win32_readonly {
-        out.editable = !out.readonly && !input.win32_readonly;
+    let any_password = out.password || input.win32_password;
+    let any_readonly = out.readonly || input.win32_readonly;
+    // Short-circuit expensive pattern / tree queries on read-only fields, and on password fields
+    // ONLY when `ignore_password` is enabled (respecting user's `ignore_password = false` choice).
+    if any_readonly || (any_password && input.ignore_password) {
+        out.editable = !any_readonly;
         return out;
     }
 
+    let margin = scaled_margin(input.dpi_scale, 16.0);
     // Check if raw_gui_caret is already valid within this focused UIA element's bounds
     let valid_gui_in_el = input.raw_gui_caret.filter(|gc| {
         out.element_bounds
-            .map(|eb| rect_within_bounds(*gc, eb, 16))
+            .map(|eb| rect_within_bounds(*gc, eb, margin))
             .unwrap_or(true)
     });
+    let skip_uia_caret = should_skip_uia_caret(input.prefer_uia, valid_gui_in_el);
 
     // Check TextPattern2 first: GetCaretRange tells us BOTH active editability AND caret range
     let mut tp2_active = false;
@@ -312,8 +415,8 @@ pub(super) unsafe fn probe_uia_focused_element(
         if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
             tp2_active = is_active.as_bool();
             if tp2_active {
-                if valid_gui_in_el.is_none() {
-                    out.caret = unsafe { extract_range_rect(&range, out.element_bounds) };
+                if !skip_uia_caret {
+                    out.caret = extract_range_rect(&range, out.element_bounds, input.dpi_scale);
                 }
                 active_caret_range = Some(range);
             }
@@ -323,7 +426,7 @@ pub(super) unsafe fn probe_uia_focused_element(
     // Fast MSAA caret check (including Chrome_RenderWidgetHostHWND for Electron/NTQQ)
     // BEFORE multi-RPC TextPattern1 GetSelection
     let mut msaa_render_caret: Option<ScreenRect> = None;
-    if valid_gui_in_el.is_none() && out.caret.is_none() {
+    if !skip_uia_caret && out.caret.is_none() {
         out.msaa_tried_focus_and_render = true;
         let candidate = extract_msaa_caret(input.focus_hwnd).or_else(|| {
             input.chromium_render_hwnd.and_then(|rh| {
@@ -336,15 +439,15 @@ pub(super) unsafe fn probe_uia_focused_element(
         });
         if let Some(mc) = candidate.filter(|mc| {
             out.element_bounds
-                .map(|eb| rect_within_bounds(*mc, eb, 16))
+                .map(|eb| rect_within_bounds(*mc, eb, margin))
                 .unwrap_or(true)
         }) {
             out.msaa_caret = Some(mc);
         }
     }
 
-    // Fallback to TextPattern::GetSelection when GUI, TextPattern2, and MSAA all missed
-    if valid_gui_in_el.is_none()
+    // Fallback to TextPattern::GetSelection when GUI (unless prefer_uia), TextPattern2, and MSAA missed
+    if !skip_uia_caret
         && out.caret.is_none()
         && out.msaa_caret.is_none()
         && let Ok(tp) =
@@ -354,50 +457,46 @@ pub(super) unsafe fn probe_uia_focused_element(
         && len > 0
         && let Ok(range) = unsafe { sel.GetElement(len - 1) }
     {
-        unsafe {
-            let _ = range.MoveEndpointByRange(
+        let _ = unsafe {
+            range.MoveEndpointByRange(
                 TextPatternRangeEndpoint_Start,
                 &range,
                 TextPatternRangeEndpoint_End,
-            );
-            out.caret = extract_range_rect(&range, out.element_bounds);
-        }
+            )
+        };
+        out.caret = extract_range_rect(&range, out.element_bounds, input.dpi_scale);
         if active_caret_range.is_none() {
             active_caret_range = Some(range);
         }
     }
 
-    let is_edit_ctrl = ctrl_type == UIA_EditControlTypeId;
-    let is_root_web_area = auto_id == "RootWebArea";
-    let is_writable_combo_or_doc = if is_root_web_area {
-        // A read-only browser page RootWebArea exposes a URL ValuePattern;
-        // only treat RootWebArea as editable when an active caret/TextEdit pattern exists.
-        tp2_active || has_text_edit_pattern || msaa_render_caret.is_some()
-    } else {
-        (ctrl_type == UIA_ComboBoxControlTypeId
-            || ctrl_type == UIA_DocumentControlTypeId
-            || ctrl_type == UIA_GroupControlTypeId
-            || ctrl_type == UIA_CustomControlTypeId)
-            && (has_value_pattern || tp2_active || has_text_edit_pattern)
-    };
-    let is_terminal_cls = matches!(
-        uia_cls.as_str(),
-        "TermControl" | "WpTermControl" | "ConsoleWindowClass"
-    ) || matches!(
+    let (base_editable, is_terminal_cls) = classify_uia_editable_and_terminal(
+        ctrl_type,
+        &uia_cls,
+        &auto_id,
         input.win32_class,
-        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty"
+        has_value_pattern,
+        has_text_edit_pattern,
+        tp2_active,
+        msaa_render_caret.is_some(),
+        any_readonly,
     );
 
     // Detect cold-starting terminal where shell prompt hasn't printed on the cursor's line yet!
     if is_terminal_cls {
-        let resolved_term_caret = valid_gui_in_el.or(out.caret).or(out.msaa_caret);
+        let resolved_term_caret = if input.prefer_uia {
+            out.caret.or(valid_gui_in_el).or(out.msaa_caret)
+        } else {
+            valid_gui_in_el.or(out.caret).or(out.msaa_caret)
+        };
+        let col0_thresh = scaled_margin(input.dpi_scale, 26.0);
         let at_col_zero_geometrically = match (resolved_term_caret, out.element_bounds) {
-            (Some(cr), Some(eb)) => (cr.left - eb.left) <= 26,
+            (Some(cr), Some(eb)) => cr.left.saturating_sub(eb.left) <= col0_thresh,
             _ => false,
         };
         let line_before_empty = active_caret_range
             .as_ref()
-            .and_then(|rng| unsafe { is_line_before_caret_empty(rng) })
+            .and_then(is_line_before_caret_empty)
             .unwrap_or(at_col_zero_geometrically);
         if at_col_zero_geometrically && line_before_empty {
             out.terminal_awaiting_prompt = true;
@@ -406,13 +505,14 @@ pub(super) unsafe fn probe_uia_focused_element(
 
     // Stage 3: WPF hidden WpfCaret visual element (only if all faster methods missed)
     let mut wpf_caret = None;
-    if valid_gui_in_el.is_none()
+    if !skip_uia_caret
         && out.caret.is_none()
         && out.msaa_caret.is_none()
         && input.win32_class.starts_with("HwndWrapper[")
         && (ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_DocumentControlTypeId)
+        && let Some(wc) = wpf_cache
     {
-        wpf_caret = unsafe { find_wpf_caret(uia, &el) };
+        wpf_caret = find_wpf_caret(wc, &el);
     }
     if wpf_caret.is_some() {
         out.caret = wpf_caret;
@@ -421,7 +521,8 @@ pub(super) unsafe fn probe_uia_focused_element(
     // Fallback for empty UIA Edit controls (single-line WinUI/XAML SearchBox, Qt QLineEdit,
     // and multi-line empty Qt QTextEdit / rich-text Edit boxes) where `GetGUIThreadInfo`, MSAA,
     // and degenerate UIA TextRange all return 0 rects.
-    if valid_gui_in_el.is_none()
+    let is_edit_ctrl = ctrl_type == UIA_EditControlTypeId;
+    if !skip_uia_caret
         && out.caret.is_none()
         && out.msaa_caret.is_none()
         && is_edit_ctrl
@@ -438,120 +539,150 @@ pub(super) unsafe fn probe_uia_focused_element(
         .or_else(|| {
             active_caret_range
                 .as_ref()
-                .and_then(|rng| unsafe { is_text_range_empty(rng) })
+                .and_then(is_text_range_empty)
                 .and_then(|empty| empty.then(String::new))
         });
-        out.synthesized_edit_caret =
-            synthesize_edit_box_caret(eb, value_text.as_deref(), input.is_shell_ui);
+        out.synthesized_edit_caret = synthesize_edit_box_caret(
+            eb,
+            value_text.as_deref(),
+            input.is_shell_search,
+            input.dpi_scale,
+        );
     }
 
-    out.editable = is_edit_ctrl
-        || tp2_active
-        || has_text_edit_pattern
-        || is_writable_combo_or_doc
-        || is_terminal_cls
-        || wpf_caret.is_some();
-
+    out.editable = base_editable || wpf_caret.is_some();
     out
 }
 
-unsafe fn extract_range_rect(
+fn extract_range_rect(
     range: &IUIAutomationTextRange,
     el_bounds: Option<ScreenRect>,
+    dpi_scale: f32,
 ) -> Option<ScreenRect> {
-    let normalize = |r: ScreenRect| match el_bounds {
-        Some(eb) => normalize_single_line_edit_caret(r, eb),
-        None => r,
+    let bounds_margin = scaled_margin(dpi_scale, 24.0);
+    let finalize = |r: ScreenRect| -> Option<ScreenRect> {
+        let normalized = match el_bounds {
+            Some(eb) => normalize_single_line_edit_caret(r, eb, dpi_scale),
+            None => r,
+        };
+        if let Some(eb) = el_bounds
+            && !rect_within_bounds(normalized, eb, bounds_margin)
+        {
+            return None;
+        }
+        Some(normalized)
     };
-    unsafe {
-        // 1. Direct collapsed caret range query (supported natively by Chromium & WinUI)
-        if let Ok(psa) = range.GetBoundingRectangles()
-            && let Some(r) = safearray_first_rect(psa, false, Some(2.0), None)
-        {
-            return Some(normalize(r));
-        }
 
-        // 2. Expand by 1 Character: when caret sits before a character, Start stays at the
-        // caret and we take the character's left edge; when caret sits at end-of-text and the
-        // provider (e.g. Qt) expands Start backward onto the preceding character, take its right edge.
-        if let Ok(cloned) = range.Clone() {
-            let _ = cloned.ExpandToEnclosingUnit(TextUnit_Character);
-            let expanded_backward = cloned
-                .CompareEndpoints(
-                    TextPatternRangeEndpoint_Start,
-                    range,
-                    TextPatternRangeEndpoint_Start,
-                )
-                .map(|cmp| cmp < 0)
-                .unwrap_or(false);
-            let backward_is_newline = expanded_backward
-                && cloned
-                    .GetText(4)
-                    .ok()
-                    .map(|b| {
-                        let s = String::from_utf16_lossy(&b);
-                        s.ends_with('\n') || s.ends_with('\r')
-                    })
-                    .unwrap_or(false);
-            if !backward_is_newline
-                && let Ok(psa) = cloned.GetBoundingRectangles()
-                && let Some(r) = safearray_first_rect(psa, expanded_backward, Some(3.2), None)
-            {
-                return Some(normalize(r));
-            }
-        }
+    // 1. Direct collapsed caret range query (supported natively by Chromium & WinUI)
+    if let Ok(psa) = unsafe { range.GetBoundingRectangles() }
+        && let Some(r) = safearray_rect(psa, false, Some(2.0), None)
+        && let Some(ok) = finalize(r)
+    {
+        return Some(ok);
+    }
 
-        // 3. Step Start BACKWARD by 1 Character and take its RIGHT edge!
-        // Fixes AccessKit / GPUI / Egui where `ExpandToEnclosingUnit` is a no-op at `is_document_end()`!
-        if let Ok(cloned) = range.Clone()
-            && let Ok(moved) =
-                cloned.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
-            && moved < 0
-        {
-            let prev_is_newline = cloned
-                .GetText(4)
+    // 2. Expand by 1 Character: when caret sits before a character, Start stays at the
+    // caret and we take the character's left edge; when caret sits at end-of-text and the
+    // provider (e.g. Qt) expands Start backward onto the preceding character, take its right edge.
+    if let Ok(cloned) = unsafe { range.Clone() } {
+        let _ = unsafe { cloned.ExpandToEnclosingUnit(TextUnit_Character) };
+        let expanded_backward = unsafe {
+            cloned.CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+        }
+        .map(|cmp| cmp < 0)
+        .unwrap_or(false);
+        let backward_is_newline = expanded_backward
+            && unsafe { cloned.GetText(4) }
                 .ok()
                 .map(|b| {
                     let s = String::from_utf16_lossy(&b);
                     s.ends_with('\n') || s.ends_with('\r')
                 })
                 .unwrap_or(false);
-            if !prev_is_newline
-                && let Ok(psa) = cloned.GetBoundingRectangles()
-                && let Some(r) = safearray_first_rect(psa, true, Some(3.5), None)
-            {
-                return Some(normalize(r));
-            }
+        if !backward_is_newline
+            && let Ok(psa) = unsafe { cloned.GetBoundingRectangles() }
+            && let Some(r) = safearray_rect(psa, expanded_backward, Some(3.2), None)
+            && let Some(ok) = finalize(r)
+        {
+            return Some(ok);
         }
-
-        // 4. Fallback: expand by Line and take the right edge (rejecting full-box-width bogus rects)
-        let max_line_w = el_bounds
-            .map(|eb| ((eb.right - eb.left) - 8).max(16) as f64)
-            .filter(|&w| w > 24.0);
-        if let Ok(cloned) = range.Clone() {
-            let _ = cloned.ExpandToEnclosingUnit(TextUnit_Line);
-            if let Ok(psa) = cloned.GetBoundingRectangles()
-                && let Some(r) = safearray_first_rect(psa, true, None, max_line_w)
-            {
-                return Some(normalize(r));
-            }
-        }
-        None
     }
+
+    // 3. Step Start BACKWARD by 1 Character and take its RIGHT edge!
+    // Fixes AccessKit / GPUI / Egui where `ExpandToEnclosingUnit` is a no-op at `is_document_end()`!
+    if let Ok(cloned) = unsafe { range.Clone() }
+        && let Ok(moved) = unsafe {
+            cloned.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
+        }
+        && moved < 0
+    {
+        let prev_is_newline = unsafe { cloned.GetText(4) }
+            .ok()
+            .map(|b| {
+                let s = String::from_utf16_lossy(&b);
+                s.ends_with('\n') || s.ends_with('\r')
+            })
+            .unwrap_or(false);
+        if !prev_is_newline
+            && let Ok(psa) = unsafe { cloned.GetBoundingRectangles() }
+            && let Some(r) = safearray_rect(psa, true, Some(3.5), None)
+            && let Some(ok) = finalize(r)
+        {
+            return Some(ok);
+        }
+    }
+
+    // 4. Fallback: expand by Line, clamp End back to the caret position so we only measure
+    // text BEFORE the caret, and take the last span's right edge (rejecting full-box rects).
+    let max_line_w = el_bounds
+        .map(|eb| (eb.right.saturating_sub(eb.left) - scaled_margin(dpi_scale, 8.0)).max(16) as f64)
+        .filter(|&w| w > 24.0);
+    if let Ok(cloned) = unsafe { range.Clone() } {
+        let _ = unsafe { cloned.ExpandToEnclosingUnit(TextUnit_Line) };
+        let _ = unsafe {
+            cloned.MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+        };
+        if let Ok(psa) = unsafe { cloned.GetBoundingRectangles() }
+            && let Some(r) = safearray_rect(psa, true, None, max_line_w)
+            && let Some(ok) = finalize(r)
+        {
+            return Some(ok);
+        }
+    }
+    None
 }
 
 /// Corrects UIA providers (such as Qt's `QAccessibleLineEdit::characterRect`) that pin a
 /// single-line input's character rectangle flush to `eb.top` without vertical centering,
 /// causing bottom-anchored badges to overlap the lower half of the input box.
 /// Requires `eb_h < caret_h * 2` so compact multi-line editors are never falsely centered.
-fn normalize_single_line_edit_caret(caret: ScreenRect, eb: ScreenRect) -> ScreenRect {
-    let eb_h = eb.bottom - eb.top;
-    let caret_h = caret.bottom - caret.top;
-    if (24..=64).contains(&eb_h)
-        && caret_h >= 10
-        && eb_h < caret_h * 2
-        && caret_h <= eb_h - 10
-        && (caret.top - eb.top).abs() <= 1
+fn normalize_single_line_edit_caret(
+    caret: ScreenRect,
+    eb: ScreenRect,
+    dpi_scale: f32,
+) -> ScreenRect {
+    let s = dpi_scale.max(1.0);
+    let eb_h = eb.bottom.saturating_sub(eb.top);
+    let caret_h = caret.bottom.saturating_sub(caret.top);
+    let min_eb_h = (24.0 * s).round() as i32;
+    let max_eb_h = (64.0 * s).round() as i32;
+    let min_caret_h = (10.0 * s).round() as i32;
+    let min_pad = (10.0 * s).round() as i32;
+    let top_tol = (1.0 * s).round().max(1.0) as i32;
+
+    if (min_eb_h..=max_eb_h).contains(&eb_h)
+        && caret_h >= min_caret_h
+        && eb_h < caret_h.saturating_mul(2)
+        && caret_h <= eb_h.saturating_sub(min_pad)
+        && (caret.top - eb.top).abs() <= top_tol
     {
         let top = eb.top + (eb_h - caret_h) / 2;
         return ScreenRect {
@@ -564,7 +695,46 @@ fn normalize_single_line_edit_caret(caret: ScreenRect, eb: ScreenRect) -> Screen
     caret
 }
 
-unsafe fn safearray_first_rect(
+fn decode_f64_rect(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    take_right_edge: bool,
+    max_aspect_ratio: Option<f64>,
+    max_abs_width: Option<f64>,
+) -> Option<ScreenRect> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    if x.abs() > 65536.0 || y.abs() > 65536.0 || w < 0.0 || w > 32768.0 || h <= 1.0 || h > 4096.0 {
+        return None;
+    }
+    if x == 0.0 && y == 0.0 {
+        return None;
+    }
+    if max_aspect_ratio.is_some_and(|m| w > h * m) {
+        return None;
+    }
+    if max_abs_width.is_some_and(|mw| w >= mw) {
+        return None;
+    }
+    let left = if take_right_edge {
+        (x + w).round() as i32
+    } else {
+        x.round() as i32
+    };
+    let top = y.round() as i32;
+    let rect = ScreenRect {
+        left,
+        top,
+        right: left.saturating_add(2),
+        bottom: top.saturating_add((h.round() as i32).max(12)),
+    };
+    rect.is_valid().then_some(rect)
+}
+
+fn safearray_rect(
     psa: *mut SAFEARRAY,
     take_right_edge: bool,
     max_aspect_ratio: Option<f64>,
@@ -582,41 +752,26 @@ unsafe fn safearray_first_rect(
             .checked_sub(lbound)
             .and_then(|d| d.checked_add(1))
             .unwrap_or(0);
-        if valid_layout && count >= 4 {
+        let rect_count = (count / 4) as usize;
+        if valid_layout && rect_count >= 1 {
             let mut data_ptr: *mut c_void = null_mut();
-            if SafeArrayAccessData(psa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
-                let ptr_f64 = data_ptr as *const f64;
-                let x = ptr::read_unaligned(ptr_f64);
-                let y = ptr::read_unaligned(ptr_f64.add(1));
-                let w = ptr::read_unaligned(ptr_f64.add(2));
-                let h = ptr::read_unaligned(ptr_f64.add(3));
-                let aspect_ok = max_aspect_ratio.map(|m| w <= h * m).unwrap_or(true);
-                let width_ok = max_abs_width.map(|mw| w < mw).unwrap_or(true);
-                if x.is_finite()
-                    && y.is_finite()
-                    && w.is_finite()
-                    && h.is_finite()
-                    && w >= 0.0
-                    && h > 1.0
-                    && aspect_ok
-                    && width_ok
-                {
-                    let left = if take_right_edge {
-                        (x + w).round() as i32
+            if SafeArrayAccessData(psa, &mut data_ptr).is_ok() {
+                if !data_ptr.is_null() {
+                    let ptr_f64 = data_ptr as *const f64;
+                    // When taking the right edge across multi-span/wrapped line boxes, inspect from
+                    // the last rectangle backward; otherwise take the first rectangle.
+                    let idx_base = if take_right_edge {
+                        (rect_count - 1) * 4
                     } else {
-                        x.round() as i32
+                        0
                     };
-                    let top = y.round() as i32;
-                    let rect = ScreenRect {
-                        left,
-                        top,
-                        right: left + 2,
-                        bottom: top + (h.round() as i32).max(12),
-                    };
-                    if rect.is_valid() {
-                        out = Some(rect);
-                    }
+                    let x = ptr::read_unaligned(ptr_f64.add(idx_base));
+                    let y = ptr::read_unaligned(ptr_f64.add(idx_base + 1));
+                    let w = ptr::read_unaligned(ptr_f64.add(idx_base + 2));
+                    let h = ptr::read_unaligned(ptr_f64.add(idx_base + 3));
+                    out = decode_f64_rect(x, y, w, h, take_right_edge, max_aspect_ratio, max_abs_width);
                 }
+                // Always pair SafeArrayAccessData success with SafeArrayUnaccessData, even if null.
                 let _ = SafeArrayUnaccessData(psa);
             }
         }
@@ -625,62 +780,73 @@ unsafe fn safearray_first_rect(
     }
 }
 
-unsafe fn is_line_before_caret_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
-    unsafe {
-        let cloned = caret_range.Clone().ok()?;
-        let moved = cloned
-            .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
-            .ok()?;
-        if moved == 0 {
-            return Some(true);
-        }
-        let bstr = cloned.GetText(4).ok()?;
-        let s = String::from_utf16_lossy(&bstr);
-        Some(s.is_empty() || s.ends_with('\n') || s.ends_with('\r'))
+fn is_line_before_caret_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
+    let cloned = unsafe { caret_range.Clone() }.ok()?;
+    let moved = unsafe {
+        cloned.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
     }
+    .ok()?;
+    if moved == 0 {
+        return Some(true);
+    }
+    let bstr = unsafe { cloned.GetText(4) }.ok()?;
+    let s = String::from_utf16_lossy(&bstr);
+    Some(s.is_empty() || s.ends_with('\n') || s.ends_with('\r'))
 }
 
-unsafe fn is_text_range_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
-    unsafe {
-        let cloned = caret_range.Clone().ok()?;
-        let back = cloned
-            .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
-            .ok()?;
-        if back != 0 {
-            return Some(false);
-        }
-        let _ = cloned.ExpandToEnclosingUnit(TextUnit_Character);
-        let bstr = cloned.GetText(2).ok()?;
-        Some(String::from_utf16_lossy(&bstr).is_empty())
+fn is_text_range_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
+    let cloned = unsafe { caret_range.Clone() }.ok()?;
+    let back = unsafe {
+        cloned.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
     }
+    .ok()?;
+    if back != 0 {
+        return Some(false);
+    }
+    if unsafe { cloned.ExpandToEnclosingUnit(TextUnit_Character) }.is_err() {
+        return None;
+    }
+    let bstr = unsafe { cloned.GetText(2) }.ok()?;
+    Some(String::from_utf16_lossy(&bstr).is_empty())
 }
 
 /// Synthesizes a caret anchor inside a focused UIA `Edit` box when all real caret APIs
 /// (GUI, TextPattern2, MSAA, TextPattern) return `None`:
-/// - Single-line (`16..=96px`): empty inputs (WinUI SearchBox, Qt `QLineEdit`) anchor vertically
-///   centered on the left; Shell search boxes also estimate advance when non-empty.
-/// - Multi-line (`97..=1200px`): ONLY when confirmed empty (`Some("")`), anchors at line 1
+/// - Single-line (`16..=96px` logical): empty inputs (WinUI SearchBox, Qt `QLineEdit`) anchor
+///   vertically centered on the left; Shell search boxes also estimate advance when non-empty.
+/// - Multi-line (`97..=1200px` logical): ONLY when confirmed empty (`Some("")`), anchors at line 1
 ///   top-left (e.g. empty Qt `QTextEdit` / rich-text chat inputs whose `GetBoundingRectangles`
 ///   returns empty on 0-char documents).
 fn synthesize_edit_box_caret(
     eb: ScreenRect,
     value_text: Option<&str>,
     allow_non_empty_estimate: bool,
+    dpi_scale: f32,
 ) -> Option<ScreenRect> {
-    let eb_w = eb.right - eb.left;
-    let eb_h = eb.bottom - eb.top;
-    if !(16..=1200).contains(&eb_h) || eb_w < 40 {
+    let s = dpi_scale.max(1.0);
+    let eb_w = eb.right.saturating_sub(eb.left);
+    let eb_h = eb.bottom.saturating_sub(eb.top);
+    let min_h = (16.0 * s).round() as i32;
+    let max_single_h = (96.0 * s).round() as i32;
+    let max_multi_h = (1200.0 * s).round() as i32;
+    let min_w = (40.0 * s).round() as i32;
+    if !(min_h..=max_multi_h).contains(&eb_h) || eb_w < min_w {
         return None;
     }
 
-    if eb_h > 96 {
+    if eb_h > max_single_h {
         if value_text != Some("") {
             return None;
         }
-        let max_left = (eb.right - 16).max(eb.left + 2);
-        let left = (eb.left + 8).clamp(eb.left + 2, max_left);
-        let top = eb.top + 6;
-        let caret_h = 24.min(eb_h - 10).max(16);
+        let pad_x = (8.0 * s).round() as i32;
+        let pad_r = (16.0 * s).round() as i32;
+        let pad_y = (6.0 * s).round() as i32;
+        let max_left = (eb.right - pad_r).max(eb.left + 2);
+        let left = (eb.left + pad_x).clamp(eb.left + 2, max_left);
+        let top = eb.top + pad_y;
+        let caret_h = ((24.0 * s).round() as i32)
+            .min(eb_h - (10.0 * s).round() as i32)
+            .max((16.0 * s).round() as i32);
         let rect = ScreenRect {
             left,
             top,
@@ -690,24 +856,26 @@ fn synthesize_edit_box_caret(
         return rect.is_valid().then_some(rect);
     }
 
-    let left_pad = 14;
+    let left_pad = (14.0 * s).round() as i32;
     let x_offset = match value_text {
         Some("") => left_pad,
         Some(text) if allow_non_empty_estimate => {
+            let ascii_w = (8.0 * s).round() as i32;
+            let cjk_w = (15.0 * s).round() as i32;
             let est: i32 = text
                 .chars()
                 .take(128)
-                .map(|c| if c.is_ascii() { 8 } else { 15 })
+                .map(|c| if c.is_ascii() { ascii_w } else { cjk_w })
                 .sum();
-            left_pad + est
+            left_pad.saturating_add(est)
         }
         None if allow_non_empty_estimate => left_pad,
         _ => return None,
     };
 
-    let caret_h = (eb_h * 6 / 10).clamp(16, 22);
+    let caret_h = (eb_h * 6 / 10).clamp((16.0 * s).round() as i32, (22.0 * s).round() as i32);
     let top = eb.top + (eb_h - caret_h) / 2;
-    let max_left = (eb.right - 16).max(eb.left + 2);
+    let max_left = (eb.right - (16.0 * s).round() as i32).max(eb.left + 2);
     let left = (eb.left + x_offset).clamp(eb.left + 2, max_left);
     let rect = ScreenRect {
         left,
@@ -718,36 +886,26 @@ fn synthesize_edit_box_caret(
     rect.is_valid().then_some(rect)
 }
 
-unsafe fn find_wpf_caret(
-    uia: &IUIAutomation,
+fn find_wpf_caret(
+    wpf_cache: &WpfCaretQueryCache,
     focused_el: &IUIAutomationElement,
 ) -> Option<ScreenRect> {
-    unsafe {
-        let cache = uia.CreateCacheRequest().ok()?;
-        let raw_cond = uia.RawViewCondition().ok()?;
-        let _ = cache.SetTreeFilter(&raw_cond);
-        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
-
-        let val = VARIANT::from(BSTR::from("WpfCaret"));
-        let cond = uia
-            .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
-            .ok()?;
-        let caret_el = focused_el
-            .FindFirstBuildCache(TreeScope_Descendants, &cond, &cache)
-            .ok()?;
-        let rc = caret_el.CachedBoundingRectangle().ok()?;
-        let h = rc.bottom - rc.top;
-        if h > 1 {
-            let sr = ScreenRect {
-                left: rc.left,
-                top: rc.top,
-                right: rc.right.max(rc.left + 1),
-                bottom: rc.bottom,
-            };
-            sr.is_valid().then_some(sr)
-        } else {
-            None
-        }
+    let caret_el = unsafe {
+        focused_el.FindFirstBuildCache(TreeScope_Descendants, &wpf_cache.cond, &wpf_cache.cache)
+    }
+    .ok()?;
+    let rc = unsafe { caret_el.CachedBoundingRectangle() }.ok()?;
+    let h = rc.bottom.saturating_sub(rc.top);
+    if h > 1 {
+        let sr = ScreenRect {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right.max(rc.left.saturating_add(1)),
+            bottom: rc.bottom,
+        };
+        sr.is_valid().then_some(sr)
+    } else {
+        None
     }
 }
 
@@ -795,7 +953,7 @@ fn hash_runtime_id_slice(ctrl_type: i32, runtime_id: &[i32]) -> u64 {
 
 /// Extracts and hashes a cached `UIA_RuntimeIdPropertyId` (`VT_ARRAY | VT_I4`) without taking
 /// ownership of the `SAFEARRAY` — `VARIANT::drop` frees it via `VariantClear`.
-unsafe fn hash_cached_runtime_id(ctrl_type: i32, v: &VARIANT) -> Option<u64> {
+fn hash_cached_runtime_id(ctrl_type: i32, v: &VARIANT) -> Option<u64> {
     unsafe {
         if v.Anonymous.Anonymous.vt.0 != (VT_ARRAY.0 | VT_I4.0) {
             return None;
@@ -817,17 +975,22 @@ unsafe fn hash_cached_runtime_id(ctrl_type: i32, v: &VARIANT) -> Option<u64> {
             return None;
         }
         let mut data_ptr: *mut c_void = null_mut();
-        if SafeArrayAccessData(psa, &mut data_ptr).is_err() || data_ptr.is_null() {
+        if SafeArrayAccessData(psa, &mut data_ptr).is_err() {
             return None;
         }
-        let n = count as usize;
-        let mut buf = [0i32; 64];
-        let src = data_ptr as *const i32;
-        for (i, dst) in buf[..n].iter_mut().enumerate() {
-            *dst = ptr::read_unaligned(src.add(i));
-        }
+        let result = if !data_ptr.is_null() {
+            let n = count as usize;
+            let mut buf = [0i32; 64];
+            let src = data_ptr as *const i32;
+            for (i, dst) in buf[..n].iter_mut().enumerate() {
+                *dst = ptr::read_unaligned(src.add(i));
+            }
+            Some(hash_runtime_id_slice(ctrl_type, &buf[..n]))
+        } else {
+            None
+        };
         let _ = SafeArrayUnaccessData(psa);
-        Some(hash_runtime_id_slice(ctrl_type, &buf[..n]))
+        result
     }
 }
 
@@ -855,12 +1018,12 @@ fn hash_cached_element_identity(
     // Quantize geometry slightly (4px) so micro-scroll/layout jitter doesn't count as a new control
     feed(&(left / 4).to_le_bytes());
     feed(&(top / 4).to_le_bytes());
-    feed(&((right - left) / 4).to_le_bytes());
-    feed(&((bottom - top) / 4).to_le_bytes());
+    feed(&(right.saturating_sub(left) / 4).to_le_bytes());
+    feed(&(bottom.saturating_sub(top) / 4).to_le_bytes());
     hash
 }
 
-unsafe fn variant_to_bool(v: &VARIANT) -> Option<bool> {
+fn variant_to_bool(v: &VARIANT) -> Option<bool> {
     unsafe {
         let vt = v.Anonymous.Anonymous.vt.0;
         // VT_BOOL = 11
@@ -880,6 +1043,87 @@ mod tests {
     };
 
     #[test]
+    fn prefer_uia_never_skips_uia_caret_probe_even_when_gui_caret_is_present() {
+        let gui_caret = Some(ScreenRect {
+            left: 100,
+            top: 200,
+            right: 102,
+            bottom: 220,
+        });
+        assert!(!should_skip_uia_caret(true, gui_caret));
+        assert!(should_skip_uia_caret(false, gui_caret));
+        assert!(!should_skip_uia_caret(false, None));
+    }
+
+    #[test]
+    fn uia_editable_classification_rejects_readonly_firefox_doc_select_and_terminal_tabs() {
+        // Read-only browser Document exposing ValuePattern is NOT editable
+        let (doc_ed, _) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "",
+            "",
+            "MozillaWindowClass",
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!doc_ed);
+
+        // HTML `<select>` ComboBox with ValuePattern but no TextEdit/TP2 is NOT editable
+        let (sel_ed, _) = classify_uia_editable_and_terminal(
+            UIA_ComboBoxControlTypeId,
+            "",
+            "",
+            "Chrome_WidgetWin_1",
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!sel_ed);
+
+        // Windows Terminal tab bar TabItem is NOT treated as an editable terminal prompt
+        let (tab_ed, tab_term) = classify_uia_editable_and_terminal(
+            UIA_TabItemControlTypeId,
+            "TabViewItem",
+            "",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!tab_ed && !tab_term);
+
+        // Windows Terminal TermControl IS editable and terminal
+        let (wt_ed, wt_term) = classify_uia_editable_and_terminal(
+            UIA_DocumentControlTypeId,
+            "TermControl",
+            "",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(wt_ed && wt_term);
+    }
+
+    #[test]
+    fn decode_f64_rect_rejects_zero_origin_and_out_of_range_values() {
+        assert!(decode_f64_rect(0.0, 0.0, 2.0, 20.0, false, None, None).is_none());
+        assert!(decode_f64_rect(1e9, 200.0, 2.0, 20.0, false, None, None).is_none());
+        assert!(decode_f64_rect(100.0, 200.0, 2.0, f64::NAN, false, None, None).is_none());
+        let ok = decode_f64_rect(100.0, 200.0, 12.0, 20.0, true, None, None).unwrap();
+        assert_eq!(ok.left, 112);
+    }
+
+    #[test]
     fn runtime_id_hash_is_geometry_invariant_and_distinguishes_controls() {
         let editor_a = hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
         let editor_a_again =
@@ -895,8 +1139,6 @@ mod tests {
 
     #[test]
     fn chromium_a11y_state_wakes_cold_win32_containers_without_escalating_active_uia() {
-        // Cold older Electron (e.g. NTQQ in AXMode::kNone): Win32/Oleacc proxy exposes only a
-        // bare Chrome host Pane/Window -> must wake via MSAA OBJID_CLIENT.
         assert_eq!(
             classify_chromium_a11y_state(UIA_PaneControlTypeId, "Chrome_WidgetWin_1", "Win32"),
             ChromiumA11yState::ColdNeedsMsaaWake
@@ -918,7 +1160,6 @@ mod tests {
             ChromiumA11yState::ColdNeedsMsaaWake
         );
 
-        // Native Chromium UIA warming up on a bare host container -> passive retry, NO OBJID_CLIENT.
         assert_eq!(
             classify_chromium_a11y_state(
                 UIA_PaneControlTypeId,
@@ -928,8 +1169,6 @@ mod tests {
             ChromiumA11yState::NativeUiaWarmingUp
         );
 
-        // Real semantic controls (tabs, tree items, buttons, editors, documents, styled panes) ->
-        // already active; never blast OBJID_CLIENT or schedule spurious retries.
         assert_eq!(
             classify_chromium_a11y_state(UIA_EditControlTypeId, "inputarea", "Chrome"),
             ChromiumA11yState::Active
@@ -957,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesizes_caret_for_empty_single_line_edit_and_shell_search_box() {
+    fn synthesizes_caret_for_empty_single_line_edit_and_shell_search_box_across_dpi() {
         let search_box = ScreenRect {
             left: 500,
             top: 80,
@@ -965,41 +1204,46 @@ mod tests {
             bottom: 120,
         };
 
-        // Empty single-line Edit box (e.g. Start Menu / Taskbar SearchTextBox) anchors at left inset
-        let empty = synthesize_edit_box_caret(search_box, Some(""), false)
+        let empty = synthesize_edit_box_caret(search_box, Some(""), false, 1.0)
             .expect("empty single-line edit should synthesize caret");
         assert_eq!(empty.left, 514);
         assert!(empty.top >= search_box.top && empty.bottom <= search_box.bottom);
 
-        // Non-empty generic Edit does NOT fabricate a caret (avoid overriding real editors)
-        assert!(synthesize_edit_box_caret(search_box, Some("hello"), false).is_none());
+        assert!(synthesize_edit_box_caret(search_box, Some("hello"), false, 1.0).is_none());
 
-        // Non-empty Windows Shell search box estimates horizontal advance inside bounds
-        let shell_typed = synthesize_edit_box_caret(search_box, Some("记事本"), true)
+        let shell_typed = synthesize_edit_box_caret(search_box, Some("记事本"), true, 1.0)
             .expect("shell search box should estimate caret when real APIs miss");
         assert!(shell_typed.left > empty.left);
         assert!(shell_typed.right <= search_box.right);
 
-        // Multi-line empty Edit (e.g. empty Qt QTextEdit / rich-text chat input) anchors at
-        // line 1 top-left ONLY when confirmed empty, and never fabricates a caret when non-empty.
+        // 200% DPI tall single-line search box (110px physical = 55px logical) still synthesizes
+        let hidpi_box = ScreenRect {
+            left: 500,
+            top: 100,
+            right: 1400,
+            bottom: 210,
+        };
+        let hidpi_empty = synthesize_edit_box_caret(hidpi_box, Some(""), false, 2.0)
+            .expect("200% DPI single-line edit should still synthesize centered caret");
+        assert_eq!(hidpi_empty.left, 528);
+
         let multiline = ScreenRect {
             left: 856,
             top: 1767,
             right: 1666,
             bottom: 1945,
         };
-        let empty_multi = synthesize_edit_box_caret(multiline, Some(""), false)
+        let empty_multi = synthesize_edit_box_caret(multiline, Some(""), false, 1.0)
             .expect("confirmed empty multi-line edit should anchor at line 1 top-left");
         assert_eq!(empty_multi.left, 864);
         assert_eq!(empty_multi.top, 1773);
         assert_eq!(empty_multi.bottom - empty_multi.top, 24);
-        assert!(synthesize_edit_box_caret(multiline, Some("hello"), true).is_none());
-        assert!(synthesize_edit_box_caret(multiline, None, true).is_none());
+        assert!(synthesize_edit_box_caret(multiline, Some("hello"), true, 1.0).is_none());
+        assert!(synthesize_edit_box_caret(multiline, None, true, 1.0).is_none());
     }
 
     #[test]
     fn normalizes_top_pinned_single_line_caret_without_touching_multiline_or_centered_boxes() {
-        // Qt 6 QLineEdit (40px tall) returning characterRect pinned to eb.top (471..495)
         let qline = ScreenRect {
             left: 2020,
             top: 471,
@@ -1012,15 +1256,30 @@ mod tests {
             right: 2040,
             bottom: 495,
         };
-        let centered = normalize_single_line_edit_caret(pinned, qline);
+        let centered = normalize_single_line_edit_caret(pinned, qline, 1.0);
         assert_eq!(centered.left, 2038);
         assert_eq!(centered.top, 479);
         assert_eq!(centered.bottom, 503);
 
-        // Already-centered single-line caret stays untouched
-        assert_eq!(normalize_single_line_edit_caret(centered, qline), centered);
+        assert_eq!(normalize_single_line_edit_caret(centered, qline, 1.0), centered);
 
-        // Compact 2-line editor (56px >= 2 * 24px) must NOT be centered
+        // At 200% DPI, an 80px tall QLineEdit with 48px caret still centers cleanly
+        let qline_200 = ScreenRect {
+            left: 1000,
+            top: 400,
+            right: 1600,
+            bottom: 480,
+        };
+        let pinned_200 = ScreenRect {
+            left: 1036,
+            top: 400,
+            right: 1040,
+            bottom: 448,
+        };
+        let centered_200 = normalize_single_line_edit_caret(pinned_200, qline_200, 2.0);
+        assert_eq!(centered_200.top, 416);
+        assert_eq!(centered_200.bottom, 464);
+
         let two_line = ScreenRect {
             left: 100,
             top: 200,
@@ -1033,6 +1292,6 @@ mod tests {
             right: 112,
             bottom: 224,
         };
-        assert_eq!(normalize_single_line_edit_caret(line1, two_line), line1);
+        assert_eq!(normalize_single_line_edit_caret(line1, two_line, 1.0), line1);
     }
 }

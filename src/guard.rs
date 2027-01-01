@@ -23,7 +23,8 @@ use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotific
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GUITHREADINFO, GWL_STYLE, GetClientRect,
     GetClipCursor, GetCursorInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsZoomed,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_THICKFRAME,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETMOUSEVANISH, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -268,19 +269,25 @@ fn detect_running_driver_via_psapi(driver_set: &HashSet<String>) -> Option<Strin
     }
 }
 
-/// Returns `true` when Windows Shell host processes own the active window (Taskbar,
-/// Start Menu, Windows Search, Action Center). These borderless XAML `CoreWindow` hosts
-/// must never be mistaken for fullscreen games/videos.
-pub fn is_windows_shell_ui_process(process_name: &str) -> bool {
+/// Returns `true` when the active process is a dedicated Windows Shell Search / Start Menu /
+/// Action Center flyout host (excluding `explorer.exe` so regular File Explorer and Desktop
+/// clicks do not trigger search-flyout retries or Chromium child-window scans).
+pub fn is_shell_search_host_process(process_name: &str) -> bool {
     matches!(
         process_name,
-        "explorer.exe"
-            | "searchhost.exe"
+        "searchhost.exe"
             | "searchapp.exe"
             | "searchui.exe"
             | "startmenuexperiencehost.exe"
             | "shellexperiencehost.exe"
     )
+}
+
+/// Returns `true` when Windows Shell host processes own the active window (Taskbar,
+/// Start Menu, Windows Search, Action Center). These borderless XAML `CoreWindow` hosts
+/// must never be mistaken for fullscreen games/videos.
+pub fn is_windows_shell_ui_process(process_name: &str) -> bool {
+    process_name == "explorer.exe" || is_shell_search_host_process(process_name)
 }
 
 /// Returns `true` when the active foreground window belongs to Windows Taskbar Search,
@@ -290,15 +297,9 @@ pub fn is_windows_shell_ui_process(process_name: &str) -> bool {
 /// Regular File Explorer windows (`explorer.exe` / `CabinetWClass`, desktop rename) return
 /// `false` so they keep working normally without code signing or `uiAccess`.
 pub fn is_elevated_shell_search_surface(process_name: &str, fg_class: &str) -> bool {
-    matches!(
-        process_name,
-        "searchhost.exe"
-            | "searchapp.exe"
-            | "searchui.exe"
-            | "startmenuexperiencehost.exe"
-            | "shellexperiencehost.exe"
-    ) || (process_name == "explorer.exe"
-        && matches!(fg_class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
+    is_shell_search_host_process(process_name)
+        || (process_name == "explorer.exe"
+            && matches!(fg_class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
 }
 
 /// Returns `true` if the current process token actually holds Windows `TokenUIAccess`
@@ -345,9 +346,39 @@ pub(crate) fn is_cursor_programmatically_hidden(cursor_flags: u32) -> bool {
     (cursor_flags & (CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0)) == 0
 }
 
+fn is_mouse_vanish_enabled() -> bool {
+    let mut vanish: i32 = 0;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEVANISH,
+            0,
+            Some(&mut vanish as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && vanish != 0
+    }
+}
+
+/// Evaluates whether a window's geometry + style + D3D notification state indicates fullscreen.
+/// Requires `covers_monitor == true` FIRST so a fullscreen D3D app on one monitor never silences
+/// normal desktop apps focused on a secondary monitor.
+#[inline]
+pub(crate) fn evaluate_fullscreen_state(
+    covers_monitor: bool,
+    quns_d3d_fullscreen: bool,
+    is_zoomed: bool,
+    has_thickframe: bool,
+) -> bool {
+    if !covers_monitor {
+        return false;
+    }
+    quns_d3d_fullscreen || !is_zoomed || !has_thickframe
+}
+
 /// Detects exclusive Direct3D fullscreen, borderless fullscreen games, F11 fullscreen browsers,
-/// and fullscreen video players, while NOT false-triggering on normal maximized desktop apps
-/// or Windows Shell flyouts (Start Menu, Taskbar Search, Action Center).
+/// and fullscreen video players, while NOT false-triggering on normal maximized desktop apps,
+/// secondary-monitor apps, or Windows Shell flyouts (Start Menu, Taskbar Search, Action Center).
 pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str, process_name: &str) -> bool {
     if fg_hwnd.is_invalid() || fg_hwnd.0.is_null() {
         return false;
@@ -360,42 +391,37 @@ pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str, process_name: &str) -
         return false;
     }
 
-    unsafe {
-        if let Ok(state) = SHQueryUserNotificationState()
-            && state == QUNS_RUNNING_D3D_FULL_SCREEN
-        {
-            return true;
-        }
-
-        let mut wr = RECT::default();
-        if GetWindowRect(fg_hwnd, &mut wr).is_err() {
-            return false;
-        }
-
-        let hmon = MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return false;
-        }
-        let mon = mi.rcMonitor;
-
-        let covers_monitor = wr.left <= mon.left
-            && wr.top <= mon.top
-            && wr.right >= mon.right
-            && wr.bottom >= mon.bottom;
-        if !covers_monitor {
-            return false;
-        }
-
-        let is_zoomed = IsZoomed(fg_hwnd).as_bool();
-        let style = GetWindowLongW(fg_hwnd, GWL_STYLE) as u32;
-        let has_thickframe = (style & WS_THICKFRAME.0) != 0;
-
-        !is_zoomed || !has_thickframe
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(fg_hwnd, &mut wr) }.is_err() {
+        return false;
     }
+
+    let hmon = unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        return false;
+    }
+    let mon = mi.rcMonitor;
+
+    let covers_monitor = wr.left <= mon.left
+        && wr.top <= mon.top
+        && wr.right >= mon.right
+        && wr.bottom >= mon.bottom;
+    if !covers_monitor {
+        return false;
+    }
+
+    let quns_d3d = unsafe { SHQueryUserNotificationState() }
+        .map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+        .unwrap_or(false);
+    let is_zoomed = unsafe { IsZoomed(fg_hwnd).as_bool() };
+    let style = unsafe { GetWindowLongW(fg_hwnd, GWL_STYLE) as u32 };
+    let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+
+    evaluate_fullscreen_state(covers_monitor, quns_d3d, is_zoomed, has_thickframe)
 }
 
 /// Detects when the active window captures and locks the mouse pointer (e.g. Minecraft, CS2,
@@ -462,11 +488,19 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
                         | "CASCADIA_HOSTING_WINDOW_CLASS"
                         | "ConsoleWindowClass"
                         | "Zed::Window"
+                        | "OpusApp"
+                        | "XLMAIN"
+                        | "PPTFrameClass"
+                        | "PX_WINDOW_CLASS"
                 ) || fg_class.starts_with("HwndWrapper[")
                     || fg_class.starts_with("WindowsForms10.")
                     || fg_class.starts_with("Qt");
 
                 if !has_caret && !is_known_desktop_editor {
+                    // When Windows "Hide pointer while typing" (`SPI_GETMOUSEVANISH`) is active,
+                    // ordinary desktop editors may hide the cursor at its last resting point;
+                    // tighten the center-warp tolerance so only genuine FPS camera locks match.
+                    let center_tol = if is_mouse_vanish_enabled() { 6 } else { 32 };
                     let mut cr = RECT::default();
                     if GetClientRect(fg_hwnd, &mut cr).is_ok()
                         && cr.right >= 160
@@ -479,7 +513,7 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
                         if ClientToScreen(fg_hwnd, &mut center).as_bool() {
                             let dx = (ci.ptScreenPos.x - center.x).abs();
                             let dy = (ci.ptScreenPos.y - center.y).abs();
-                            if dx <= 32 && dy <= 32 {
+                            if dx <= center_tol && dy <= center_tol {
                                 return true;
                             }
                         }
@@ -597,6 +631,17 @@ mod tests {
         ));
         assert!(!is_elevated_shell_search_surface("explorer.exe", "Progman"));
         assert!(!is_elevated_shell_search_surface("notepad.exe", "Notepad"));
+
+        // Multi-monitor: QUNS_RUNNING_D3D_FULL_SCREEN must NEVER silence a window on a secondary
+        // monitor that does not cover its own monitor.
+        assert!(!evaluate_fullscreen_state(false, true, false, false));
+        assert!(evaluate_fullscreen_state(true, true, true, true));
+        assert!(!evaluate_fullscreen_state(true, false, true, true));
+        assert!(evaluate_fullscreen_state(true, false, true, false));
+        assert!(evaluate_fullscreen_state(true, false, false, true));
+
+        assert!(is_shell_search_host_process("searchhost.exe"));
+        assert!(!is_shell_search_host_process("explorer.exe"));
 
         // Normal test runner process never holds TokenUIAccess
         assert!(!has_process_ui_access());

@@ -62,8 +62,8 @@ pub struct ScreenRect {
 
 impl ScreenRect {
     pub fn is_valid(self) -> bool {
-        let w = self.right - self.left;
-        let h = self.bottom - self.top;
+        let w = i64::from(self.right) - i64::from(self.left);
+        let h = i64::from(self.bottom) - i64::from(self.top);
         w >= 0 && h >= 0 && (self.left != 0 || self.top != 0 || self.right != 0 || self.bottom != 0)
     }
 }
@@ -74,8 +74,8 @@ pub fn mouse_anchor_rect(x: i32, y: i32) -> ScreenRect {
     ScreenRect {
         left: x,
         top: y,
-        right: x + 12,
-        bottom: y + 20,
+        right: x.saturating_add(12),
+        bottom: y.saturating_add(20),
     }
 }
 
@@ -120,6 +120,7 @@ pub enum StateAction {
     },
     RelocateBadge {
         rect: ScreenRect,
+        full_monitor_clamp: bool,
     },
     DeferPrompt,
     FadeOutNormal,
@@ -211,29 +212,7 @@ impl Win8StateMachine {
         }
 
         if snap.trigger == TriggerKind::Preview {
-            let (rect, anchor_mode) = if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
-                (r, BadgeAnchorMode::Caret)
-            } else if let Some((mx, my)) = cursor_pos {
-                (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
-            } else if let Some((mx, my, _)) = last_mouse_click {
-                (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
-            } else {
-                (
-                    ScreenRect {
-                        left: 500,
-                        top: 400,
-                        right: 502,
-                        bottom: 420,
-                    },
-                    BadgeAnchorMode::Caret,
-                )
-            };
-            return StateAction::ShowBadge {
-                status: snap.status,
-                rect,
-                anchor_mode,
-                full_monitor_clamp: snap.is_fullscreen,
-            };
+            return Self::handle_preview(&snap, last_mouse_click, cursor_pos);
         }
 
         if cfg.is_process_blacklisted(&snap.process_name) {
@@ -246,114 +225,13 @@ impl Win8StateMachine {
             };
         }
 
-        // Fullscreen window with `pause_on_fullscreen == false` AND `fallback_to_mouse == true`
-        // AND a visible (non-touch-suppressed) mouse pointer: always anchor & track at the live
-        // mouse pointer instead of relying on caret geometry. When `cursor_pos` is `None` (e.g.
-        // Windows suppressed the cursor for touch/pen), pause mouse fallback and fall through to
-        // real caret detection if available.
         if snap.is_fullscreen && cfg.fallback_to_mouse && cursor_pos.is_some() && snap.focus_hwnd != 0
         {
-            if cfg.ignore_password && snap.is_password {
-                let was_showing = self.is_active_editable();
-                self.active_editable = true;
-                self.active_password = true;
-                self.active_fullscreen_mouse = false;
-                self.last_status = Some(snap.status);
-                self.last_caret = None;
-                return if was_showing {
-                    StateAction::FadeOutNormal
-                } else {
-                    StateAction::None
-                };
-            }
-
-            if snap.trigger == TriggerKind::CaretFollow {
-                return StateAction::None;
-            }
-
-            self.deferred_terminal_since = None;
-            let fs_key = (snap.fg_hwnd, 0u64);
-            let focus_entered =
-                !self.active_fullscreen_mouse || self.active_focus_key != Some(fs_key);
-            let mode_switched =
-                self.active_fullscreen_mouse && !focus_entered && self.last_status != Some(snap.status);
-
-            self.active_focus_key = Some(fs_key);
-            self.active_editable = false;
-            self.active_password = false;
-            self.active_fullscreen_mouse = true;
-            self.last_status = Some(snap.status);
-            self.last_caret = None;
-            self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
-
-            let should_show = (focus_entered && cfg.show_on_focus)
-                || (mode_switched && cfg.show_on_mode_change);
-            if should_show && let Some((mx, my)) = cursor_pos {
-                return StateAction::ShowBadge {
-                    status: snap.status,
-                    rect: mouse_anchor_rect(mx, my),
-                    anchor_mode: BadgeAnchorMode::Mouse,
-                    full_monitor_clamp: true,
-                };
-            }
-            return StateAction::None;
+            return self.handle_fullscreen_mouse(&snap, cfg, cursor_pos);
         }
 
         if !snap.is_editable || snap.focus_hwnd == 0 {
-            self.deferred_terminal_since = None;
-            let was_showing = self.is_active_editable();
-            self.active_fullscreen_mouse = false;
-
-            if snap.fg_hwnd != 0 && snap.fg_hwnd == self.last_editable_fg_hwnd {
-                // Still in the same foreground window (e.g. clicked blank area in Antigravity/Electron):
-                // keep last_editable_* memory so bounce-back to the exact same input won't spam!
-                if self.active_editable {
-                    self.blurred_in_same_fg_at = Some(now);
-                }
-            } else {
-                // Actually switched to a different top-level window (or desktop/fullscreen guard)
-                self.last_editable_fg_hwnd = 0;
-                self.last_editable_key = None;
-                self.last_editable_bounds = None;
-                self.last_editable_status = None;
-                self.blurred_in_same_fg_at = None;
-            }
-            self.active_focus_key = Some((snap.focus_hwnd, snap.element_hash));
-            self.active_editable = false;
-            self.active_password = false;
-            self.last_caret = None;
-
-            // When `fallback_to_mouse` is enabled, a genuine IME mode toggle (`ModeProbe`) in a
-            // window that exposes neither editability nor caret (e.g. windowed game / Java / RDP /
-            // custom canvas) still pops at the live mouse pointer without spamming on plain clicks.
-            if cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
-                let prev_status = self
-                    .last_non_editable_status
-                    .filter(|(h, _)| *h == snap.fg_hwnd)
-                    .map(|(_, s)| s);
-                self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
-
-                if snap.trigger == TriggerKind::ModeProbe
-                    && cfg.show_on_mode_change
-                    && prev_status.is_some_and(|prev| prev != snap.status)
-                    && let Some((mx, my)) = cursor_pos
-                {
-                    return StateAction::ShowBadge {
-                        status: snap.status,
-                        rect: mouse_anchor_rect(mx, my),
-                        anchor_mode: BadgeAnchorMode::Mouse,
-                        full_monitor_clamp: snap.is_fullscreen,
-                    };
-                }
-            } else {
-                self.last_non_editable_status = None;
-            }
-
-            return if was_showing {
-                StateAction::FadeOutNormal
-            } else {
-                StateAction::None
-            };
+            return self.handle_non_editable(&snap, cfg, cursor_pos, now);
         }
 
         self.active_fullscreen_mouse = false;
@@ -376,20 +254,7 @@ impl Win8StateMachine {
         }
 
         if snap.trigger == TriggerKind::CaretFollow {
-            if self.active_editable
-                && !self.active_password
-                && let Some(rect) = snap.caret_rect.filter(|r| r.is_valid())
-            {
-                let moved = self
-                    .last_caret
-                    .map(|old| (rect.left - old.left).abs() >= 3 || (rect.top - old.top).abs() >= 3)
-                    .unwrap_or(true);
-                if moved {
-                    self.last_caret = Some(rect);
-                    return StateAction::RelocateBadge { rect };
-                }
-            }
-            return StateAction::None;
+            return self.handle_caret_follow(&snap);
         }
 
         let new_key = (snap.focus_hwnd, snap.element_hash);
@@ -397,8 +262,7 @@ impl Win8StateMachine {
         let mut mode_switched =
             self.active_editable && !focus_entered && self.last_status != Some(snap.status);
 
-        // When a terminal (PowerShell / CMD / WSL) just opened and hasn't emitted its shell prompt yet
-        // (cursor sitting at Column 0 of an empty line), defer popping up to 550ms until the prompt arrives!
+        // Defer popping up to 550ms on cold-starting terminals until the shell prompt renders.
         if focus_entered && cfg.show_on_focus && snap.terminal_awaiting_prompt {
             let start_ts = match self.deferred_terminal_since {
                 Some((h, ts)) if h == snap.focus_hwnd => ts,
@@ -413,55 +277,16 @@ impl Win8StateMachine {
         }
         self.deferred_terminal_since = None;
 
-        // Suppress redundant popups when clicking blank space inside the same app causes focus to
-        // momentarily drop and programmatically bounce right back to the exact same input box!
-        if focus_entered
-            && cfg.ignore_repeat_same_input
-            && snap.fg_hwnd != 0
-            && snap.fg_hwnd == self.last_editable_fg_hwnd
-        {
-            let same_key = self.last_editable_key == Some(new_key);
-            let same_hwnd_and_bounds = self
-                .last_editable_key
-                .map(|(h, _)| h == snap.focus_hwnd)
-                .unwrap_or(false)
-                && match (snap.element_bounds, self.last_editable_bounds) {
-                    (Some(a), Some(b)) => bounds_nearly_equal(a, b, 8),
-                    _ => false,
-                };
-
-            if same_key || same_hwnd_and_bounds {
-                if self.last_editable_status.is_some()
-                    && self.last_editable_status != Some(snap.status)
-                {
-                    focus_entered = false;
-                    mode_switched = true;
-                } else {
-                    let transient_bounce = self
-                        .blurred_in_same_fg_at
-                        .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(1500))
-                        .unwrap_or(false);
-
-                    let outside_click_redirect = last_mouse_click
-                        .filter(|(_, _, ts)| {
-                            now.saturating_duration_since(*ts) <= Duration::from_millis(600)
-                        })
-                        .map(|(mx, my, _)| {
-                            if let Some(eb) = snap.element_bounds {
-                                !point_in_rect_padded(mx, my, eb, 20)
-                            } else if let Some(cr) = snap.caret_rect {
-                                (my - cr.top).abs() > 80
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-
-                    if transient_bounce || outside_click_redirect {
-                        focus_entered = false;
-                    }
-                }
-            }
+        if focus_entered {
+            self.apply_repeat_focus_suppression(
+                &snap,
+                new_key,
+                cfg,
+                last_mouse_click,
+                now,
+                &mut focus_entered,
+                &mut mode_switched,
+            );
         }
 
         let was_showing = self.active_editable && !self.active_password;
@@ -513,23 +338,258 @@ impl Win8StateMachine {
         }
 
         let has_mouse_fallback = cfg.fallback_to_mouse && cursor_pos.is_some();
-        if focus_entered && resolved_caret.is_none() && !has_mouse_fallback && was_showing {
+        if focus_entered && was_showing && (!should_show || (resolved_caret.is_none() && !has_mouse_fallback))
+        {
             return StateAction::FadeOutNormal;
         }
 
         StateAction::None
     }
+
+    fn handle_preview(
+        snap: &ProbeSnapshot,
+        last_mouse_click: Option<(i32, i32, Instant)>,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> StateAction {
+        let (rect, anchor_mode) = if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
+            (r, BadgeAnchorMode::Caret)
+        } else if let Some((mx, my)) = cursor_pos {
+            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+        } else if let Some((mx, my, _)) = last_mouse_click {
+            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+        } else {
+            (
+                ScreenRect {
+                    left: 500,
+                    top: 400,
+                    right: 502,
+                    bottom: 420,
+                },
+                BadgeAnchorMode::Caret,
+            )
+        };
+        StateAction::ShowBadge {
+            status: snap.status,
+            rect,
+            anchor_mode,
+            full_monitor_clamp: snap.is_fullscreen,
+        }
+    }
+
+    fn handle_fullscreen_mouse(
+        &mut self,
+        snap: &ProbeSnapshot,
+        cfg: &AppConfig,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> StateAction {
+        if cfg.ignore_password && snap.is_password {
+            let was_showing = self.is_active_editable();
+            self.active_editable = true;
+            self.active_password = true;
+            self.active_fullscreen_mouse = false;
+            self.last_status = Some(snap.status);
+            self.last_caret = None;
+            return if was_showing {
+                StateAction::FadeOutNormal
+            } else {
+                StateAction::None
+            };
+        }
+
+        if snap.trigger == TriggerKind::CaretFollow {
+            return StateAction::None;
+        }
+
+        self.deferred_terminal_since = None;
+        let fs_key = (snap.fg_hwnd, 0u64);
+        let focus_entered = !self.active_fullscreen_mouse || self.active_focus_key != Some(fs_key);
+        let mode_switched =
+            self.active_fullscreen_mouse && !focus_entered && self.last_status != Some(snap.status);
+
+        self.active_focus_key = Some(fs_key);
+        self.active_editable = false;
+        self.active_password = false;
+        self.active_fullscreen_mouse = true;
+        self.last_status = Some(snap.status);
+        self.last_caret = None;
+        self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
+
+        let should_show = (focus_entered && cfg.show_on_focus)
+            || (mode_switched && cfg.show_on_mode_change);
+        if should_show && let Some((mx, my)) = cursor_pos {
+            return StateAction::ShowBadge {
+                status: snap.status,
+                rect: mouse_anchor_rect(mx, my),
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: true,
+            };
+        }
+        StateAction::None
+    }
+
+    fn handle_non_editable(
+        &mut self,
+        snap: &ProbeSnapshot,
+        cfg: &AppConfig,
+        cursor_pos: Option<(i32, i32)>,
+        now: Instant,
+    ) -> StateAction {
+        self.deferred_terminal_since = None;
+        let was_showing = self.is_active_editable();
+        self.active_fullscreen_mouse = false;
+
+        if snap.fg_hwnd != 0 && snap.fg_hwnd == self.last_editable_fg_hwnd {
+            if self.active_editable {
+                self.blurred_in_same_fg_at = Some(now);
+            }
+        } else {
+            self.last_editable_fg_hwnd = 0;
+            self.last_editable_key = None;
+            self.last_editable_bounds = None;
+            self.last_editable_status = None;
+            self.blurred_in_same_fg_at = None;
+        }
+        self.active_focus_key = Some((snap.focus_hwnd, snap.element_hash));
+        self.active_editable = false;
+        self.active_password = false;
+        self.last_caret = None;
+
+        if cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
+            let prev_status = self
+                .last_non_editable_status
+                .filter(|(h, _)| *h == snap.fg_hwnd)
+                .map(|(_, s)| s);
+            self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
+
+            if snap.trigger == TriggerKind::ModeProbe
+                && cfg.show_on_mode_change
+                && prev_status.is_some_and(|prev| prev != snap.status)
+                && let Some((mx, my)) = cursor_pos
+            {
+                return StateAction::ShowBadge {
+                    status: snap.status,
+                    rect: mouse_anchor_rect(mx, my),
+                    anchor_mode: BadgeAnchorMode::Mouse,
+                    full_monitor_clamp: snap.is_fullscreen,
+                };
+            }
+        } else {
+            self.last_non_editable_status = None;
+        }
+
+        if was_showing {
+            StateAction::FadeOutNormal
+        } else {
+            StateAction::None
+        }
+    }
+
+    fn handle_caret_follow(&mut self, snap: &ProbeSnapshot) -> StateAction {
+        // Reject stale in-flight CaretFollow snapshots belonging to a different HWND.
+        let same_focus_hwnd = self
+            .active_focus_key
+            .is_some_and(|(h, _)| h == snap.focus_hwnd);
+        if self.active_editable
+            && !self.active_password
+            && same_focus_hwnd
+            && let Some(rect) = snap.caret_rect.filter(|r| r.is_valid())
+        {
+            let moved = self
+                .last_caret
+                .map(|old| {
+                    (i64::from(rect.left) - i64::from(old.left)).abs() >= 3
+                        || (i64::from(rect.top) - i64::from(old.top)).abs() >= 3
+                })
+                .unwrap_or(true);
+            if moved {
+                self.last_caret = Some(rect);
+                return StateAction::RelocateBadge {
+                    rect,
+                    full_monitor_clamp: snap.is_fullscreen,
+                };
+            }
+        }
+        StateAction::None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_repeat_focus_suppression(
+        &self,
+        snap: &ProbeSnapshot,
+        new_key: (isize, u64),
+        cfg: &AppConfig,
+        last_mouse_click: Option<(i32, i32, Instant)>,
+        now: Instant,
+        focus_entered: &mut bool,
+        mode_switched: &mut bool,
+    ) {
+        if !cfg.ignore_repeat_same_input
+            || snap.fg_hwnd == 0
+            || snap.fg_hwnd != self.last_editable_fg_hwnd
+        {
+            return;
+        }
+        let same_key = self.last_editable_key == Some(new_key);
+        let same_hwnd_and_bounds = self
+            .last_editable_key
+            .map(|(h, _)| h == snap.focus_hwnd)
+            .unwrap_or(false)
+            && match (snap.element_bounds, self.last_editable_bounds) {
+                (Some(a), Some(b)) => bounds_nearly_equal(a, b, 8),
+                _ => false,
+            };
+
+        if same_key || same_hwnd_and_bounds {
+            if self.last_editable_status.is_some()
+                && self.last_editable_status != Some(snap.status)
+            {
+                *focus_entered = false;
+                *mode_switched = true;
+            } else {
+                let transient_bounce = self
+                    .blurred_in_same_fg_at
+                    .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(1500))
+                    .unwrap_or(false);
+
+                let outside_click_redirect = last_mouse_click
+                    .filter(|(_, _, ts)| {
+                        now.saturating_duration_since(*ts) <= Duration::from_millis(600)
+                    })
+                    .map(|(mx, my, _)| {
+                        if let Some(eb) = snap.element_bounds {
+                            !point_in_rect_padded(mx, my, eb, 20)
+                        } else if let Some(cr) = snap.caret_rect {
+                            (i64::from(my) - i64::from(cr.top)).abs() > 80
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+
+                if transient_bounce || outside_click_redirect {
+                    *focus_entered = false;
+                }
+            }
+        }
+    }
 }
 
 fn bounds_nearly_equal(a: ScreenRect, b: ScreenRect, tol: i32) -> bool {
-    (a.left - b.left).abs() <= tol
-        && (a.top - b.top).abs() <= tol
-        && (a.right - b.right).abs() <= tol
-        && (a.bottom - b.bottom).abs() <= tol
+    let t = i64::from(tol);
+    (i64::from(a.left) - i64::from(b.left)).abs() <= t
+        && (i64::from(a.top) - i64::from(b.top)).abs() <= t
+        && (i64::from(a.right) - i64::from(b.right)).abs() <= t
+        && (i64::from(a.bottom) - i64::from(b.bottom)).abs() <= t
 }
 
 fn point_in_rect_padded(x: i32, y: i32, r: ScreenRect, pad: i32) -> bool {
-    x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+    let p = i64::from(pad);
+    let xi = i64::from(x);
+    let yi = i64::from(y);
+    xi >= i64::from(r.left) - p
+        && xi <= i64::from(r.right) + p
+        && yi >= i64::from(r.top) - p
+        && yi <= i64::from(r.bottom) + p
 }
 
 #[cfg(test)]
@@ -776,7 +836,10 @@ mod tests {
             bottom: 158,
         });
         match sm.on_snapshot_at(follow, &cfg, None, None, t0 + Duration::from_millis(400)) {
-            StateAction::RelocateBadge { rect } => assert_eq!(rect.left, 340),
+            StateAction::RelocateBadge {
+                rect,
+                full_monitor_clamp: false,
+            } => assert_eq!(rect.left, 340),
             other => panic!("expected RelocateBadge, got {other:?}"),
         }
     }
@@ -1090,5 +1153,63 @@ mod tests {
         assert!(!InputStatus::ComboCapsLock.is_caps_arrow());
         assert_eq!(InputStatus::ComboCapsLock.badge_color(&cfg), cfg.color_caps);
         assert_eq!(InputStatus::CapsLock.badge_color(&cfg), cfg.color_caps);
+    }
+
+    #[test]
+    fn caret_follow_rejects_wrong_hwnd_preserves_fullscreen_clamp_and_fades_when_show_on_focus_off()
+    {
+        let mut cfg = AppConfig::default();
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+
+        let mut fs_edit = editable_snap(300, 1, InputStatus::ChineseNative);
+        fs_edit.is_fullscreen = true;
+        assert!(matches!(
+            sm.on_snapshot_at(fs_edit.clone(), &cfg, None, None, t0),
+            StateAction::ShowBadge {
+                full_monitor_clamp: true,
+                ..
+            }
+        ));
+
+        // Stale CaretFollow from a different focus_hwnd must be ignored
+        let mut stale_follow = fs_edit.clone();
+        stale_follow.trigger = TriggerKind::CaretFollow;
+        stale_follow.focus_hwnd = 999;
+        stale_follow.caret_rect = Some(ScreenRect {
+            left: 500,
+            top: 500,
+            right: 502,
+            bottom: 520,
+        });
+        assert!(matches!(
+            sm.on_snapshot_at(stale_follow, &cfg, None, None, t0 + Duration::from_millis(50)),
+            StateAction::None
+        ));
+
+        // Valid CaretFollow on fullscreen editor carries `full_monitor_clamp: true`
+        let mut valid_follow = fs_edit;
+        valid_follow.trigger = TriggerKind::CaretFollow;
+        valid_follow.caret_rect = Some(ScreenRect {
+            left: 360,
+            top: 800,
+            right: 362,
+            bottom: 820,
+        });
+        assert!(matches!(
+            sm.on_snapshot_at(valid_follow, &cfg, None, None, t0 + Duration::from_millis(100)),
+            StateAction::RelocateBadge {
+                full_monitor_clamp: true,
+                ..
+            }
+        ));
+
+        // With `show_on_focus = false`, switching to a different editable box fades out the old badge
+        cfg.show_on_focus = false;
+        let next_box = editable_snap(400, 2, InputStatus::ChineseNative);
+        assert!(matches!(
+            sm.on_snapshot_at(next_box, &cfg, None, None, t0 + Duration::from_millis(200)),
+            StateAction::FadeOutNormal
+        ));
     }
 }

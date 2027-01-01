@@ -1,9 +1,14 @@
+pub use crate::config::WM_APP_TRAY_ICON;
+
 use crate::config::{
     ARG_FROM_DAEMON, AppConfig, BadgeTheme, SETTINGS_MUTEX_NAME, focus_existing_settings_window,
     is_single_instance_running, settings_exe_path,
 };
 use std::borrow::Cow;
+use std::env;
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -20,8 +25,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-pub const WM_APP_TRAY_ICON: u32 = 0x8000 + 0x45;
-
 pub const CMD_OPEN_SETTINGS: usize = 1001;
 pub const CMD_PREVIEW_BADGE: usize = 1002;
 pub const CMD_TOGGLE_ENABLED: usize = 1003;
@@ -35,6 +38,7 @@ pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     pub msg_taskbar_created: u32,
+    added: bool,
     last_tip: String,
 }
 
@@ -42,7 +46,7 @@ impl TrayIcon {
     pub fn new(hwnd: HWND, enabled: bool, anticheat_hit: Option<&str>) -> Self {
         let icon = unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            // Win32 MAKEINTRESOURCEW(1): loads resource ID 1 embedded by build.rs via windres.
+            // Win32 MAKEINTRESOURCEW(1): loads resource ID 1 embedded by build.rs via rc/windres.
             #[allow(clippy::manual_dangling_ptr)]
             let res_id = PCWSTR(1usize as *const u16);
             LoadIconW(Some(hinst.into()), res_id)
@@ -54,13 +58,26 @@ impl TrayIcon {
             hwnd,
             icon,
             msg_taskbar_created,
+            added: false,
             last_tip: String::new(),
         };
         tray.add_or_update(true, enabled, anticheat_hit);
         tray
     }
 
-    pub fn add_or_update(&mut self, is_add: bool, enabled: bool, anticheat_hit: Option<&str>) {
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
+    /// Adds or updates the tray icon, returning `true` when the icon is confirmed registered.
+    /// If early boot `NIM_ADD` fails (Explorer shell not yet ready), keeps `added = false` and
+    /// does NOT cache `last_tip` so subsequent retries recover the tray icon cleanly.
+    pub fn add_or_update(
+        &mut self,
+        force_add: bool,
+        enabled: bool,
+        anticheat_hit: Option<&str>,
+    ) -> bool {
         let tip: Cow<'static, str> = if !enabled {
             Cow::Borrowed("InputTip · 光标输入法状态提示 (已暂停)")
         } else if let Some(ac) = anticheat_hit {
@@ -69,11 +86,9 @@ impl TrayIcon {
             Cow::Borrowed("InputTip · 光标输入法状态提示 (运行中)")
         };
 
-        if !is_add && self.last_tip == tip.as_ref() {
-            return;
+        if !force_add && self.added && self.last_tip == tip.as_ref() {
+            return true;
         }
-        self.last_tip.clear();
-        self.last_tip.push_str(&tip);
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -87,9 +102,25 @@ impl TrayIcon {
         for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = ch;
         }
-        unsafe {
-            let _ = Shell_NotifyIconW(if is_add { NIM_ADD } else { NIM_MODIFY }, &nid);
+
+        let need_add = force_add || !self.added;
+        let ok = if need_add {
+            unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+        } else if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
+            true
+        } else {
+            // Taskbar may have restarted without delivering TaskbarCreated yet: fall back to NIM_ADD.
+            unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+        };
+
+        if ok {
+            self.added = true;
+            self.last_tip.clear();
+            self.last_tip.push_str(&tip);
+        } else if need_add {
+            self.added = false;
         }
+        self.added
     }
 }
 
@@ -191,6 +222,9 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
+        if !self.added {
+            return;
+        }
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -238,12 +272,22 @@ pub fn spawn_settings_subprocess() {
     }
 }
 
+fn system_explorer_path() -> PathBuf {
+    env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"))
+}
+
 pub fn open_config_location() {
     let path = AppConfig::config_path();
     if !path.exists() {
         let _ = AppConfig::load().save_config_only();
     }
-    let _ = Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+    // Use absolute `%SystemRoot%\explorer.exe` + `raw_arg` quoting so paths containing spaces
+    // or commas reliably highlight `config.toml` in File Explorer.
+    let _ = Command::new(system_explorer_path())
+        .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn();
 }
