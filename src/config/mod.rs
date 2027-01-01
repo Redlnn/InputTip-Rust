@@ -1,40 +1,18 @@
+mod ipc;
+mod platform;
+mod visual;
+
+pub use ipc::*;
+pub use platform::*;
+pub use visual::*;
+
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
-    WPARAM,
-};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
-};
-use windows::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
-};
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
-};
-use windows::core::{BOOL, PCWSTR, w};
-
-pub const APP_USER_MODEL_ID: &str = "Redlnn.InputTip";
-pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.InputTip");
-pub const ARG_FROM_DAEMON: &str = "--from-daemon";
-
-pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("InputTipRsDaemonMsgWnd");
-pub const SETTINGS_WINDOW_TITLE: &str = "InputTip 设置";
-pub const SETTINGS_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsSettingsMutex_v1");
-pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsDaemonMutex_v1");
-
-pub const DAEMON_EXE_NAME: &str = "input-tip.exe";
-pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
+use std::time::Duration;
 
 /// Processes always excluded by the daemon regardless of the user's editable blacklist.
 pub const BUILTIN_BLACKLIST_PROCESSES: &[&str] = &[SETTINGS_EXE_NAME];
@@ -44,121 +22,6 @@ pub fn is_builtin_blacklisted_process(process_name: &str) -> bool {
         && BUILTIN_BLACKLIST_PROCESSES
             .iter()
             .any(|p| p.eq_ignore_ascii_case(process_name))
-}
-
-pub fn init_process_app_user_model_id() {
-    unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID_W);
-    }
-}
-
-pub struct SingleInstanceGuard(HANDLE);
-
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-pub enum SingleInstanceLock {
-    Acquired(SingleInstanceGuard),
-    AlreadyRunning,
-    Unavailable,
-}
-
-/// Acquires a per-session named Win32 mutex for single-instance enforcement.
-/// Treats both `ERROR_ALREADY_EXISTS` and `ERROR_ACCESS_DENIED` (e.g. an elevated instance
-/// already owns the mutex in the same session) as `AlreadyRunning`.
-pub fn acquire_single_instance_mutex(name: PCWSTR) -> SingleInstanceLock {
-    unsafe {
-        match CreateMutexW(None, false, name) {
-            Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    let _ = CloseHandle(handle);
-                    SingleInstanceLock::AlreadyRunning
-                } else {
-                    SingleInstanceLock::Acquired(SingleInstanceGuard(handle))
-                }
-            }
-            Err(err) => {
-                if err.code() == ERROR_ACCESS_DENIED.to_hresult()
-                    || GetLastError() == ERROR_ACCESS_DENIED
-                {
-                    SingleInstanceLock::AlreadyRunning
-                } else {
-                    SingleInstanceLock::Unavailable
-                }
-            }
-        }
-    }
-}
-
-/// Returns `true` if another process currently holds the named single-instance mutex
-/// (including an elevated/UIAccess instance that returns `ERROR_ACCESS_DENIED`).
-pub fn is_single_instance_running(name: PCWSTR) -> bool {
-    unsafe {
-        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
-            Ok(handle) => {
-                let _ = CloseHandle(handle);
-                true
-            }
-            Err(err) => {
-                err.code() == ERROR_ACCESS_DENIED.to_hresult()
-                    || GetLastError() == ERROR_ACCESS_DENIED
-            }
-        }
-    }
-}
-
-const DAEMON_TITLE_RUNNING: &str = "InputTipRsDaemon";
-const DAEMON_TITLE_PAUSED: &str = "InputTipRsDaemon|PAUSED";
-const DAEMON_TITLE_AC_PREFIX: &str = "InputTipRsDaemon|AC:";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DaemonRuntimeState {
-    NotRunning,
-    Running,
-    Paused,
-    AutoPaused(String),
-}
-
-pub fn format_daemon_window_title(enabled: bool, anticheat_hit: Option<&str>) -> String {
-    if !enabled {
-        DAEMON_TITLE_PAUSED.to_string()
-    } else if let Some(ac) = anticheat_hit {
-        format!("{DAEMON_TITLE_AC_PREFIX}{ac}")
-    } else {
-        DAEMON_TITLE_RUNNING.to_string()
-    }
-}
-
-pub fn parse_daemon_window_title(title: &str) -> DaemonRuntimeState {
-    if title == DAEMON_TITLE_PAUSED {
-        DaemonRuntimeState::Paused
-    } else if let Some(ac) = title.strip_prefix(DAEMON_TITLE_AC_PREFIX) {
-        DaemonRuntimeState::AutoPaused(ac.to_string())
-    } else {
-        DaemonRuntimeState::Running
-    }
-}
-
-pub fn query_daemon_runtime_state() -> DaemonRuntimeState {
-    let Some(hwnd) = find_daemon_window() else {
-        return DaemonRuntimeState::NotRunning;
-    };
-    unsafe {
-        let mut buf = [0u16; 160];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len <= 0 {
-            return DaemonRuntimeState::Running;
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        parse_daemon_window_title(&title)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +150,13 @@ impl Default for ImeCustomRule {
             target: ImeRuleTarget::Cn,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnticheatAction {
+    Disabled,
+    Pause,
+    Exit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -466,7 +336,53 @@ pub fn default_game_blacklist() -> Vec<String> {
     .collect()
 }
 
+fn sanitize_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+/// Returns `true` for transient Windows file contention errors (sharing/lock violations and
+/// antivirus/concurrent-rename `ACCESS_DENIED`).
+fn is_transient_win_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 impl AppConfig {
+    pub fn anticheat_action(&self) -> AnticheatAction {
+        if self.exit_on_anticheat {
+            AnticheatAction::Exit
+        } else if self.stop_on_anticheat {
+            AnticheatAction::Pause
+        } else {
+            AnticheatAction::Disabled
+        }
+    }
+
+    pub fn set_anticheat_action(&mut self, action: AnticheatAction) {
+        match action {
+            AnticheatAction::Disabled => {
+                self.stop_on_anticheat = false;
+                self.exit_on_anticheat = false;
+            }
+            AnticheatAction::Pause => {
+                self.stop_on_anticheat = true;
+                self.exit_on_anticheat = false;
+            }
+            AnticheatAction::Exit => {
+                self.stop_on_anticheat = true;
+                self.exit_on_anticheat = true;
+            }
+        }
+    }
+
+    pub fn is_anticheat_guard_enabled(&self) -> bool {
+        self.stop_on_anticheat || self.exit_on_anticheat
+    }
+
     pub fn apply_theme_preset(&mut self, theme: BadgeTheme) {
         self.theme = theme;
         self.badge_height = 26.0;
@@ -521,12 +437,12 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
-        self.badge_height = self.badge_height.clamp(18.0, 64.0);
-        self.font_size = self.font_size.clamp(8.0, 32.0);
-        self.aspect_ratio = self.aspect_ratio.clamp(0.75, 2.20);
-        self.corner_radius = self.corner_radius.clamp(0.0, 1.0);
-        self.opacity = self.opacity.clamp(0.35, 1.00);
-        self.material_tint = self.material_tint.clamp(0.00, 0.65);
+        self.badge_height = sanitize_f32(self.badge_height, 26.0, 18.0, 64.0);
+        self.font_size = sanitize_f32(self.font_size, 12.0, 8.0, 32.0);
+        self.aspect_ratio = sanitize_f32(self.aspect_ratio, 1.0, 0.75, 2.20);
+        self.corner_radius = sanitize_f32(self.corner_radius, 0.58, 0.0, 1.0);
+        self.opacity = sanitize_f32(self.opacity, 0.96, 0.35, 1.00);
+        self.material_tint = sanitize_f32(self.material_tint, 0.0, 0.00, 0.65);
         self.duration_ms = self.duration_ms.clamp(350, 4000);
         self.offset_x = self.offset_x.clamp(-120, 120);
         self.offset_y = self.offset_y.clamp(-120, 120);
@@ -597,41 +513,70 @@ impl AppConfig {
         Self::load_from_path(Self::config_path())
     }
 
+    /// Reads and parses `config.toml` for live reload without ever overwriting the file or
+    /// silently reverting to defaults on transient Windows sharing/rename contention.
+    pub fn try_load() -> Option<Self> {
+        Self::try_load_from_path(Self::config_path())
+    }
+
+    pub fn try_load_from_path(path: &Path) -> Option<Self> {
+        for attempt in 0..4u64 {
+            match fs::read_to_string(path) {
+                Ok(text) => {
+                    let mut cfg = toml::from_str::<Self>(&text).ok()?;
+                    cfg.sanitize();
+                    return Some(cfg);
+                }
+                Err(err) if is_transient_win_io_error(&err) && attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     /// Loads config from `path` safely:
     /// - Missing file: creates and persists default config.
-    /// - Transient I/O error: falls back to in-memory defaults without overwriting user's file.
+    /// - Transient I/O error: retries briefly, then falls back to in-memory defaults without overwriting.
     /// - Corrupt/invalid TOML: backs up the broken file to `<file>.bak` and returns in-memory
     ///   defaults without silently wiping the user's configuration.
     pub fn load_from_path(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(mut cfg) => {
-                    cfg.sanitize();
-                    cfg
+        for attempt in 0..4u64 {
+            match fs::read_to_string(path) {
+                Ok(text) => match toml::from_str::<Self>(&text) {
+                    Ok(mut cfg) => {
+                        cfg.sanitize();
+                        return cfg;
+                    }
+                    Err(_) => {
+                        let mut bak_os = path.as_os_str().to_os_string();
+                        bak_os.push(".bak");
+                        let bak_path = PathBuf::from(bak_os);
+                        let _ = fs::copy(path, &bak_path);
+                        return Self::default();
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let cfg = Self::default();
+                    let _ = cfg.save_to_path(path);
+                    return cfg;
                 }
-                Err(_) => {
-                    let mut bak_os = path.as_os_str().to_os_string();
-                    bak_os.push(".bak");
-                    let bak_path = PathBuf::from(bak_os);
-                    let _ = fs::copy(path, &bak_path);
-                    Self::default()
+                Err(err) if is_transient_win_io_error(&err) && attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(12 * (attempt + 1)));
                 }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let cfg = Self::default();
-                let _ = cfg.save_to_path(path);
-                cfg
+                Err(_) => return Self::default(),
             }
-            Err(_) => Self::default(),
         }
+        Self::default()
     }
 
     pub fn save_config_only(&self) -> Result<(), String> {
         self.save_to_path(Self::config_path())
     }
 
-    /// Atomically persists TOML config via a sibling temp file + `sync_all` + rename so
-    /// concurrent daemon/settings reads or sudden power loss never observe a truncated file.
+    /// Atomically persists TOML config via a sibling temp file + `sync_all` + retryable rename so
+    /// concurrent daemon/settings reads or antivirus scans never observe a truncated file.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         let mut clean = self.clone();
         clean.sanitize();
@@ -661,11 +606,24 @@ impl AppConfig {
                 return Err(err.to_string());
             }
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.to_string());
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_transient_win_io_error(&err) && attempt < 4 => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
         }
-        Ok(())
+        let _ = fs::remove_file(&tmp_path);
+        Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "failed to atomically replace config".into()))
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -675,287 +633,10 @@ impl AppConfig {
     }
 }
 
-/// Resolves the sibling `input-tip.exe` daemon binary path regardless of whether called from
-/// `input-tip.exe` or `input-tip-settings.exe`.
-pub fn daemon_exe_path() -> Option<PathBuf> {
-    let cur = env::current_exe().ok()?;
-    let sibling = cur.parent()?.join(DAEMON_EXE_NAME);
-    if sibling.exists() {
-        Some(sibling)
-    } else {
-        Some(cur)
-    }
-}
-
-/// Resolves the sibling `input-tip-settings.exe` GUI binary path.
-pub fn settings_exe_path() -> Option<PathBuf> {
-    let cur = env::current_exe().ok()?;
-    let sibling = cur.parent()?.join(SETTINGS_EXE_NAME);
-    if sibling.exists() {
-        Some(sibling)
-    } else {
-        None
-    }
-}
-
-/// Computes shared badge card dimensions `(card_w, card_h, font_size)` for both the live
-/// overlay and settings preview. Preserves 1:1 squares for compact ASCII labels like `"EN"`
-/// at default sizes while expanding automatically when large font sizes would otherwise clip.
-pub fn compute_badge_card_size(
-    text: &str,
-    is_caps_arrow: bool,
-    badge_height: f32,
-    font_size_logical: f32,
-    aspect_ratio: f32,
-    dpi_scale: f32,
-) -> (i32, i32, f32) {
-    let char_count = if is_caps_arrow {
-        1
-    } else {
-        text.chars().count()
-    };
-    let card_h = (badge_height.clamp(18.0, 64.0) * dpi_scale)
-        .round()
-        .max(16.0);
-    let font_size = if char_count <= 1 {
-        font_size_logical * dpi_scale
-    } else {
-        font_size_logical * dpi_scale * 0.85
-    };
-    let desired_w = (card_h * aspect_ratio.clamp(0.75, 2.20)).round().max(16.0);
-    let card_w = if char_count <= 1 {
-        desired_w as i32
-    } else {
-        let text_advance: f32 = text
-            .chars()
-            .map(|c| {
-                if c.is_ascii() {
-                    font_size * 0.65
-                } else {
-                    font_size * 1.02
-                }
-            })
-            .sum();
-        let min_text_w = (text_advance + (6.0 * dpi_scale).max(font_size * 0.55)).round();
-        desired_w.max(min_text_w) as i32
-    };
-    (card_w, card_h as i32, font_size)
-}
-
-pub fn msg_reload_config() -> u32 {
-    static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_RELOAD_V1")) })
-}
-
-pub fn msg_preview_badge() -> u32 {
-    static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_PREVIEW_V1")) })
-}
-
-pub fn msg_exit_daemon() -> u32 {
-    static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_EXIT_V1")) })
-}
-
-pub fn msg_open_settings() -> u32 {
-    static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_OPEN_SETTINGS_V1")) })
-}
-
-pub fn notify_daemon_reload() {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
-            && !hwnd.is_invalid()
-        {
-            let _ = PostMessageW(Some(hwnd), msg_reload_config(), WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-pub fn notify_daemon_exit() {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
-            && !hwnd.is_invalid()
-        {
-            let _ = PostMessageW(Some(hwnd), msg_exit_daemon(), WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-pub fn find_settings_window() -> Option<HWND> {
-    // Only match visible (including minimized) top-level settings windows so we never
-    // match and unhide an internal hidden framework host window via `ShowWindow(SW_SHOW)`.
-    unsafe extern "system" fn enum_find_visible_settings(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let mut buf = [0u16; 128];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == SETTINGS_WINDOW_TITLE {
-                *(lparam.0 as *mut isize) = hwnd.0 as isize;
-                return BOOL(0);
-            }
-            BOOL(1)
-        }
-    }
-
-    let mut found: isize = 0;
-    unsafe {
-        let _ = EnumWindows(
-            Some(enum_find_visible_settings),
-            LPARAM(&mut found as *mut isize as isize),
-        );
-    }
-    if found != 0 {
-        Some(HWND(found as *mut std::ffi::c_void))
-    } else {
-        None
-    }
-}
-
-pub fn focus_existing_settings_window() -> bool {
-    let Some(hwnd) = find_settings_window() else {
-        return false;
-    };
-    unsafe {
-        let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    true
-}
-
-pub fn focus_existing_settings_window_with_retry() -> bool {
-    for i in 0..25 {
-        if focus_existing_settings_window() {
-            return true;
-        }
-        if i < 24 {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    }
-    false
-}
-
-/// Asks the already-running daemon to open or focus the settings window so that
-/// `input-tip-settings.exe` is spawned as a direct child of the live daemon
-/// (preserving parent-child process association in Task Manager and avoiding orphans).
-pub fn notify_daemon_open_settings() -> bool {
-    let Some(hwnd) = find_daemon_window() else {
-        return false;
-    };
-    unsafe {
-        let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        PostMessageW(Some(hwnd), msg_open_settings(), WPARAM(0), LPARAM(0)).is_ok()
-    }
-}
-
-pub fn close_settings_window() {
-    unsafe extern "system" fn enum_close_settings(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-        let mut buf = [0u16; 128];
-        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if len > 0 {
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == SETTINGS_WINDOW_TITLE {
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-        BOOL(1)
-    }
-
-    unsafe {
-        let _ = EnumWindows(Some(enum_close_settings), LPARAM(0));
-    }
-}
-
-pub fn spawn_daemon_subprocess() {
-    if let Some(exe) = daemon_exe_path() {
-        let _ = Command::new(exe).spawn();
-    }
-}
-
-pub fn find_daemon_window() -> Option<HWND> {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
-            && !hwnd.is_invalid()
-        {
-            return Some(hwnd);
-        }
-        None
-    }
-}
-
-pub fn detect_system_dark_mode() -> bool {
-    unsafe {
-        let mut val: u32 = 1;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        let status = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut val as *mut _ as *mut _),
-            Some(&mut size),
-        );
-        status.is_ok() && val == 0
-    }
-}
-
-pub fn sync_autostart(enable: bool) {
-    unsafe {
-        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        let value_name = w!("InputTipRs");
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey,
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_ok()
-        {
-            if enable {
-                if let Some(exe) = daemon_exe_path() {
-                    let quoted = format!("\"{}\"", exe.display());
-                    let mut wide: Vec<u16> = quoted.encode_utf16().collect();
-                    wide.push(0);
-                    let bytes =
-                        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                    let _ = RegSetValueExW(hkey, value_name, None, REG_SZ, Some(bytes));
-                }
-            } else {
-                let _ = RegDeleteValueW(hkey, value_name);
-            }
-            let _ = RegCloseKey(hkey);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::w;
 
     #[test]
     fn backdrop_materials_parse_cleanly() {
@@ -989,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn presets_share_uniform_size_and_expected_materials() {
+    fn presets_share_uniform_size_and_sanitize_handles_nan_and_inf() {
         let def = AppConfig::default();
         assert_eq!(def.badge_height, 26.0);
         assert_eq!(def.font_size, 12.0);
@@ -1022,30 +703,72 @@ mod tests {
         assert!(win8.auto_text_color);
         assert!(win8.inner_border);
 
-        mac.aspect_ratio = 9.0;
-        mac.corner_radius = -2.0;
-        mac.badge_height = 200.0;
+        mac.aspect_ratio = f32::NAN;
+        mac.corner_radius = f32::INFINITY;
+        mac.badge_height = f32::NEG_INFINITY;
+        mac.opacity = f32::NAN;
+        mac.material_tint = f32::NAN;
+        mac.font_size = f32::NAN;
         mac.sanitize();
-        assert_eq!(mac.aspect_ratio, 2.20);
-        assert_eq!(mac.corner_radius, 0.0);
-        assert_eq!(mac.badge_height, 64.0);
+        assert!(mac.aspect_ratio.is_finite() && (mac.aspect_ratio - 1.0).abs() < 0.001);
+        assert!(mac.corner_radius.is_finite() && (mac.corner_radius - 0.58).abs() < 0.001);
+        assert!(mac.badge_height.is_finite() && (mac.badge_height - 26.0).abs() < 0.001);
+        assert!(mac.opacity.is_finite() && (mac.opacity - 0.96).abs() < 0.001);
+        assert!(mac.material_tint.is_finite() && mac.material_tint == 0.0);
+        assert!(mac.font_size.is_finite() && (mac.font_size - 12.0).abs() < 0.001);
     }
 
     #[test]
-    fn badge_card_size_keeps_en_square_at_defaults_and_expands_for_large_fonts() {
+    fn anticheat_action_three_state_eliminates_dead_exit_zone() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.anticheat_action(), AnticheatAction::Pause);
+        assert!(cfg.is_anticheat_guard_enabled());
+
+        cfg.set_anticheat_action(AnticheatAction::Exit);
+        assert_eq!(cfg.anticheat_action(), AnticheatAction::Exit);
+        assert!(cfg.stop_on_anticheat && cfg.exit_on_anticheat);
+
+        // Legacy config with stop_on_anticheat = false, exit_on_anticheat = true still exits cleanly
+        cfg.stop_on_anticheat = false;
+        cfg.exit_on_anticheat = true;
+        assert_eq!(cfg.anticheat_action(), AnticheatAction::Exit);
+        assert!(cfg.is_anticheat_guard_enabled());
+
+        cfg.set_anticheat_action(AnticheatAction::Disabled);
+        assert_eq!(cfg.anticheat_action(), AnticheatAction::Disabled);
+        assert!(!cfg.is_anticheat_guard_enabled());
+    }
+
+    #[test]
+    fn badge_card_size_and_visual_style_match_expectations() {
         let def = AppConfig::default();
-        // Default 1:1 Fluent/Win8 (26px height, 12px font) keeps "EN" at 26x26
-        let (w_cn, h_cn, _) =
-            compute_badge_card_size("中", false, def.badge_height, def.font_size, def.aspect_ratio, 1.0);
-        let (w_en, h_en, _) =
-            compute_badge_card_size("EN", false, def.badge_height, def.font_size, def.aspect_ratio, 1.0);
+        let (w_cn, h_cn, _) = compute_badge_card_size(
+            "中",
+            false,
+            def.badge_height,
+            def.font_size,
+            def.aspect_ratio,
+            1.0,
+        );
+        let (w_en, h_en, _) = compute_badge_card_size(
+            "EN",
+            false,
+            def.badge_height,
+            def.font_size,
+            def.aspect_ratio,
+            1.0,
+        );
         assert_eq!((w_cn, h_cn), (26, 26));
         assert_eq!((w_en, h_en), (26, 26));
 
-        // Large font inside compact box widens automatically to prevent clipping
         let (w_big, h_big, _) = compute_badge_card_size("EN", false, 26.0, 24.0, 1.0, 1.0);
         assert_eq!(h_big, 26);
         assert!(w_big > 26, "expected EN to widen at 24px font, got {w_big}");
+
+        let light_style = BadgeVisualStyle::compute("中", false, def.color_cn, &def, true, false, 1.0);
+        assert_eq!(light_style.effective_fg, [24, 28, 36]);
+        let dark_style = BadgeVisualStyle::compute("中", false, def.color_cn, &def, true, true, 1.0);
+        assert_eq!(dark_style.effective_fg, [246, 248, 252]);
     }
 
     #[test]
@@ -1118,20 +841,21 @@ mod tests {
         assert_eq!(loaded, AppConfig::default());
         assert!(cfg_path.exists());
 
-        // 2. Atomic save updates cleanly and leaves no lingering temp file
+        // 2. Atomic save updates cleanly and `try_load_from_path` reads it back
         let custom = AppConfig {
             duration_ms: 1850,
             fallback_to_mouse: true,
             ..Default::default()
         };
         custom.save_to_path(&cfg_path).expect("atomic save");
-        let reloaded = AppConfig::load_from_path(&cfg_path);
+        let reloaded = AppConfig::try_load_from_path(&cfg_path).expect("try_load");
         assert_eq!(reloaded.duration_ms, 1850);
         assert!(reloaded.fallback_to_mouse);
 
         // 3. Corrupt TOML backs up to `.bak` and does NOT wipe original file
         let broken = "enabled = true\n[[[not valid toml";
         fs::write(&cfg_path, broken).expect("write broken");
+        assert!(AppConfig::try_load_from_path(&cfg_path).is_none());
         let fallback = AppConfig::load_from_path(&cfg_path);
         assert_eq!(fallback, AppConfig::default());
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken);
@@ -1151,5 +875,13 @@ mod tests {
         assert!(is_builtin_blacklisted_process("INPUT-TIP-SETTINGS.EXE"));
         assert!(cfg.is_process_blacklisted("input-tip-settings.exe"));
         assert!(!cfg.is_process_blacklisted("notepad.exe"));
+    }
+
+    #[test]
+    fn windows_sharing_violation_codes_are_classified_as_transient() {
+        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(32)));
+        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(33)));
+        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(5)));
+        assert!(!is_transient_win_io_error(&std::io::Error::from_raw_os_error(2)));
     }
 }
