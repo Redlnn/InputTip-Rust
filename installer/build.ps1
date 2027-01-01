@@ -105,6 +105,9 @@ try {
             $iscc = $IsccPath
         } else {
             $candidates = @(
+                "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+                "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
                 "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
                 "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
                 "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
@@ -123,7 +126,7 @@ try {
             }
         }
         if (-not $iscc) {
-            throw "未找到 Inno Setup 6 (ISCC.exe)。请确认已安装到默认目录，或通过 -IsccPath 指定路径。"
+            throw "未找到 Inno Setup 7/6 (ISCC.exe)。请确认已安装到默认目录，或通过 -IsccPath 指定路径。"
         }
 
         $icoArgs = @()

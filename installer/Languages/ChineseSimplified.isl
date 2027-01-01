@@ -9,10 +9,6 @@ DialogFontName=Microsoft YaHei UI
 DialogFontSize=9
 WelcomeFontName=Microsoft YaHei UI
 WelcomeFontSize=12
-TitleFontName=Microsoft YaHei UI
-TitleFontSize=24
-CopyrightFontName=Microsoft YaHei UI
-CopyrightFontSize=9
 
 [Messages]
 SetupAppTitle=安装程序
