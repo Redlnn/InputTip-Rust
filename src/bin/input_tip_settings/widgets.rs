@@ -12,6 +12,7 @@ pub(crate) struct ConfigStore {
     pub(crate) cfg: Signal<AppConfig>,
     pub(crate) last_mtime: Signal<Option<SystemTime>>,
     pub(crate) last_local_commit: Signal<Option<Instant>>,
+    pub(crate) save_error: Signal<Option<String>>,
 }
 
 impl ConfigStore {
@@ -25,15 +26,21 @@ impl ConfigStore {
 
     fn save_and_notify(self, sync_autostart: bool) {
         let cfg = self.cfg.get_untracked();
-        let ok = if sync_autostart {
-            cfg.save().is_ok()
+        let res = if sync_autostart {
+            cfg.save()
         } else {
-            cfg.save_config_only().is_ok()
+            cfg.save_config_only()
         };
-        if ok {
-            self.last_mtime.set(AppConfig::config_mtime());
-            self.last_local_commit.set(Some(Instant::now()));
-            notify_daemon_reload();
+        match res {
+            Ok(()) => {
+                self.save_error.set(None);
+                self.last_mtime.set(AppConfig::config_mtime());
+                self.last_local_commit.set(Some(Instant::now()));
+                notify_daemon_reload();
+            }
+            Err(err) => {
+                self.save_error.set(Some(format!("保存配置失败：{err}")));
+            }
         }
     }
 
@@ -147,9 +154,9 @@ pub(crate) fn selectable_option_card(
         .cursor_pointer()
         .app_class(move || {
             if selected.get() {
-                cls("border-2 border-primary bg-primary/5")
+                cls("border-2 border-primary bg-primary/5 outline-none focus-visible:ring-2 focus-visible:ring-ring")
             } else {
-                cls("border border-border bg-card hover:bg-accent/50")
+                cls("border border-border bg-card hover:bg-accent/50 outline-none focus-visible:ring-2 focus-visible:ring-ring")
             }
         })
         .on_press(on_press)

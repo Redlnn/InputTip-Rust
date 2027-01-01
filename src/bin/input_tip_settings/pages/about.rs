@@ -1,3 +1,4 @@
+use crate::pages::input_method::RuleEditorSignals;
 use crate::widgets::{ConfigStore, cls, divided_stack, section_card};
 use input_tip::config::AppConfig;
 use input_tip::tray;
@@ -8,8 +9,10 @@ pub(crate) fn build_about_page(
     store: ConfigStore,
     anticheat_text: Signal<String>,
     blacklist_text: Signal<String>,
+    rule_editor: RuleEditorSignals,
 ) -> AnyElement {
     let config_path_str = AppConfig::config_path().display().to_string();
+    let confirming_reset = signal(false);
 
     let about_badges = view()
         .flex_row()
@@ -63,22 +66,46 @@ pub(crate) fn build_about_page(
                         .app_class(cls("text-sm text-foreground")),
                 )
                 .child(
-                    text("将所有外观、触发与游戏名单恢复为出厂默认值")
+                    text("将所有外观、触发、自定义规则与游戏名单恢复为出厂默认值")
                         .app_class(cls("text-xs text-muted-foreground")),
                 ),
         )
-        .child(
-            ui::button("重置")
-                .destructive()
-                .sm()
-                .icon(IconName::RotateCcw)
-                .on_press(move || {
-                    let def = AppConfig::default();
-                    anticheat_text.set(def.anticheat_processes.join("\n"));
-                    blacklist_text.set(def.blacklist_processes.join("\n"));
-                    store.commit_with_autostart(|c| *c = def);
-                }),
-        )
+        .child(dynamic(move || {
+            if confirming_reset.get() {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        ui::button("取消")
+                            .outline()
+                            .sm()
+                            .on_press(move || confirming_reset.set(false)),
+                    )
+                    .child(
+                        ui::button("确认重置")
+                            .destructive()
+                            .sm()
+                            .icon(IconName::Check)
+                            .on_press(move || {
+                                confirming_reset.set(false);
+                                rule_editor.close();
+                                let def = AppConfig::default();
+                                anticheat_text.set(def.anticheat_processes.join("\n"));
+                                blacklist_text.set(def.blacklist_processes.join("\n"));
+                                store.commit_with_autostart(|c| *c = def);
+                            }),
+                    )
+                    .into_element()
+            } else {
+                ui::button("重置")
+                    .destructive()
+                    .sm()
+                    .icon(IconName::RotateCcw)
+                    .on_press(move || confirming_reset.set(true))
+                    .into_element()
+            }
+        }))
         .into_element();
 
     view()

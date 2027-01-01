@@ -1,9 +1,13 @@
 use crate::widgets::{
-    ConfigStore, cls, divided_stack, parse_process_lines, section_card, switch_setting_row,
+    ConfigStore, cls, divided_stack, parse_process_lines, section_card, selectable_option_card,
+    switch_setting_row,
 };
-use input_tip::config::{default_anticheat_processes, default_game_blacklist};
+use input_tip::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
+use std::time::{Duration, Instant};
+
+const LIST_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 pub(crate) fn build_gaming_page(
     store: ConfigStore,
@@ -11,22 +15,127 @@ pub(crate) fn build_gaming_page(
     blacklist_text: Signal<String>,
 ) -> AnyElement {
     let cfg_sig = store.cfg;
+    let ac_dirty_at = signal(None::<Instant>);
+    let bl_dirty_at = signal(None::<Instant>);
+
+    let flush_if_changed = move || {
+        let mut need_ac = false;
+        let mut need_bl = false;
+        let ac_parsed = parse_process_lines(&anticheat_text.get_untracked());
+        let bl_parsed = parse_process_lines(&blacklist_text.get_untracked());
+        cfg_sig.with_untracked(|c| {
+            if ac_dirty_at.get_untracked().is_some() && c.anticheat_processes != ac_parsed {
+                need_ac = true;
+            }
+            if bl_dirty_at.get_untracked().is_some() && c.blacklist_processes != bl_parsed {
+                need_bl = true;
+            }
+        });
+        if need_ac || need_bl {
+            store.commit(|c| {
+                if need_ac {
+                    c.anticheat_processes = ac_parsed;
+                }
+                if need_bl {
+                    c.blacklist_processes = bl_parsed;
+                }
+            });
+        }
+        ac_dirty_at.set(None);
+        bl_dirty_at.set(None);
+    };
+
+    // Debounce textarea edits (500ms) so typing a process/driver name never triggers per-keystroke
+    // disk fsyncs or mid-word anti-cheat exits.
+    set_interval(Duration::from_millis(200), move || {
+        let ac_ready = ac_dirty_at
+            .get_untracked()
+            .is_some_and(|t| t.elapsed() >= LIST_SAVE_DEBOUNCE);
+        let bl_ready = bl_dirty_at
+            .get_untracked()
+            .is_some_and(|t| t.elapsed() >= LIST_SAVE_DEBOUNCE);
+        if !ac_ready && !bl_ready {
+            return;
+        }
+        let ac_parsed = ac_ready.then(|| parse_process_lines(&anticheat_text.get_untracked()));
+        let bl_parsed = bl_ready.then(|| parse_process_lines(&blacklist_text.get_untracked()));
+        if ac_ready {
+            ac_dirty_at.set(None);
+        }
+        if bl_ready {
+            bl_dirty_at.set(None);
+        }
+        let changed = cfg_sig.with_untracked(|c| {
+            ac_parsed
+                .as_ref()
+                .is_some_and(|v| *v != c.anticheat_processes)
+                || bl_parsed
+                    .as_ref()
+                    .is_some_and(|v| *v != c.blacklist_processes)
+        });
+        if changed {
+            store.commit(|c| {
+                if let Some(v) = ac_parsed {
+                    c.anticheat_processes = v;
+                }
+                if let Some(v) = bl_parsed {
+                    c.blacklist_processes = v;
+                }
+            });
+        }
+    });
+    cleanup(flush_if_changed);
+
+    let ac_action_cards: Vec<AnyElement> = [
+        (
+            AnticheatAction::Disabled,
+            "关闭保护",
+            "不检测反作弊进程或内核驱动，保持常规监听",
+        ),
+        (
+            AnticheatAction::Pause,
+            "自动暂停（推荐）",
+            "命中反作弊时卸载所有钩子，退出游戏后自动恢复",
+        ),
+        (
+            AnticheatAction::Exit,
+            "直接退出",
+            "命中反作弊后立即彻底退出守护进程与设置窗口",
+        ),
+    ]
+    .into_iter()
+    .map(|(action, label, desc)| {
+        let selected = computed(move || cfg_sig.with(|c| c.anticheat_action() == action));
+        selectable_option_card(label, Some(desc), selected, move || {
+            store.commit(|c| c.set_anticheat_action(action));
+        })
+    })
+    .collect();
+
+    let anticheat_strategy_block = view()
+        .flex_col()
+        .gap_2()
+        .child(
+            view()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    text("反作弊检测响应策略")
+                        .font_weight(FontWeight::MEDIUM)
+                        .app_class(cls("text-sm text-foreground")),
+                )
+                .child(
+                    text("统一选择命中反作弊时的动作，避免独立开关组合产生冲突")
+                        .app_class(cls("text-xs text-muted-foreground")),
+                ),
+        )
+        .child(view().flex_row().gap_2p5().children(ac_action_cards))
+        .into_element();
 
     let protection_body = divided_stack(
         "gap-3",
         vec![
-            switch_setting_row(
-                "检测到反作弊时自动暂停",
-                Some("自动卸载所有钩子与输入监听，游戏退出后自动恢复（不改变手动开关）"),
-                move || cfg_sig.with(|c| c.stop_on_anticheat),
-                move |v| store.commit(|c| c.stop_on_anticheat = v),
-            ),
-            switch_setting_row(
-                "检测到反作弊时直接退出",
-                Some("检测到反作弊后立即彻底退出守护进程与设置窗口"),
-                move || cfg_sig.with(|c| c.exit_on_anticheat),
-                move |v| store.commit(|c| c.exit_on_anticheat = v),
-            ),
+            anticheat_strategy_block,
             switch_setting_row(
                 "全屏窗口自动静默",
                 Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示；关闭后若启用“在鼠标旁显示”，全屏下将改为跟随鼠标弹出"),
@@ -47,26 +156,28 @@ pub(crate) fn build_gaming_page(
         vec![
             process_list_block(
                 "反作弊进程与驱动",
-                "每行一个 .exe 或 .sys（如 hoyokprotect.sys），命中时卸载全部监听钩子",
-                "每行一个进程名或驱动名，例如 sguard64.exe 或 hoyokprotect.sys",
+                "每行一个 .exe 或 .sys（如 mhyprot2.sys），输入停止 0.5 秒后自动保存",
+                "每行一个进程名或驱动名，例如 sguard64.exe 或 bedaisy.sys",
                 "重置",
                 IconName::RotateCcw,
                 anticheat_text,
                 move || {
+                    ac_dirty_at.set(None);
                     let defaults = default_anticheat_processes();
                     anticheat_text.set(defaults.join("\n"));
                     store.commit(|c| c.anticheat_processes = defaults);
                 },
-                move |parsed| store.commit(|c| c.anticheat_processes = parsed),
+                move || ac_dirty_at.set(Some(Instant::now())),
             ),
             process_list_block(
                 "排除黑名单",
-                "前台窗口命中时仅隐藏浮窗，不影响切回桌面后的即时响应",
+                "前台窗口命中时仅隐藏浮窗（设置进程已内置静默，无需手动填写），停止输入 0.5 秒后自动保存",
                 "每行一个进程名，例如 cs2.exe",
                 "补充常见游戏",
                 IconName::Plus,
                 blacklist_text,
                 move || {
+                    bl_dirty_at.set(None);
                     let mut cur = parse_process_lines(&blacklist_text.get_untracked());
                     for g in default_game_blacklist() {
                         if !cur.contains(&g) {
@@ -76,7 +187,7 @@ pub(crate) fn build_gaming_page(
                     blacklist_text.set(cur.join("\n"));
                     store.commit(|c| c.blacklist_processes = cur);
                 },
-                move |parsed| store.commit(|c| c.blacklist_processes = parsed),
+                move || bl_dirty_at.set(Some(Instant::now())),
             ),
         ],
     );
@@ -108,7 +219,7 @@ fn process_list_block(
     action_icon: IconName,
     text_sig: Signal<String>,
     on_action: impl Fn() + 'static,
-    on_commit: impl Fn(Vec<String>) + 'static,
+    on_dirty: impl Fn() + 'static,
 ) -> AnyElement {
     view()
         .flex_col()
@@ -146,9 +257,8 @@ fn process_list_block(
                         .placeholder(Some(SharedString::from(placeholder)))
                         .value(move || Some(SharedString::from(text_sig.get())))
                         .on_change(move |val: &SharedString| {
-                            let s = val.to_string();
-                            text_sig.set(s.clone());
-                            on_commit(parse_process_lines(&s));
+                            text_sig.set(val.to_string());
+                            on_dirty();
                         }),
                 ),
         )
