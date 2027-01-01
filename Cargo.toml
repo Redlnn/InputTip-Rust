@@ -21,12 +21,22 @@ path = "src/main.rs"
 [[bin]]
 name = "input-tip-settings"
 path = "src/bin/input_tip_settings/main.rs"
+required-features = ["settings-ui"]
+
+[features]
+default = ["settings-ui"]
+settings-ui = [
+    "dep:nsh-base",
+    "dep:nsh-core",
+    "dep:nsh-platform-windows",
+    "dep:nsh-shadcn",
+]
 
 [dependencies]
-nsh-base = { version = "0.12.0", default-features = false }
-nsh-core = "0.12.0"
-nsh-platform-windows = { version = "0.12.0", default-features = false, features = ["svg"] }
-nsh-shadcn = "0.1.10"
+nsh-base = { version = "0.12.0", default-features = false, optional = true }
+nsh-core = { version = "0.12.0", optional = true }
+nsh-platform-windows = { version = "0.12.0", default-features = false, features = ["svg"], optional = true }
+nsh-shadcn = { version = "0.1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
 windows-core = "0.101.0"

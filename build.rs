@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn render_ico_dib(size: u32) -> Vec<u8> {
-    // 32-bit BGRA bottom-up BMP + 1bpp AND mask (Fluent/Win8 rounded tile with caret + badge glyph)
+    // 32-bit BGRA bottom-up BMP + accurate 1bpp AND mask (Fluent/Win8 rounded tile with caret + badge glyph)
     let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let and_row_bytes = size.div_ceil(32) * 4;
+    let mut and_mask = vec![0u8; (and_row_bytes * size) as usize];
     let s = size as f32;
     let radius = s * 0.22;
     let pad = s * 0.06;
@@ -72,12 +74,13 @@ fn render_ico_dib(size: u32) -> Vec<u8> {
                 pixels[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
                 pixels[idx + 2] = r.round().clamp(0.0, 255.0) as u8;
                 pixels[idx + 3] = a;
+            } else {
+                // Transparent pixel -> set 1bpp AND mask bit (MSB-first per byte) for legacy renderers
+                let mask_idx = (y * and_row_bytes + (x / 8)) as usize;
+                and_mask[mask_idx] |= 0x80 >> (x & 7);
             }
         }
     }
-
-    let and_row_bytes = size.div_ceil(32) * 4;
-    let and_mask = vec![0u8; (and_row_bytes * size) as usize];
 
     let mut dib = Vec::with_capacity(40 + pixels.len() + and_mask.len());
     // BITMAPINFOHEADER
@@ -130,15 +133,46 @@ fn generate_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
 
 struct BinResourceMeta<'a> {
     bin_name: &'a str,
+    assembly_name: &'a str,
     file_description: &'a str,
     internal_name: &'a str,
     original_filename: &'a str,
     comments: &'a str,
+    uiaccess_eligible: bool,
+}
+
+fn patch_manifest(
+    base_manifest: &str,
+    assembly_name: &str,
+    file_ver_str: &str,
+    description: &str,
+    enable_uiaccess: bool,
+) -> String {
+    let mut patched = base_manifest
+        .replace(
+            "name=\"InputTip.Win8CjkIndicator\"",
+            &format!("name=\"{assembly_name}\""),
+        )
+        .replace("version=\"0.1.0.0\"", &format!("version=\"{file_ver_str}\""))
+        .replace(
+            "<description>InputTip 输入法状态提示</description>",
+            &format!("<description>{description}</description>"),
+        );
+
+    if enable_uiaccess {
+        let next = patched.replace("uiAccess=\"false\"", "uiAccess=\"true\"");
+        assert!(
+            next != patched && next.contains("uiAccess=\"true\"") && !next.contains("uiAccess=\"false\""),
+            "INPUTTIP_UIACCESS=1 requested, but failed to patch uiAccess=\"false\" in assets/app.manifest"
+        );
+        patched = next;
+    }
+    patched
 }
 
 fn build_rc_script(
-    ico_escaped: &str,
-    manifest_escaped: &str,
+    ico_filename: &str,
+    manifest_filename: &str,
     ver_commas: &str,
     file_ver_str: &str,
     product_ver_str: &str,
@@ -180,8 +214,8 @@ BEGIN
     END
 END
 "#,
-        ico = ico_escaped,
-        manifest = manifest_escaped,
+        ico = ico_filename,
+        manifest = manifest_filename,
         ver_commas = ver_commas,
         comments = meta.comments,
         file_desc = meta.file_description,
@@ -221,14 +255,15 @@ fn find_windows_kits_rc() -> Option<PathBuf> {
     candidates.pop()
 }
 
-fn compile_rc(rc_path: &Path, out_path: &Path, target_env: &str) -> bool {
+fn compile_rc(out_dir: &Path, rc_filename: &str, obj_filename: &str, target_env: &str) -> bool {
     let run_rc_tool = |program: &Path| -> bool {
         if let Ok(st) = Command::new(program)
+            .current_dir(out_dir)
             .arg("/nologo")
             .arg("/c65001")
             .arg("/fo")
-            .arg(out_path)
-            .arg(rc_path)
+            .arg(obj_filename)
+            .arg(rc_filename)
             .status()
         {
             if st.success() {
@@ -259,13 +294,14 @@ fn compile_rc(rc_path: &Path, out_path: &Path, target_env: &str) -> bool {
     let run_windres = |fmt: &str| -> bool {
         for tool in ["windres", "llvm-windres"] {
             if let Ok(st) = Command::new(tool)
+                .current_dir(out_dir)
                 .arg("-c")
                 .arg("65001")
-                .arg(rc_path)
+                .arg(rc_filename)
                 .arg("-O")
                 .arg(fmt)
                 .arg("-o")
-                .arg(out_path)
+                .arg(obj_filename)
                 .status()
             {
                 if st.success() {
@@ -300,24 +336,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
-    let ico_path = out_dir.join("app.ico");
-    fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48])).expect("write app.ico");
+    let ico_filename = "app.ico";
+    let ico_path = out_dir.join(ico_filename);
+    fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48, 64])).expect("write app.ico");
 
     let base_manifest_path = manifest_dir.join("assets").join("app.manifest");
+    let base_manifest = fs::read_to_string(&base_manifest_path).expect("read assets/app.manifest");
     let enable_uiaccess = env::var("INPUTTIP_UIACCESS").as_deref() == Ok("1");
-    let daemon_manifest_path = if enable_uiaccess {
-        let raw = fs::read_to_string(&base_manifest_path).expect("read assets/app.manifest");
-        let patched = raw.replace("uiAccess=\"false\"", "uiAccess=\"true\"");
-        let out_manifest = out_dir.join("app_uiaccess.manifest");
-        fs::write(&out_manifest, patched).expect("write app_uiaccess.manifest");
-        out_manifest
-    } else {
-        base_manifest_path.clone()
-    };
-
-    let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
-    let daemon_manifest_escaped = daemon_manifest_path.to_string_lossy().replace('\\', "/");
-    let settings_manifest_escaped = base_manifest_path.to_string_lossy().replace('\\', "/");
+    let strict_resources = env::var("PROFILE").as_deref() == Ok("release") || enable_uiaccess;
 
     let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
         .ok()
@@ -336,51 +362,66 @@ fn main() {
     let product_ver_str =
         env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| format!("{major}.{minor}.{patch}"));
 
-    let bins = [
-        BinResourceMeta {
-            bin_name: "input-tip",
-            file_description: "InputTip 输入法状态提示",
-            internal_name: "input-tip",
-            original_filename: "input-tip.exe",
-            comments: "Windows 光标旁输入法状态提示后台服务",
-        },
-        BinResourceMeta {
+    let mut bins = vec![BinResourceMeta {
+        bin_name: "input-tip",
+        assembly_name: "InputTip.Daemon",
+        file_description: "InputTip 输入法状态提示",
+        internal_name: "input-tip",
+        original_filename: "input-tip.exe",
+        comments: "Windows 光标旁输入法状态提示后台服务",
+        uiaccess_eligible: true,
+    }];
+    if env::var_os("CARGO_FEATURE_SETTINGS_UI").is_some() {
+        bins.push(BinResourceMeta {
             bin_name: "input-tip-settings",
+            assembly_name: "InputTip.Settings",
             file_description: "InputTip 设置",
             internal_name: "input-tip-settings",
             original_filename: "input-tip-settings.exe",
             comments: "InputTip 图形化设置面板",
-        },
-    ];
+            uiaccess_eligible: false,
+        });
+    }
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let res_ext = if target_env == "msvc" { "res" } else { "o" };
 
     for meta in &bins {
         let stem = meta.bin_name.replace('-', "_");
-        let rc_path = out_dir.join(format!("{stem}.rc"));
-        let obj_path = out_dir.join(format!("{stem}_res.{res_ext}"));
-        let manifest_for_bin = if meta.bin_name == "input-tip" {
-            &daemon_manifest_escaped
-        } else {
-            &settings_manifest_escaped
-        };
+        let manifest_filename = format!("{stem}.manifest");
+        let rc_filename = format!("{stem}.rc");
+        let obj_filename = format!("{stem}_res.{res_ext}");
 
+        let manifest_content = patch_manifest(
+            &base_manifest,
+            meta.assembly_name,
+            &file_ver_str,
+            meta.file_description,
+            enable_uiaccess && meta.uiaccess_eligible,
+        );
+        fs::write(out_dir.join(&manifest_filename), manifest_content).expect("write manifest");
+
+        // Use relative filenames + `current_dir(&out_dir)` so non-ASCII/CJK user paths never break `rc.exe`.
         let rc_content = build_rc_script(
-            &ico_escaped,
-            manifest_for_bin,
+            ico_filename,
+            &manifest_filename,
             &ver_commas,
             &file_ver_str,
             &product_ver_str,
             meta,
         );
-        fs::write(&rc_path, rc_content).expect("write rc file");
+        fs::write(out_dir.join(&rc_filename), rc_content).expect("write rc file");
 
-        if compile_rc(&rc_path, &obj_path, &target_env) {
+        if compile_rc(&out_dir, &rc_filename, &obj_filename, &target_env) {
             println!(
                 "cargo:rustc-link-arg-bin={}={}",
                 meta.bin_name,
-                obj_path.display()
+                out_dir.join(&obj_filename).display()
+            );
+        } else if strict_resources {
+            panic!(
+                "Failed to compile Windows resources for {} (rc/windres missing or returned an error)",
+                meta.bin_name
             );
         } else {
             println!(
