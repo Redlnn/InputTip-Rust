@@ -1,0 +1,86 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-build:
+    name: Build, Test & Clippy (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run library unit tests
+        run: cargo test --lib
+
+      - name: Run daemon unit tests
+        run: cargo test --bin input-tip
+
+      - name: Run settings UI unit tests
+        run: cargo test --bin input-tip-settings -- --test-threads=1
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/InputTip | Out-Null
+          Copy-Item target/release/input-tip.exe dist/InputTip/
+          Copy-Item target/release/input-tip-settings.exe dist/InputTip/
+          Copy-Item README.md dist/InputTip/
+          Copy-Item LICENSE dist/InputTip/
+          Compress-Archive -Path dist/InputTip/* -DestinationPath dist/InputTip-windows-x64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InputTip-windows-x64
+          path: dist/InputTip-windows-x64.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: check-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: InputTip-windows-x64
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/InputTip-windows-x64.zip
+          generate_release_notes: true
