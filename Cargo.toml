@@ -2,6 +2,8 @@
 name = "input-tip"
 version = "0.1.0"
 edition = "2024"
+authors = ["Redlnn"]
+license = "AGPL-3.0-only"
 description = "Win8-style transient on-caret CJK IME mode indicator for Windows 10/11"
 
 [lib]
