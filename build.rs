@@ -192,49 +192,105 @@ END
     )
 }
 
-fn compile_rc(rc_path: &Path, obj_path: &Path) -> bool {
-    // Prefer windres / llvm-windres (GNU / gnullvm toolchains) with explicit UTF-8 codepage
-    for tool in ["windres", "llvm-windres"] {
-        if let Ok(st) = Command::new(tool)
-            .arg("-c")
-            .arg("65001")
-            .arg(rc_path)
-            .arg("-O")
-            .arg("coff")
-            .arg("-o")
-            .arg(obj_path)
-            .status()
-        {
-            if st.success() {
-                return true;
-            }
-            println!("cargo:warning={tool} returned non-zero status: {st}");
+fn find_windows_kits_rc() -> Option<PathBuf> {
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "x64",
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(pf) = env::var(env_key) {
+            roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
         }
     }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path().join(arch).join("rc.exe");
+            if p.is_file() {
+                candidates.push(p);
+            }
+        }
+    }
+    // Prefer newest SDK version directory lexicographically (e.g. 10.0.26100.0)
+    candidates.sort();
+    candidates.pop()
+}
 
-    // Fallback for MSVC toolchains where rc.exe / llvm-rc.exe outputs .res linked directly
-    for tool in ["rc", "llvm-rc"] {
-        if let Ok(st) = Command::new(tool)
+fn compile_rc(rc_path: &Path, out_path: &Path, target_env: &str) -> bool {
+    let run_rc_tool = |program: &Path| -> bool {
+        if let Ok(st) = Command::new(program)
+            .arg("/nologo")
             .arg("/c65001")
             .arg("/fo")
-            .arg(obj_path)
+            .arg(out_path)
             .arg(rc_path)
             .status()
         {
             if st.success() {
                 return true;
             }
-            println!("cargo:warning={tool} returned non-zero status: {st}");
+            println!(
+                "cargo:warning={} returned non-zero status: {st}",
+                program.display()
+            );
         }
-    }
+        false
+    };
 
-    false
+    let run_msvc_rc = || -> bool {
+        for tool in ["rc", "llvm-rc"] {
+            if run_rc_tool(Path::new(tool)) {
+                return true;
+            }
+        }
+        if let Some(sdk_rc) = find_windows_kits_rc()
+            && run_rc_tool(&sdk_rc)
+        {
+            return true;
+        }
+        false
+    };
+
+    let run_windres = |fmt: &str| -> bool {
+        for tool in ["windres", "llvm-windres"] {
+            if let Ok(st) = Command::new(tool)
+                .arg("-c")
+                .arg("65001")
+                .arg(rc_path)
+                .arg("-O")
+                .arg(fmt)
+                .arg("-o")
+                .arg(out_path)
+                .status()
+            {
+                if st.success() {
+                    return true;
+                }
+                println!("cargo:warning={tool} returned non-zero status: {st}");
+            }
+        }
+        false
+    };
+
+    if target_env == "msvc" {
+        // MSVC link.exe consumes `.res` natively; avoid passing a GNU COFF `.o` to link.exe
+        run_msvc_rc() || run_windres("res")
+    } else {
+        // GNU / gnullvm linkers consume COFF `.o` only; never write a `.res` file into `*_res.o`
+        run_windres("coff")
+    }
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=INPUTTIP_UIACCESS");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -247,9 +303,21 @@ fn main() {
     let ico_path = out_dir.join("app.ico");
     fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48, 64])).expect("write app.ico");
 
-    let manifest_path = manifest_dir.join("assets").join("app.manifest");
+    let base_manifest_path = manifest_dir.join("assets").join("app.manifest");
+    let enable_uiaccess = env::var("INPUTTIP_UIACCESS").as_deref() == Ok("1");
+    let daemon_manifest_path = if enable_uiaccess {
+        let raw = fs::read_to_string(&base_manifest_path).expect("read assets/app.manifest");
+        let patched = raw.replace("uiAccess=\"false\"", "uiAccess=\"true\"");
+        let out_manifest = out_dir.join("app_uiaccess.manifest");
+        fs::write(&out_manifest, patched).expect("write app_uiaccess.manifest");
+        out_manifest
+    } else {
+        base_manifest_path.clone()
+    };
+
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
-    let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
+    let daemon_manifest_escaped = daemon_manifest_path.to_string_lossy().replace('\\', "/");
+    let settings_manifest_escaped = base_manifest_path.to_string_lossy().replace('\\', "/");
 
     let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
         .ok()
@@ -285,14 +353,22 @@ fn main() {
         },
     ];
 
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let res_ext = if target_env == "msvc" { "res" } else { "o" };
+
     for meta in &bins {
         let stem = meta.bin_name.replace('-', "_");
         let rc_path = out_dir.join(format!("{stem}.rc"));
-        let obj_path = out_dir.join(format!("{stem}_res.o"));
+        let obj_path = out_dir.join(format!("{stem}_res.{res_ext}"));
+        let manifest_for_bin = if meta.bin_name == "input-tip" {
+            &daemon_manifest_escaped
+        } else {
+            &settings_manifest_escaped
+        };
 
         let rc_content = build_rc_script(
             &ico_escaped,
-            &manifest_escaped,
+            manifest_for_bin,
             &ver_commas,
             &file_ver_str,
             &product_ver_str,
@@ -300,7 +376,7 @@ fn main() {
         );
         fs::write(&rc_path, rc_content).expect("write rc file");
 
-        if compile_rc(&rc_path, &obj_path) {
+        if compile_rc(&rc_path, &obj_path, &target_env) {
             println!(
                 "cargo:rustc-link-arg-bin={}={}",
                 meta.bin_name,
