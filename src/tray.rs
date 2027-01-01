@@ -1,9 +1,7 @@
-use crate::config::{AppConfig, BadgeTheme};
-use std::cell::RefCell;
-use std::env;
+use crate::config::{AppConfig, BadgeTheme, settings_exe_path};
 use std::mem::size_of;
 use std::process::Command;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -11,9 +9,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
     RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -25,48 +23,51 @@ pub const CMD_TOGGLE_ENABLED: usize = 1003;
 pub const CMD_THEME_FLUENT: usize = 1004;
 pub const CMD_THEME_WIN8: usize = 1005;
 pub const CMD_OPEN_CONFIG_DIR: usize = 1006;
+pub const CMD_THEME_MACOS: usize = 1007;
 pub const CMD_EXIT: usize = 1009;
 
 pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     pub msg_taskbar_created: u32,
-    last_tip: RefCell<String>,
+    last_tip: String,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND, enabled: bool, anticheat_hit: Option<&str>) -> Self {
         let icon = unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            // Resource ID 1 embedded by build.rs via windres
-            LoadIconW(Some(hinst.into()), PCWSTR(1usize as *const u16))
+            // Win32 MAKEINTRESOURCEW(1): loads resource ID 1 embedded by build.rs via windres.
+            #[allow(clippy::manual_dangling_ptr)]
+            let res_id = PCWSTR(1usize as *const u16);
+            LoadIconW(Some(hinst.into()), res_id)
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                 .unwrap_or_default()
         };
         let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        let tray = Self {
+        let mut tray = Self {
             hwnd,
             icon,
             msg_taskbar_created,
-            last_tip: RefCell::new(String::new()),
+            last_tip: String::new(),
         };
         tray.add_or_update(true, enabled, anticheat_hit);
         tray
     }
 
-    pub fn add_or_update(&self, is_add: bool, enabled: bool, anticheat_hit: Option<&str>) {
+    pub fn add_or_update(&mut self, is_add: bool, enabled: bool, anticheat_hit: Option<&str>) {
         let tip = if !enabled {
-            "InputTip · Win8 CJK 状态提示 (已暂停)".to_string()
+            "InputTip · 光标输入法状态提示 (已暂停)".to_string()
         } else if let Some(ac) = anticheat_hit {
-            format!("InputTip · 检测到反作弊 [{ac}] 已自动停止")
+            format!("InputTip · 自动暂停中 ({ac})")
         } else {
-            "InputTip · Win8 CJK 状态提示 (运行中)".to_string()
+            "InputTip · 光标输入法状态提示 (运行中)".to_string()
         };
 
-        if !is_add && *self.last_tip.borrow() == tip {
+        if !is_add && self.last_tip == tip {
             return;
         }
-        *self.last_tip.borrow_mut() = tip.clone();
+        self.last_tip = tip.clone();
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -92,8 +93,11 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
             return;
         };
 
-        if let Some(ac) = anticheat_hit {
-            let banner = format!("反作弊避让已停止 ({ac})");
+        let is_auto_paused = cfg.enabled && anticheat_hit.is_some();
+
+        // Top non-clickable status banner when auto-paused by anti-cheat
+        if let Some(ac) = anticheat_hit.filter(|_| cfg.enabled) {
+            let banner = format!("自动暂停中 ({ac})");
             let banner_wide: Vec<u16> = banner.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = AppendMenuW(
                 menu,
@@ -104,35 +108,31 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
 
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_OPEN_SETTINGS,
-            w!("打开设置面板..."),
-        );
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, w!("打开设置面板..."));
         let _ = SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS as u32, 0);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_PREVIEW_BADGE,
-            w!("测试弹出状态提示"),
-        );
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PREVIEW_BADGE, w!("测试弹出状态提示"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let enable_flag = if cfg.enabled {
+        // Synchronized Enable / Pause toggle (disabled automatically while auto-paused!)
+        let toggle_label = if cfg.enabled {
+            w!("暂停状态提示")
+        } else {
+            w!("启用状态提示")
+        };
+        let toggle_flags = if is_auto_paused {
+            MF_STRING | MF_DISABLED | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, toggle_flags, CMD_TOGGLE_ENABLED, toggle_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let fluent_flag = if cfg.theme == BadgeTheme::FluentCapsule {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING | MF_UNCHECKED
         };
-        let _ = AppendMenuW(
-            menu,
-            enable_flag,
-            CMD_TOGGLE_ENABLED,
-            w!("启用光标旁状态提示"),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let fluent_flag = if cfg.theme == BadgeTheme::FluentCapsule {
+        let macos_flag = if cfg.theme == BadgeTheme::MacOsPill {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING | MF_UNCHECKED
@@ -146,14 +146,15 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
             menu,
             fluent_flag,
             CMD_THEME_FLUENT,
-            w!("主题 · Fluent 现代圆角"),
+            w!("预设 · Fluent 现代圆角"),
         );
         let _ = AppendMenuW(
             menu,
-            win8_flag,
-            CMD_THEME_WIN8,
-            w!("主题 · Win8 经典扁平方块"),
+            macos_flag,
+            CMD_THEME_MACOS,
+            w!("预设 · macOS 灵动胶囊"),
         );
+        let _ = AppendMenuW(menu, win8_flag, CMD_THEME_WIN8, w!("预设 · Win8 经典方块"));
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -177,12 +178,7 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
             hwnd,
             None,
         );
-        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-            Some(hwnd),
-            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
-            windows::Win32::Foundation::WPARAM(0),
-            windows::Win32::Foundation::LPARAM(0),
-        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
     }
 }
@@ -202,15 +198,15 @@ impl Drop for TrayIcon {
 }
 
 pub fn spawn_settings_subprocess() {
-    if let Ok(exe) = env::current_exe() {
-        let _ = Command::new(exe).arg("--settings").spawn();
+    if let Some(exe) = settings_exe_path() {
+        let _ = Command::new(exe).spawn();
     }
 }
 
 pub fn open_config_location() {
     let path = AppConfig::config_path();
     if !path.exists() {
-        let _ = AppConfig::load().save();
+        let _ = AppConfig::load().save_config_only();
     }
     let _ = Command::new("explorer.exe")
         .arg(format!("/select,{}", path.display()))

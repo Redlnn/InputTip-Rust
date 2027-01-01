@@ -26,9 +26,9 @@ fn generate_ico_bytes(size: u32) -> Vec<u8> {
             if bg_alpha > 0.0 {
                 // Subtle gradient: Win8 / Fluent cyan-blue (#0078D4 -> #005A9E)
                 let t = (fy / s).clamp(0.0, 1.0);
-                let mut r = (0.0 * (1.0 - t) + 16.0 * t) as f32;
-                let mut g = (132.0 * (1.0 - t) + 98.0 * t) as f32;
-                let mut b = (224.0 * (1.0 - t) + 186.0 * t) as f32;
+                let mut r = 0.0 * (1.0 - t) + 16.0 * t;
+                let mut g = 132.0 * (1.0 - t) + 98.0 * t;
+                let mut b = 224.0 * (1.0 - t) + 186.0 * t;
 
                 // Crisp white I-beam caret + indicator dot inside tile
                 let caret_x = s * 0.36;
@@ -72,7 +72,7 @@ fn generate_ico_bytes(size: u32) -> Vec<u8> {
         }
     }
 
-    let and_row_bytes = ((size + 31) / 32) * 4;
+    let and_row_bytes = size.div_ceil(32) * 4;
     let and_mask = vec![0u8; (and_row_bytes * size) as usize];
     let dib_size = 40 + pixels.len() + and_mask.len();
 
