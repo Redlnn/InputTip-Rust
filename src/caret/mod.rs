@@ -416,6 +416,11 @@ fn check_lightweight_mode_changed(
         return false;
     }
     let fg_class = get_window_class(target.fg_hwnd);
+    if !guard::has_process_ui_access()
+        && guard::is_elevated_shell_search_surface(&target.process_name, &fg_class)
+    {
+        return false;
+    }
     let ime_rules = if let Ok(g) = guard_cfg.read() {
         if g.is_blacklisted(&target.process_name) {
             return false;
@@ -487,6 +492,10 @@ fn evaluate_guard_bypass(
         None
     } else if g.is_blacklisted(&target.process_name) {
         Some("blacklist")
+    } else if !guard::has_process_ui_access()
+        && guard::is_elevated_shell_search_surface(&target.process_name, fg_class)
+    {
+        Some("shell_no_uiaccess")
     } else if g.pause_on_fullscreen && is_fullscreen {
         Some("fullscreen")
     } else if g.pause_on_mouse_lock

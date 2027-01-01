@@ -35,9 +35,10 @@
 
 ### 关于 Windows 11 开始菜单 / 任务栏搜索的层级说明
 
-在 Windows 11 上，开始菜单与任务栏搜索面板运行在高于普通 `HWND_TOPMOST` 的系统 `ZBID_IMMERSIVE_INACTIVEMOBODY` 层级，因此未签名的普通权限进程浮窗会被开始菜单遮挡（这是 Windows DWM 安全机制，并非管理员权限能解决）。
+在 Windows 11 上，开始菜单与任务栏搜索面板运行在高于普通 `HWND_TOPMOST` 的系统 `ZBID_IMMERSIVE_INACTIVEMOBODY` 层级，未签名的普通权限进程无法在其上方置顶显示（这是 Windows DWM 安全机制，并非管理员权限能解决）。
 
-若个人自用希望浮窗可显示在开始菜单和任务栏搜索框上方，可自行编译启用 `uiAccess="true"` 清单并使用本机受信任证书签名后放入 `C:\Program Files\` 目录运行：
+- **未签名默认运行**：程序会在运行时检查进程令牌（`TokenUIAccess`）；不具备 `uiAccess` 时会自动跳过任务栏搜索与开始菜单搜索框，避免浮窗被系统界面遮挡或产生无效探测（普通文件资源管理器窗口、地址栏与重命名不受影响）。
+- **开启签名 + `uiAccess` 运行**：若希望浮窗在开始菜单与任务栏搜索框上方生效，可设置 `INPUTTIP_UIACCESS=1` 编译，使用受信任证书签名后放入 `C:\Program Files\` 目录运行，程序会自动识别 `TokenUIAccess` 并开启支持：
 
 ```powershell
 $env:INPUTTIP_UIACCESS = "1"

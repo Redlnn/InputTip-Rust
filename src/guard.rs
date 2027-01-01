@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
@@ -16,6 +18,7 @@ use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GUITHREADINFO, GWL_STYLE, GetClientRect,
@@ -280,6 +283,49 @@ pub fn is_windows_shell_ui_process(process_name: &str) -> bool {
     )
 }
 
+/// Returns `true` when the active foreground window belongs to Windows Taskbar Search,
+/// Start Menu, or an immersive Shell flyout band (`ZBID_IMMERSIVE_*` / `Shell_TrayWnd`)
+/// whose Z-order sits above non-`uiAccess` `HWND_TOPMOST` windows on Windows 10/11.
+///
+/// Regular File Explorer windows (`explorer.exe` / `CabinetWClass`, desktop rename) return
+/// `false` so they keep working normally without code signing or `uiAccess`.
+pub fn is_elevated_shell_search_surface(process_name: &str, fg_class: &str) -> bool {
+    matches!(
+        process_name,
+        "searchhost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+    ) || (process_name == "explorer.exe"
+        && matches!(fg_class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"))
+}
+
+/// Returns `true` if the current process token actually holds Windows `TokenUIAccess`
+/// (granted only to signed `uiAccess="true"` binaries launched from a trusted location such
+/// as `Program Files`). Cached once per process lifetime.
+pub fn has_process_ui_access() -> bool {
+    static UI_ACCESS: OnceLock<bool> = OnceLock::new();
+    *UI_ACCESS.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut ui_access: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some(&mut ui_access as *mut u32 as *mut c_void),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && ui_access != 0
+    })
+}
+
 /// Returns `true` when Windows is suppressing the mouse cursor because the user is
 /// currently interacting via touch or pen (`CURSOR_SUPPRESSED`, 0x00000002).
 pub fn is_cursor_suppressed_by_touch() -> bool {
@@ -526,5 +572,33 @@ mod tests {
         assert!(is_windows_shell_ui_process("explorer.exe"));
         assert!(!is_windows_shell_ui_process("cs2.exe"));
         assert!(!is_windows_shell_ui_process("applicationframehost.exe"));
+
+        // Elevated Shell search / Start Menu surfaces require uiAccess to render on top,
+        // while ordinary File Explorer & desktop rename windows do NOT.
+        assert!(is_elevated_shell_search_surface(
+            "searchhost.exe",
+            "Windows.UI.Core.CoreWindow"
+        ));
+        assert!(is_elevated_shell_search_surface(
+            "startmenuexperiencehost.exe",
+            "Windows.UI.Core.CoreWindow"
+        ));
+        assert!(is_elevated_shell_search_surface(
+            "explorer.exe",
+            "Shell_TrayWnd"
+        ));
+        assert!(is_elevated_shell_search_surface(
+            "explorer.exe",
+            "Shell_SecondaryTrayWnd"
+        ));
+        assert!(!is_elevated_shell_search_surface(
+            "explorer.exe",
+            "CabinetWClass"
+        ));
+        assert!(!is_elevated_shell_search_surface("explorer.exe", "Progman"));
+        assert!(!is_elevated_shell_search_surface("notepad.exe", "Notepad"));
+
+        // Normal test runner process never holds TokenUIAccess
+        assert!(!has_process_ui_access());
     }
 }
