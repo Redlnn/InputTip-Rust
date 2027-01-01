@@ -17,7 +17,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use uia::{UiaProbeInput, UiaProbeOutcome, build_cache_request, create_focus_handler, probe_uia_focused_element};
+use uia::{
+    UiaProbeInput, UiaProbeOutcome, build_cache_request, build_follow_cache_request,
+    create_focus_handler, probe_uia_caret_follow, probe_uia_focused_element,
+};
 use win32::{
     extract_gui_caret, extract_msaa_caret, find_chromium_render_hwnd, rect_within_bounds,
     wake_chromium_accessibility,
@@ -129,12 +132,30 @@ impl Drop for ComUninitGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaretSource {
+    Gui,
+    Uia,
+    Msaa,
+    Synthesized,
+    None,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastEditableFocus {
+    focus_hwnd: isize,
+    is_password: bool,
+    element_bounds: Option<ScreenRect>,
+    caret_source: CaretSource,
+}
+
 struct ProbeWorkerState {
     self_pid: u32,
     ime_detector: ImeDetector,
     proc_cache: ProcessNameCache,
     last_observed_mode: Option<(isize, InputStatus)>,
     last_observed_hkl: Option<(isize, usize)>,
+    last_editable_focus: Option<LastEditableFocus>,
     last_kvm_checked_tick: u32,
     woken_chromium_hwnds: HashSet<isize>,
     shell_retry_state: Option<(isize, Instant)>,
@@ -148,6 +169,7 @@ impl ProbeWorkerState {
             proc_cache: ProcessNameCache::default(),
             last_observed_mode: None,
             last_observed_hkl: None,
+            last_editable_focus: None,
             last_kvm_checked_tick: 0,
             woken_chromium_hwnds: HashSet::new(),
             shell_retry_state: None,
@@ -157,6 +179,7 @@ impl ProbeWorkerState {
     fn reset_on_suspend(&mut self) {
         self.last_observed_mode = None;
         self.last_observed_hkl = None;
+        self.last_editable_focus = None;
         self.proc_cache.invalidate();
         self.ime_detector.invalidate_caps_cache();
     }
@@ -186,6 +209,9 @@ pub fn spawn_caret_worker(
             let uia_opt: Option<IUIAutomation> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
             let cache_req_opt = uia_opt.as_ref().and_then(|uia| build_cache_request(uia));
+            let follow_cache_req_opt = uia_opt
+                .as_ref()
+                .and_then(|uia| build_follow_cache_request(uia));
 
             // Route UIA FocusChanged through daemon's 16ms debounce timer so WinEvent + UIA coalesce into 1 probe
             let focus_handler = uia_opt
@@ -316,6 +342,7 @@ pub fn spawn_caret_worker(
                     &guard_cfg,
                     uia_opt.as_ref(),
                     cache_req_opt.as_ref(),
+                    follow_cache_req_opt.as_ref(),
                     &mut state,
                     force_caps,
                 ) {
@@ -630,15 +657,55 @@ fn maybe_schedule_a11y_retry(
     is_shell_ui && should_retry_shell_probe(&mut state.shell_retry_state, target.fg_hwnd.0 as isize)
 }
 
+fn is_prefer_uia_class(win32_class: &str) -> bool {
+    win32_class.starts_with("Windows.UI.")
+        || win32_class.starts_with("Microsoft.UI.")
+        || win32_class.starts_with("HwndWrapper[")
+}
+
+/// Determines whether `TriggerKind::CaretFollow` can safely short-circuit with the pure-local
+/// Win32 `GetGUIThreadInfo` caret and skip cross-process UIA COM RPCs (e.g. GPUI, WinForms,
+/// custom Win32 editors) while still rejecting UWP/WPF and stale shared-HWND carets.
+fn should_fast_path_gui_caret_follow(
+    win32_class: &str,
+    win32_password: bool,
+    win32_readonly: bool,
+    raw_gui_caret: Option<ScreenRect>,
+    focus_hwnd: isize,
+    prev_focus: Option<LastEditableFocus>,
+) -> bool {
+    if win32_password || win32_readonly || is_prefer_uia_class(win32_class) {
+        return false;
+    }
+    let Some(gc) = raw_gui_caret else {
+        return false;
+    };
+    let Some(prev) = prev_focus else {
+        return false;
+    };
+    if prev.focus_hwnd != focus_hwnd || prev.is_password {
+        return false;
+    }
+    prev.caret_source == CaretSource::Gui
+        || prev
+            .element_bounds
+            .map(|eb| rect_within_bounds(gc, eb, 16))
+            .unwrap_or(true)
+}
+
 unsafe fn execute_probe(
     trigger: TriggerKind,
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
     uia_opt: Option<&IUIAutomation>,
     cache_req_opt: Option<&IUIAutomationCacheRequest>,
+    follow_cache_req_opt: Option<&IUIAutomationCacheRequest>,
     state: &mut ProbeWorkerState,
     force_caps_refresh: bool,
 ) -> Option<ProbeSnapshot> {
     let Some(target) = resolve_focus_target(&mut state.proc_cache) else {
+        if trigger != TriggerKind::CaretFollow {
+            state.last_editable_focus = None;
+        }
         return Some(empty_snapshot(
             trigger,
             String::new(),
@@ -659,6 +726,9 @@ unsafe fn execute_probe(
 
     // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
     if let Some(reason) = bypass_reason {
+        if trigger != TriggerKind::CaretFollow {
+            state.last_editable_focus = None;
+        }
         if logger::is_enabled() {
             logger::log_event(
                 "guard",
@@ -689,6 +759,7 @@ unsafe fn execute_probe(
         ImeResolution::Status(st) => st,
         ImeResolution::DropSilently => return None,
         ImeResolution::EmitInactive { retry_shell } => {
+            state.last_editable_focus = None;
             let fallback = state
                 .last_observed_mode
                 .map(|(_, s)| s)
@@ -756,6 +827,14 @@ unsafe fn execute_probe(
         || win32_class.eq_ignore_ascii_case("Scintilla");
     if is_native_single_control_edit && raw_gui_caret.is_some() {
         let is_editable = !win32_readonly;
+        if trigger != TriggerKind::CaretFollow {
+            state.last_editable_focus = is_editable.then_some(LastEditableFocus {
+                focus_hwnd: target.focus_hwnd.0 as isize,
+                is_password: win32_password,
+                element_bounds: None,
+                caret_source: CaretSource::Gui,
+            });
+        }
         if logger::is_enabled() {
             logger::log_event(
                 "probe",
@@ -789,6 +868,38 @@ unsafe fn execute_probe(
         });
     }
 
+    let prefer_uia = is_prefer_uia_class(&win32_class);
+    let focus_hwnd_raw = target.focus_hwnd.0 as isize;
+
+    // Fast-path during `CaretFollow` for custom/non-UWP/non-WPF windows (e.g. GPUI, WinForms)
+    // that already exposed a valid local Win32 caret: avoids cross-process UIA COM RPCs every 85ms.
+    if trigger == TriggerKind::CaretFollow
+        && should_fast_path_gui_caret_follow(
+            &win32_class,
+            win32_password,
+            win32_readonly,
+            raw_gui_caret,
+            focus_hwnd_raw,
+            state.last_editable_focus,
+        )
+    {
+        return Some(ProbeSnapshot {
+            trigger,
+            fg_hwnd: target.fg_hwnd.0 as isize,
+            focus_hwnd: focus_hwnd_raw,
+            element_hash: 0,
+            element_bounds: state.last_editable_focus.and_then(|f| f.element_bounds),
+            process_name: target.process_name,
+            is_editable: true,
+            is_password: false,
+            is_fullscreen,
+            terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
+            caret_rect: raw_gui_caret,
+            status,
+        });
+    }
+
     let is_chromium_host = win32_class.starts_with("Chrome_WidgetWin")
         || fg_class.starts_with("Chrome_WidgetWin")
         || is_shell_ui;
@@ -797,6 +908,68 @@ unsafe fn execute_probe(
     } else {
         None
     };
+
+    // Fast-path during `CaretFollow` for confirmed MSAA / UIA controls on the same focus HWND:
+    // - MSAA-backed editors query OBJID_CARET directly with zero UIA calls.
+    // - UIA-backed editors use `follow_cache_req` (only TextPattern2/TextPattern, no Value/TextEdit).
+    if trigger == TriggerKind::CaretFollow
+        && !win32_password
+        && !win32_readonly
+        && let Some(prev) = state.last_editable_focus
+        && prev.focus_hwnd == focus_hwnd_raw
+        && !prev.is_password
+    {
+        if prev.caret_source == CaretSource::Msaa
+            && let Some(mc) = probe_msaa_fallback(&target, chromium_render_hwnd, prev.element_bounds, false)
+        {
+            return Some(ProbeSnapshot {
+                trigger,
+                fg_hwnd: target.fg_hwnd.0 as isize,
+                focus_hwnd: focus_hwnd_raw,
+                element_hash: 0,
+                element_bounds: prev.element_bounds,
+                process_name: target.process_name,
+                is_editable: true,
+                is_password: false,
+                is_fullscreen,
+                terminal_awaiting_prompt: false,
+                retry_a11y_probe: false,
+                caret_rect: Some(mc),
+                status,
+            });
+        }
+
+        if let (Some(uia), Some(follow_req)) = (uia_opt, follow_cache_req_opt) {
+            let follow =
+                unsafe { probe_uia_caret_follow(uia, follow_req, &win32_class, raw_gui_caret) };
+            let bounds = follow.element_bounds.or(prev.element_bounds);
+            let gui_caret = raw_gui_caret.filter(|gc| {
+                bounds
+                    .map(|eb| rect_within_bounds(*gc, eb, 16))
+                    .unwrap_or(true)
+            });
+            let caret_rect = if prefer_uia {
+                follow.caret.or(gui_caret)
+            } else {
+                gui_caret.or(follow.caret)
+            };
+            return Some(ProbeSnapshot {
+                trigger,
+                fg_hwnd: target.fg_hwnd.0 as isize,
+                focus_hwnd: focus_hwnd_raw,
+                element_hash: 0,
+                element_bounds: bounds,
+                process_name: target.process_name,
+                is_editable: true,
+                is_password: follow.is_password,
+                is_fullscreen,
+                terminal_awaiting_prompt: false,
+                retry_a11y_probe: false,
+                caret_rect,
+                status,
+            });
+        }
+    }
 
     // Stage 2 & 3: UI Automation FocusedElement + TextPattern2 / TextPattern / WpfCaret
     let uia_out = if let (Some(uia), Some(cache_req)) = (uia_opt, cache_req_opt) {
@@ -836,15 +1009,29 @@ unsafe fn execute_probe(
 
     // Prefer UIA caret on modern UWP/WinUI/WPF windows, otherwise GUI -> UIA -> MSAA,
     // and finally synthesized single-line Edit box caret (empty XAML SearchBox / WinUI TextBox).
-    let prefer_uia = win32_class.starts_with("Windows.UI.")
-        || win32_class.starts_with("Microsoft.UI.")
-        || win32_class.starts_with("HwndWrapper[");
-    let caret_rect = if prefer_uia {
-        uia_out.caret.or(gui_caret).or(msaa_caret)
+    let (caret_rect, caret_source) = if prefer_uia {
+        if uia_out.caret.is_some() {
+            (uia_out.caret, CaretSource::Uia)
+        } else if gui_caret.is_some() {
+            (gui_caret, CaretSource::Gui)
+        } else if msaa_caret.is_some() {
+            (msaa_caret, CaretSource::Msaa)
+        } else if uia_out.synthesized_edit_caret.is_some() {
+            (uia_out.synthesized_edit_caret, CaretSource::Synthesized)
+        } else {
+            (None, CaretSource::None)
+        }
+    } else if gui_caret.is_some() {
+        (gui_caret, CaretSource::Gui)
+    } else if uia_out.caret.is_some() {
+        (uia_out.caret, CaretSource::Uia)
+    } else if msaa_caret.is_some() {
+        (msaa_caret, CaretSource::Msaa)
+    } else if uia_out.synthesized_edit_caret.is_some() {
+        (uia_out.synthesized_edit_caret, CaretSource::Synthesized)
     } else {
-        gui_caret.or(uia_out.caret).or(msaa_caret)
-    }
-    .or(uia_out.synthesized_edit_caret);
+        (None, CaretSource::None)
+    };
 
     let is_win32_edit = is_native_single_control_edit || is_edit_like_hwnd;
     let is_shared_wpf_hwnd = win32_class.starts_with("HwndWrapper[");
@@ -857,21 +1044,26 @@ unsafe fn execute_probe(
         };
     let is_password = win32_password || uia_out.password;
 
+    if trigger != TriggerKind::CaretFollow {
+        state.last_editable_focus = (is_editable && focus_hwnd_raw != 0).then_some(LastEditableFocus {
+            focus_hwnd: focus_hwnd_raw,
+            is_password,
+            element_bounds: uia_out.element_bounds,
+            caret_source,
+        });
+    }
+
     let retry_a11y_probe = (!is_editable || caret_rect.is_none())
         && trigger != TriggerKind::CaretFollow
         && maybe_schedule_a11y_retry(&target, is_shell_ui, chromium_render_hwnd, state);
 
     if logger::is_enabled() {
-        let src = if prefer_uia && uia_out.caret.is_some() {
-            "UIA"
-        } else if gui_caret.is_some() {
-            "GUI"
-        } else if uia_out.caret.is_some() {
-            "UIA"
-        } else if msaa_caret.is_some() {
-            "MSAA"
-        } else {
-            "NONE"
+        let src = match caret_source {
+            CaretSource::Gui => "GUI",
+            CaretSource::Uia => "UIA",
+            CaretSource::Msaa => "MSAA",
+            CaretSource::Synthesized => "SYNTH",
+            CaretSource::None => "NONE",
         };
         logger::log_event(
             "probe",
@@ -922,4 +1114,107 @@ fn should_retry_shell_probe(state: &mut Option<(isize, Instant)>, fg_hwnd_raw: i
     }
     *state = Some((fg_hwnd_raw, now));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_follow_gui_fast_path_accepts_custom_windows_and_rejects_wpf_uwp_and_stale_carets() {
+        let caret = ScreenRect {
+            left: 200,
+            top: 300,
+            right: 202,
+            bottom: 320,
+        };
+        let bounds = ScreenRect {
+            left: 180,
+            top: 280,
+            right: 600,
+            bottom: 340,
+        };
+        let gui_focus = Some(LastEditableFocus {
+            focus_hwnd: 0x1234,
+            is_password: false,
+            element_bounds: Some(bounds),
+            caret_source: CaretSource::Gui,
+        });
+
+        // GPUI / WinForms / custom Win32 window with confirmed GUI caret skips UIA completely
+        assert!(should_fast_path_gui_caret_follow(
+            "Zed::Window",
+            false,
+            false,
+            Some(caret),
+            0x1234,
+            gui_focus
+        ));
+        assert!(should_fast_path_gui_caret_follow(
+            "WindowsForms10.Window.8.app.0",
+            false,
+            false,
+            Some(caret),
+            0x1234,
+            gui_focus
+        ));
+
+        // UWP / WinUI / WPF always prefer UIA
+        assert!(!should_fast_path_gui_caret_follow(
+            "HwndWrapper[App;;123]",
+            false,
+            false,
+            Some(caret),
+            0x1234,
+            gui_focus
+        ));
+        assert!(!should_fast_path_gui_caret_follow(
+            "Windows.UI.Core.CoreWindow",
+            false,
+            false,
+            Some(caret),
+            0x1234,
+            gui_focus
+        ));
+
+        // Stale shared-HWND GUI caret outside previous UIA element bounds is rejected
+        let stale_caret = ScreenRect {
+            left: 20,
+            top: 20,
+            right: 22,
+            bottom: 40,
+        };
+        let uia_focus = Some(LastEditableFocus {
+            focus_hwnd: 0x1234,
+            is_password: false,
+            element_bounds: Some(bounds),
+            caret_source: CaretSource::Uia,
+        });
+        assert!(!should_fast_path_gui_caret_follow(
+            "Chrome_WidgetWin_1",
+            false,
+            false,
+            Some(stale_caret),
+            0x1234,
+            uia_focus
+        ));
+
+        // Password or different HWND never fast-paths
+        assert!(!should_fast_path_gui_caret_follow(
+            "Zed::Window",
+            true,
+            false,
+            Some(caret),
+            0x1234,
+            gui_focus
+        ));
+        assert!(!should_fast_path_gui_caret_follow(
+            "Zed::Window",
+            false,
+            false,
+            Some(caret),
+            0x9999,
+            gui_focus
+        ));
+    }
 }

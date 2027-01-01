@@ -26,6 +26,7 @@ use input_tip::tray;
 use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, KillTimer, MSG, MSGFLT_ALLOW,
@@ -69,6 +71,16 @@ fn query_live_cursor_pos() -> Option<(i32, i32)> {
     query_raw_cursor_pos()
 }
 
+fn query_last_input_tick() -> Option<u32> {
+    let mut lii = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut lii) }
+        .as_bool()
+        .then_some(lii.dwTime)
+}
+
 struct DaemonContext {
     hwnd: HWND,
     cfg: AppConfig,
@@ -93,6 +105,8 @@ struct DaemonContext {
     mouse_follow_active: bool,
     mouse_follow_full_monitor: bool,
     last_follow_cursor: Option<(i32, i32)>,
+    caret_follow_started_at: Option<Instant>,
+    caret_follow_last_input_tick: Option<u32>,
     msg_reload: u32,
     msg_preview: u32,
     msg_exit: u32,
@@ -114,6 +128,8 @@ impl DaemonContext {
 
     fn kill_probe_timers(&mut self) {
         self.stop_mouse_follow();
+        self.caret_follow_started_at = None;
+        self.caret_follow_last_input_tick = None;
         unsafe {
             for tid in [
                 TIMER_ID_FOCUS_DEBOUNCE,
@@ -402,6 +418,8 @@ fn run_daemon() {
             mouse_follow_active: false,
             mouse_follow_full_monitor: false,
             last_follow_cursor: None,
+            caret_follow_started_at: None,
+            caret_follow_last_input_tick: None,
             msg_reload: msg_reload_config(),
             msg_preview: msg_preview_badge(),
             msg_exit: msg_exit_daemon(),
@@ -589,14 +607,30 @@ unsafe extern "system" fn daemon_wnd_proc(
                     }
                     TIMER_ID_CARET_FOLLOW => unsafe {
                         if !ctx.is_monitoring_active() {
+                            ctx.caret_follow_started_at = None;
                             let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
                         } else if ctx.state_machine.is_awaiting_terminal_prompt() {
                             let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
                         } else if ctx.overlay.is_active_for_follow()
                             && ctx.state_machine.is_active_editable()
                         {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::CaretFollow);
+                            // Poll freely during the initial 260ms settle window (catches async
+                            // layout shifts right after focus); thereafter only re-probe when
+                            // keyboard/mouse/wheel/KVM input actually occurred.
+                            let in_settle_window = ctx
+                                .caret_follow_started_at
+                                .is_none_or(|ts| ts.elapsed() < Duration::from_millis(260));
+                            let cur_input = query_last_input_tick();
+                            let input_moved = match (cur_input, ctx.caret_follow_last_input_tick) {
+                                (Some(cur), Some(prev)) => cur != prev,
+                                _ => true,
+                            };
+                            if in_settle_window || input_moved {
+                                ctx.caret_follow_last_input_tick = cur_input;
+                                let _ = ctx.worker.req_tx.send(ProbeRequest::CaretFollow);
+                            }
                         } else {
+                            ctx.caret_follow_started_at = None;
                             let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
                         }
                     },
@@ -703,6 +737,8 @@ unsafe extern "system" fn daemon_wnd_proc(
                                 match anchor_mode {
                                     BadgeAnchorMode::Caret => {
                                         ctx.stop_mouse_follow();
+                                        ctx.caret_follow_started_at = Some(Instant::now());
+                                        ctx.caret_follow_last_input_tick = query_last_input_tick();
                                         let _ = SetTimer(
                                             Some(ctx.hwnd),
                                             TIMER_ID_CARET_FOLLOW,

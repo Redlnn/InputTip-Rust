@@ -72,6 +72,105 @@ pub(super) unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutom
     }
 }
 
+/// Minimal cache request used strictly during `CaretFollow` on UIA-only controls: omits
+/// `ValuePattern`, `TextEditPattern`, and string properties to avoid redundant cross-process
+/// `GetPatternProvider` RPCs while tracking caret geometry.
+pub(super) unsafe fn build_follow_cache_request(
+    uia: &IUIAutomation,
+) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = uia.CreateCacheRequest().ok()?;
+        let _ = req.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
+        let _ = req.AddPattern(UIA_TextPattern2Id);
+        let _ = req.AddPattern(UIA_TextPatternId);
+        Some(req)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UiaFollowOutcome {
+    pub caret: Option<ScreenRect>,
+    pub element_bounds: Option<ScreenRect>,
+    pub is_password: bool,
+}
+
+pub(super) unsafe fn probe_uia_caret_follow(
+    uia: &IUIAutomation,
+    follow_cache_req: &IUIAutomationCacheRequest,
+    win32_class: &str,
+    raw_gui_caret: Option<ScreenRect>,
+) -> UiaFollowOutcome {
+    let mut out = UiaFollowOutcome::default();
+    let Ok(el) = (unsafe { uia.GetFocusedElementBuildCache(follow_cache_req) }) else {
+        return out;
+    };
+
+    out.is_password = unsafe { el.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    if out.is_password {
+        return out;
+    }
+
+    let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
+    let sr = ScreenRect {
+        left: br_raw.left,
+        top: br_raw.top,
+        right: br_raw.right,
+        bottom: br_raw.bottom,
+    };
+    if sr.is_valid() && (br_raw.right - br_raw.left) > 4 && (br_raw.bottom - br_raw.top) > 4 {
+        out.element_bounds = Some(sr);
+    }
+
+    let valid_gui_in_el = raw_gui_caret.filter(|gc| {
+        out.element_bounds
+            .map(|eb| rect_within_bounds(*gc, eb, 16))
+            .unwrap_or(true)
+    });
+
+    if valid_gui_in_el.is_none()
+        && let Ok(tp2) =
+            unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut is_active = BOOL(0);
+        if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) }
+            && is_active.as_bool()
+        {
+            out.caret = unsafe { extract_range_rect(&range, out.element_bounds) };
+        }
+    }
+
+    if valid_gui_in_el.is_none()
+        && out.caret.is_none()
+        && let Ok(tp) =
+            unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        && let Ok(sel) = unsafe { tp.GetSelection() }
+        && let Ok(len) = unsafe { sel.Length() }
+        && len > 0
+        && let Ok(range) = unsafe { sel.GetElement(len - 1) }
+    {
+        unsafe {
+            let _ = range.MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                &range,
+                TextPatternRangeEndpoint_End,
+            );
+            out.caret = extract_range_rect(&range, out.element_bounds);
+        }
+    }
+
+    if valid_gui_in_el.is_none()
+        && out.caret.is_none()
+        && win32_class.starts_with("HwndWrapper[")
+    {
+        out.caret = unsafe { find_wpf_caret(uia, &el) };
+    }
+
+    out
+}
+
 pub(super) struct UiaProbeInput<'a> {
     pub focus_hwnd: HWND,
     pub win32_class: &'a str,
