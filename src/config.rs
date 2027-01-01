@@ -90,12 +90,6 @@ impl BadgeTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropMaterial {
-    #[serde(
-        alias = "auto_system",
-        alias = "mica",
-        alias = "mica_alt",
-        alias = "acrylic"
-    )]
     System,
     Solid,
 }
@@ -129,6 +123,76 @@ impl BadgeAnchor {
             Self::TopRight => "右上方",
             Self::BottomLeft => "左下方",
             Self::TopLeft => "左上方",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImeDetectionMode {
+    /// 智能识别：优先命中启用的自定义覆盖规则 -> TSF 内置输入法特征表 -> 自适应差分学习
+    #[default]
+    Auto,
+    /// 纯自定义模式：按顺序匹配自定义规则，未命中回退到默认状态（规则为空时自动回退智能识别）
+    Custom,
+}
+
+impl ImeDetectionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "智能识别 + 规则覆盖",
+            Self::Custom => "纯自定义规则",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImeRuleTarget {
+    Cn,
+    #[default]
+    En,
+}
+
+impl ImeRuleTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cn => "中文 (中)",
+            Self::En => "英文 (a)",
+        }
+    }
+
+    pub fn short_glyph(self) -> &'static str {
+        match self {
+            Self::Cn => "中",
+            Self::En => "a",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImeCustomRule {
+    pub enabled: bool,
+    /// Optional IME filter: empty matches all Chinese IMEs; otherwise matches TSF CLSID,
+    /// Profile GUID, display name, or DLL basename (case-insensitive substring).
+    pub ime_filter: String,
+    /// OpenStatus (`IMC_GETOPENSTATUS`) matcher: "", "odd", "even", "1", "1/3", "&1", etc.
+    pub open_rule: String,
+    /// ConversionMode (`IMC_GETCONVERSIONMODE`) matcher: "", "odd", "even", "0", "1/1025", "&1", etc.
+    pub conv_rule: String,
+    /// Target input status when matched.
+    pub target: ImeRuleTarget,
+}
+
+impl Default for ImeCustomRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ime_filter: String::new(),
+            open_rule: String::new(),
+            conv_rule: String::new(),
+            target: ImeRuleTarget::Cn,
         }
     }
 }
@@ -176,6 +240,11 @@ pub struct AppConfig {
 
     pub anticheat_processes: Vec<String>,
     pub blacklist_processes: Vec<String>,
+
+    // IME Detection (TSF + Built-in Profiles + Custom Rule Overrides)
+    pub ime_detection_mode: ImeDetectionMode,
+    pub ime_custom_base_state: ImeRuleTarget,
+    pub ime_custom_rules: Vec<ImeCustomRule>,
 }
 
 impl Default for AppConfig {
@@ -220,6 +289,10 @@ impl Default for AppConfig {
 
             anticheat_processes: default_anticheat_processes(),
             blacklist_processes: default_game_blacklist(),
+
+            ime_detection_mode: ImeDetectionMode::Auto,
+            ime_custom_base_state: ImeRuleTarget::En,
+            ime_custom_rules: Vec::new(),
         }
     }
 }
@@ -261,7 +334,7 @@ pub fn default_anticheat_processes() -> Vec<String> {
         "equ8_helper.exe",
         // Game-loaded session kernel drivers (.sys, loaded when game starts & unloaded on exit;
         // boot-persistent 24/7 drivers like vgk.sys are intentionally excluded so desktop use isn't blocked)
-        "hoyokprotect.sys",
+        // "hoyokprotect.sys", // HoYoKProtect.sys 注册服务名为 HoYoProtect，Win11 24H2+ 封锁了非管理员驱动枚举
         "mhyprot2.sys",
         "mhyprot3.sys",
         "bedaisy.sys",
@@ -375,6 +448,11 @@ impl AppConfig {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        for rule in &mut self.ime_custom_rules {
+            rule.ime_filter = rule.ime_filter.trim().to_string();
+            rule.open_rule = rule.open_rule.trim().to_string();
+            rule.conv_rule = rule.conv_rule.trim().to_string();
+        }
     }
 
     pub fn is_process_blacklisted(&self, process_name: &str) -> bool {
@@ -647,14 +725,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_system_materials_and_removed_keys_parse_cleanly() {
-        for legacy in ["mica", "mica_alt", "acrylic", "auto_system", "system"] {
-            let raw = format!(
-                "backdrop = \"{legacy}\"\ndistinguish_us_keyboard = true\nscale = 1.2\n"
-            );
-            let cfg: AppConfig = toml::from_str(&raw).expect("parse legacy config");
-            assert_eq!(cfg.backdrop, BackdropMaterial::System);
-        }
+    fn backdrop_materials_parse_cleanly() {
+        let sys: AppConfig = toml::from_str("backdrop = \"system\"").expect("parse system");
+        assert_eq!(sys.backdrop, BackdropMaterial::System);
+
         let solid: AppConfig = toml::from_str("backdrop = \"solid\"").expect("parse solid");
         assert_eq!(solid.backdrop, BackdropMaterial::Solid);
     }
@@ -667,14 +741,14 @@ mod tests {
         let t_pause = format_daemon_window_title(false, None);
         assert_eq!(parse_daemon_window_title(&t_pause), DaemonRuntimeState::Paused);
 
-        let t_ac = format_daemon_window_title(true, Some("hoyokprotect.sys"));
+        let t_ac = format_daemon_window_title(true, Some("demo_ac.sys"));
         assert_eq!(
             parse_daemon_window_title(&t_ac),
-            DaemonRuntimeState::AutoPaused("hoyokprotect.sys".to_string())
+            DaemonRuntimeState::AutoPaused("demo_ac.sys".to_string())
         );
 
         // Manual pause takes precedence over AC marker when disabled
-        let t_paused_ac = format_daemon_window_title(false, Some("hoyokprotect.sys"));
+        let t_paused_ac = format_daemon_window_title(false, Some("demo_ac.sys"));
         assert_eq!(
             parse_daemon_window_title(&t_paused_ac),
             DaemonRuntimeState::Paused
@@ -714,10 +788,6 @@ mod tests {
         assert_eq!(win8.corner_radius, 0.0);
         assert!(win8.auto_text_color);
         assert!(win8.inner_border);
-        assert!(
-            win8.anticheat_processes
-                .contains(&"hoyokprotect.sys".to_string())
-        );
 
         mac.aspect_ratio = 9.0;
         mac.corner_radius = -2.0;
@@ -744,4 +814,33 @@ mod tests {
         assert_eq!(h_big, 26);
         assert!(w_big > 26, "expected EN to widen at 24px font, got {w_big}");
     }
+
+    #[test]
+    fn ime_detection_config_and_custom_rules_roundtrip_toml() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ime_detection_mode, ImeDetectionMode::Auto);
+        assert_eq!(cfg.ime_custom_base_state, ImeRuleTarget::En);
+        assert!(cfg.ime_custom_rules.is_empty());
+
+        cfg.ime_detection_mode = ImeDetectionMode::Custom;
+        cfg.ime_custom_base_state = ImeRuleTarget::Cn;
+        cfg.ime_custom_rules.push(ImeCustomRule {
+            enabled: true,
+            ime_filter: "  小狼毫  ".into(),
+            open_rule: " 1/3 ".into(),
+            conv_rule: " odd ".into(),
+            target: ImeRuleTarget::En,
+        });
+        cfg.sanitize();
+        assert_eq!(cfg.ime_custom_rules[0].ime_filter, "小狼毫");
+        assert_eq!(cfg.ime_custom_rules[0].open_rule, "1/3");
+        assert_eq!(cfg.ime_custom_rules[0].conv_rule, "odd");
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize config");
+        assert_eq!(parsed.ime_detection_mode, ImeDetectionMode::Custom);
+        assert_eq!(parsed.ime_custom_base_state, ImeRuleTarget::Cn);
+        assert_eq!(parsed.ime_custom_rules, cfg.ime_custom_rules);
+    }
+
 }

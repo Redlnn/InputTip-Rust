@@ -1,10 +1,11 @@
 use crate::hooks::WM_APP_WIN_FOCUS_EVENT;
-use crate::ime::{
-    FocusTarget, ImeDetector, ProcessNameCache, get_window_class, query_keyboard_layout_hkl,
-    resolve_focus_target,
-};
 use input_tip::config::AppConfig;
 use input_tip::guard;
+use input_tip::ime::{
+    FocusTarget, ImeDetector, ImeRuleConfig, ProcessNameCache, get_window_class,
+    query_keyboard_layout_hkl, resolve_focus_target,
+};
+use input_tip::logger;
 use input_tip::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -55,6 +56,7 @@ pub struct WorkerGuardConfig {
     pub blacklist_processes: Vec<String>,
     pub pause_on_fullscreen: bool,
     pub pause_on_mouse_lock: bool,
+    pub ime_rules: ImeRuleConfig,
 }
 
 impl WorkerGuardConfig {
@@ -63,6 +65,7 @@ impl WorkerGuardConfig {
             blacklist_processes: cfg.blacklist_processes.clone(),
             pause_on_fullscreen: cfg.pause_on_fullscreen,
             pause_on_mouse_lock: cfg.pause_on_mouse_lock,
+            ime_rules: ImeRuleConfig::from_app_config(cfg),
         }
     }
 
@@ -145,6 +148,19 @@ impl Drop for WorkerExitFlag {
     }
 }
 
+/// Ensures `CoUninitialize()` runs AFTER all local COM interfaces (`IUIAutomation`,
+/// `ITfInputProcessorProfileMgr`, etc.) have been released in LIFO drop order.
+struct ComUninitGuard(bool);
+impl Drop for ComUninitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub fn spawn_caret_worker(
     daemon_hwnd: HWND,
     guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
@@ -164,7 +180,7 @@ pub fn spawn_caret_worker(
         .name("input-tip-mta-uia".into())
         .spawn(move || unsafe {
             let _exit_flag = WorkerExitFlag(exited_for_worker);
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com_guard = ComUninitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
 
             let uia_opt: Option<IUIAutomation> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
@@ -236,7 +252,6 @@ pub fn spawn_caret_worker(
                             {
                                 let _ = uia.RemoveAllEventHandlers();
                             }
-                            CoUninitialize();
                             return;
                         }
                         ProbeRequest::SetSuspended(s) => {
@@ -359,7 +374,6 @@ pub fn spawn_caret_worker(
             {
                 let _ = uia.RemoveAllEventHandlers();
             }
-            CoUninitialize();
         })
         .expect("spawn MTA caret worker");
 
@@ -450,7 +464,7 @@ fn check_lightweight_mode_changed(
         return false;
     }
     let fg_class = get_window_class(target.fg_hwnd);
-    if let Ok(g) = guard_cfg.read() {
+    let ime_rules = if let Ok(g) = guard_cfg.read() {
         if g.is_blacklisted(&target.process_name) {
             return false;
         }
@@ -462,7 +476,10 @@ fn check_lightweight_mode_changed(
         {
             return false;
         }
-    }
+        g.ime_rules.clone()
+    } else {
+        ImeRuleConfig::default()
+    };
 
     if hkl_changed {
         return true;
@@ -471,8 +488,10 @@ fn check_lightweight_mode_changed(
     if let Some(tick) = kvm_tick_to_record {
         *last_kvm_checked_tick = tick;
     }
-    let now_status = ime_detector.detect(target.focus_hwnd, true);
-    now_status != prev_status
+    let probe = ime_detector.detect_detailed(target.focus_hwnd, true, &ime_rules);
+    probe
+        .status
+        .is_some_and(|now_status| now_status != prev_status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,62 +529,90 @@ unsafe fn execute_probe(
     }
 
     let fg_class = get_window_class(target.fg_hwnd);
-
-    // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
-    if trigger != TriggerKind::Preview {
-        let bypass_reason = if let Ok(g) = guard_cfg.read() {
-            if g.is_blacklisted(&target.process_name) {
-                Some("blacklist")
-            } else if g.pause_on_fullscreen
-                && guard::is_window_fullscreen(target.fg_hwnd, &fg_class)
-            {
-                Some("fullscreen")
-            } else if g.pause_on_mouse_lock
-                && guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
-            {
-                Some("mouse_lock")
-            } else {
-                None
-            }
+    let (bypass_reason, ime_rules) = if let Ok(g) = guard_cfg.read() {
+        let reason = if trigger == TriggerKind::Preview {
+            None
+        } else if g.is_blacklisted(&target.process_name) {
+            Some("blacklist")
+        } else if g.pause_on_fullscreen && guard::is_window_fullscreen(target.fg_hwnd, &fg_class) {
+            Some("fullscreen")
+        } else if g.pause_on_mouse_lock
+            && guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
+        {
+            Some("mouse_lock")
         } else {
             None
         };
+        (reason, g.ime_rules.clone())
+    } else {
+        (None, ImeRuleConfig::default())
+    };
 
-        if let Some(reason) = bypass_reason {
-            if crate::logger::is_enabled() {
-                crate::logger::log_event(
-                    "guard",
-                    &format!(
-                        "silenced={reason} proc='{}' fg_cls='{}' hwnd=0x{:X}",
-                        target.process_name,
-                        fg_class,
-                        target.fg_hwnd.0 as usize
-                    ),
-                );
-            }
-            return Some(ProbeSnapshot {
-                trigger,
-                fg_hwnd: 0,
-                focus_hwnd: 0,
-                element_hash: 0,
-                element_bounds: None,
-                process_name: target.process_name,
-                is_editable: false,
-                is_password: false,
-                terminal_awaiting_prompt: false,
-                retry_a11y_probe: false,
-                caret_rect: None,
-                status: InputStatus::EnglishLayout,
-            });
+    // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
+    if let Some(reason) = bypass_reason {
+        if logger::is_enabled() {
+            logger::log_event(
+                "guard",
+                &format!(
+                    "silenced={reason} proc='{}' fg_cls='{}' hwnd=0x{:X}",
+                    target.process_name,
+                    fg_class,
+                    target.fg_hwnd.0 as usize
+                ),
+            );
         }
+        return Some(ProbeSnapshot {
+            trigger,
+            fg_hwnd: 0,
+            focus_hwnd: 0,
+            element_hash: 0,
+            element_bounds: None,
+            process_name: target.process_name,
+            is_editable: false,
+            is_password: false,
+            terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
+            caret_rect: None,
+            status: InputStatus::EnglishLayout,
+        });
     }
 
     // CaretFollow only needs the caret geometry; never send cross-process WM_IME_CONTROL during CaretFollow!
     let status = if trigger == TriggerKind::CaretFollow {
         cached_status.unwrap_or(InputStatus::EnglishLayout)
     } else {
-        ime_detector.detect(target.focus_hwnd, force_caps_refresh)
+        let probe = ime_detector.detect_detailed(target.focus_hwnd, force_caps_refresh, &ime_rules);
+        match probe.status {
+            Some(st) => st,
+            None => {
+                // IME query timed out or blocked by UIPI (elevated window):
+                // - On ModeProbe, drop silently so we never flash a bogus English indicator.
+                // - On FocusChanged, emit non-editable so previous window's badge fades out cleanly.
+                // - On Preview, fall back so preview still works.
+                match trigger {
+                    TriggerKind::ModeProbe => return None,
+                    TriggerKind::FocusChanged => {
+                        return Some(ProbeSnapshot {
+                            trigger,
+                            fg_hwnd: 0,
+                            focus_hwnd: 0,
+                            element_hash: 0,
+                            element_bounds: None,
+                            process_name: target.process_name,
+                            is_editable: false,
+                            is_password: false,
+                                            terminal_awaiting_prompt: false,
+                            retry_a11y_probe: false,
+                            caret_rect: None,
+                            status: cached_status.unwrap_or(InputStatus::EnglishLayout),
+                        });
+                    }
+                    _ => cached_status.unwrap_or(InputStatus::EnglishLayout),
+                }
+            }
+        }
     };
+
 
     // Stage 1: Fast Win32 GetGUIThreadInfo system caret
     let raw_gui_caret = extract_gui_caret(&target);
@@ -585,8 +632,8 @@ unsafe fn execute_probe(
         || win32_class.eq_ignore_ascii_case("Scintilla");
     if is_native_single_control_edit && raw_gui_caret.is_some() {
         let is_editable = !win32_readonly;
-        if crate::logger::is_enabled() {
-            crate::logger::log_event(
+        if logger::is_enabled() {
+            logger::log_event(
                 "probe",
                 &format!(
                     "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} fast_gui edit={} pwd={} rect={:?} status={:?}",
@@ -901,8 +948,8 @@ unsafe fn execute_probe(
         if woken_chromium_hwnds.insert(render_hwnd.0 as isize) {
             wake_chromium_accessibility(render_hwnd);
             retry_a11y_probe = true;
-            if crate::logger::is_enabled() {
-                crate::logger::log_event(
+            if logger::is_enabled() {
+                logger::log_event(
                     "chromium_a11y",
                     &format!(
                         "woke proc='{}' render_hwnd=0x{:X}",
@@ -913,7 +960,7 @@ unsafe fn execute_probe(
         }
     }
 
-    if crate::logger::is_enabled() {
+    if logger::is_enabled() {
         let src = if prefer_uia && uia_caret.is_some() {
             "UIA"
         } else if gui_caret.is_some() {
@@ -925,7 +972,7 @@ unsafe fn execute_probe(
         } else {
             "NONE"
         };
-        crate::logger::log_event(
+        logger::log_event(
             "probe",
             &format!(
                 "trig={:?} proc='{}' cls='{}' hwnd=0x{:X} hash=0x{:X} edit={} pwd={} retry={} src={} rect={:?} status={:?}",

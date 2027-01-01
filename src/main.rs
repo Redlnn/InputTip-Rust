@@ -2,8 +2,6 @@
 
 mod caret;
 mod hooks;
-mod ime;
-mod logger;
 mod overlay;
 
 use caret::{
@@ -18,6 +16,7 @@ use input_tip::config::{
     format_daemon_window_title, msg_exit_daemon, msg_preview_badge, msg_reload_config,
 };
 use input_tip::guard::CompiledAnticheatList;
+use input_tip::logger;
 use input_tip::state_machine::{InputStatus, StateAction, TriggerKind, Win8StateMachine};
 use input_tip::tray;
 use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};

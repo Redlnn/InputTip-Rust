@@ -428,52 +428,46 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_backfills_new_guard_defaults() {
-        let old_toml = r#"
+    fn guard_config_defaults_enable_protections() {
+        let partial_toml = r#"
             enabled = true
-            scale = 0.96
             opacity = 0.47
-            blacklist_processes = ["cs2.exe"]
+            blacklist_processes = ["demo_game.exe"]
         "#;
-        let cfg: AppConfig = toml::from_str(old_toml).expect("parse legacy config");
+        let cfg: AppConfig = toml::from_str(partial_toml).expect("parse partial config");
         assert!(cfg.stop_on_anticheat);
         assert!(!cfg.exit_on_anticheat);
         assert!(cfg.pause_on_fullscreen);
         assert!(cfg.pause_on_mouse_lock);
-        assert!(cfg.anticheat_processes.contains(&"sguard64.exe".to_string()));
-        assert!(
-            cfg.anticheat_processes
-                .contains(&"easyanticheat_eos.exe".to_string())
+        assert_eq!(cfg.blacklist_processes, vec!["demo_game.exe".to_string()]);
+        assert_eq!(
+            cfg.anticheat_processes,
+            crate::config::default_anticheat_processes()
         );
-        assert!(cfg.anticheat_processes.contains(&"beservice.exe".to_string()));
-        assert!(cfg.anticheat_processes.contains(&"vgc.exe".to_string()));
-        assert!(
-            cfg.anticheat_processes
-                .contains(&"hoyokprotect.sys".to_string())
-        );
+        assert!(!cfg.anticheat_processes.is_empty());
     }
 
     #[test]
     fn compiled_list_splits_processes_and_drivers_and_handles_missing_drivers_gracefully() {
         let compiled = CompiledAnticheatList::from_list(&[
-            "SGuard64.exe".to_string(),
-            "HoYoKProtect.sys".to_string(),
-            "BEDaisy.sys".to_string(),
-            "vgc.exe".to_string(),
-            "hoyokprotect.sys".to_string(), // duplicate deduped
+            "AlphaGuard.exe".to_string(),
+            "SampleDrv.sys".to_string(),
+            "BetaDrv.sys".to_string(),
+            "demo_ac.exe".to_string(),
+            "sampledrv.sys".to_string(), // duplicate deduped
         ]);
-        assert!(compiled.processes.contains("sguard64.exe"));
-        assert!(compiled.processes.contains("vgc.exe"));
+        assert!(compiled.processes.contains("alphaguard.exe"));
+        assert!(compiled.processes.contains("demo_ac.exe"));
         assert_eq!(compiled.processes.len(), 2);
-        assert!(compiled.drivers.contains("hoyokprotect.sys"));
-        assert!(compiled.drivers.contains("bedaisy.sys"));
+        assert!(compiled.drivers.contains("sampledrv.sys"));
+        assert!(compiled.drivers.contains("betadrv.sys"));
         assert_eq!(compiled.scm_services.len(), 2);
 
         let mut buf = [0u8; 260];
-        let wide: Vec<u16> = "HoYoKProtect.SYS".encode_utf16().collect();
+        let wide: Vec<u16> = "SampleDrv.SYS".encode_utf16().collect();
         assert_eq!(
             utf16_ascii_lower_stack(&wide, &mut buf),
-            Some("hoyokprotect.sys")
+            Some("sampledrv.sys")
         );
 
         let hit = detect_running_anticheat(&["__nonexistent_driver_9981__.sys".to_string()]);

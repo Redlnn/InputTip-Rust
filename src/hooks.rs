@@ -273,10 +273,15 @@ impl RawInputTracker {
             return RawInputAction::None;
         }
 
-        // 1. CapsLock (VK 0x14 or hardware scan code 0x3A) & dedicated East Asian IME mode keys
+        // 1. CapsLock (VK 0x14 or hardware scan code 0x3A) & dedicated East Asian IME mode keys.
+        // Fire on both KeyDown (hardware CapsLock) and KeyUp (IMEs like WeChat/Sogou/Rime that
+        // toggle CN/EN on short-press CapsLock release).
         if vk == 0x14 || make_code == 0x3A {
             if is_up {
-                self.caps_held = false;
+                if self.caps_held {
+                    self.caps_held = false;
+                    return RawInputAction::ModeSwitchTrigger;
+                }
                 return RawInputAction::None;
             }
             if self.caps_held {
@@ -489,5 +494,17 @@ mod tests {
             RawInputAction::None
         );
         assert_eq!(t.process_key_event(0x11, 0x1D, up, 0), RawInputAction::None);
+
+        // CapsLock fires on KeyDown (hardware toggle) AND KeyUp (IME short-press toggle), ignores auto-repeat
+        assert_eq!(
+            t.process_key_event(0x14, 0x3A, 0, 0),
+            RawInputAction::ModeSwitchTrigger
+        );
+        assert_eq!(t.process_key_event(0x14, 0x3A, 0, 0), RawInputAction::None);
+        assert_eq!(
+            t.process_key_event(0x14, 0x3A, up, 0),
+            RawInputAction::ModeSwitchTrigger
+        );
+        assert_eq!(t.process_key_event(0x14, 0x3A, up, 0), RawInputAction::None);
     }
 }
