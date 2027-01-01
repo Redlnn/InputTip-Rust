@@ -12,8 +12,10 @@ use hooks::{
     register_raw_input, unregister_raw_input,
 };
 use input_tip::config::{
-    AppConfig, BadgeTheme, DAEMON_MUTEX_NAME, DAEMON_WINDOW_CLASS, close_settings_window,
-    format_daemon_window_title, msg_exit_daemon, msg_preview_badge, msg_reload_config,
+    AppConfig, BadgeTheme, DAEMON_MUTEX_NAME, DAEMON_WINDOW_CLASS, SingleInstanceLock,
+    acquire_single_instance_mutex, close_settings_window, format_daemon_window_title,
+    init_process_app_user_model_id, msg_exit_daemon, msg_open_settings, msg_preview_badge,
+    msg_reload_config, notify_daemon_open_settings,
 };
 use input_tip::guard::CompiledAnticheatList;
 use input_tip::logger;
@@ -27,20 +29,18 @@ use std::env;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    GetCursorPos, GetMessageW, KillTimer, MSG, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY,
-    WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, KillTimer, MSG, MSGFLT_ALLOW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -59,17 +59,6 @@ fn query_live_cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt).is_ok().then_some((pt.x, pt.y))
-    }
-}
-
-struct HandleGuard(Option<HANDLE>);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-        }
     }
 }
 
@@ -100,6 +89,7 @@ struct DaemonContext {
     msg_reload: u32,
     msg_preview: u32,
     msg_exit: u32,
+    msg_open_settings: u32,
 }
 
 impl DaemonContext {
@@ -277,11 +267,14 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    init_process_app_user_model_id();
 
     let args: Vec<String> = env::args().collect();
     logger::init_if_requested(&args);
     if args.iter().any(|a| a == "--settings") {
-        tray::spawn_settings_subprocess();
+        if !notify_daemon_open_settings() {
+            tray::spawn_settings_subprocess();
+        }
         return;
     }
 
@@ -289,14 +282,20 @@ fn main() {
 }
 
 fn run_daemon() {
-    unsafe {
-        let _mutex_guard = HandleGuard(CreateMutexW(None, false, DAEMON_MUTEX_NAME).ok());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Daemon is already running in tray: conveniently open settings binary instead!
-            tray::spawn_settings_subprocess();
+    let _mutex_guard = match acquire_single_instance_mutex(DAEMON_MUTEX_NAME) {
+        SingleInstanceLock::Acquired(g) => Some(g),
+        SingleInstanceLock::AlreadyRunning => {
+            // Daemon is already running in tray: ask the live daemon to focus/spawn settings
+            // so the settings UI stays parented to the running daemon instead of becoming an orphan.
+            if !notify_daemon_open_settings() {
+                tray::spawn_settings_subprocess();
+            }
             return;
         }
+        SingleInstanceLock::Unavailable => None,
+    };
 
+    unsafe {
         let cfg = AppConfig::load();
         let compiled_anticheat = CompiledAnticheatList::from_list(&cfg.anticheat_processes);
         let initial_ac = if cfg.enabled && cfg.stop_on_anticheat {
@@ -393,7 +392,9 @@ fn run_daemon() {
             msg_reload: msg_reload_config(),
             msg_preview: msg_preview_badge(),
             msg_exit: msg_exit_daemon(),
+            msg_open_settings: msg_open_settings(),
         };
+        let _ = ChangeWindowMessageFilterEx(hwnd, ctx.msg_open_settings, MSGFLT_ALLOW, None);
         ctx.sync_anticheat_timer();
         ctx.update_window_title_if_changed();
 
@@ -458,6 +459,11 @@ unsafe extern "system" fn daemon_wnd_proc(
 
         if msg == ctx.msg_exit {
             ctx.shutdown_all();
+            return Some(LRESULT(0));
+        }
+
+        if msg == ctx.msg_open_settings {
+            tray::spawn_settings_subprocess();
             return Some(LRESULT(0));
         }
 

@@ -4,15 +4,26 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+    WPARAM,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextW, PostMessageW, RegisterWindowMessageW, WM_CLOSE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+pub const APP_USER_MODEL_ID: &str = "Redlnn.InputTip";
+pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.InputTip");
+pub const ARG_FROM_DAEMON: &str = "--from-daemon";
 
 pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("InputTipRsDaemonMsgWnd");
 pub const SETTINGS_WINDOW_TITLE: &str = "InputTip 设置";
@@ -21,6 +32,57 @@ pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsDaemonMutex_v1");
 
 pub const DAEMON_EXE_NAME: &str = "input-tip.exe";
 pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
+
+pub fn init_process_app_user_model_id() {
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID_W);
+    }
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub enum SingleInstanceLock {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Unavailable,
+}
+
+/// Acquires a per-session named Win32 mutex for single-instance enforcement.
+/// Treats both `ERROR_ALREADY_EXISTS` and `ERROR_ACCESS_DENIED` (e.g. an elevated instance
+/// already owns the mutex in the same session) as `AlreadyRunning`.
+pub fn acquire_single_instance_mutex(name: PCWSTR) -> SingleInstanceLock {
+    unsafe {
+        match CreateMutexW(None, false, name) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    SingleInstanceLock::AlreadyRunning
+                } else {
+                    SingleInstanceLock::Acquired(SingleInstanceGuard(handle))
+                }
+            }
+            Err(err) => {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                    || GetLastError() == ERROR_ACCESS_DENIED
+                {
+                    SingleInstanceLock::AlreadyRunning
+                } else {
+                    SingleInstanceLock::Unavailable
+                }
+            }
+        }
+    }
+}
 
 const DAEMON_TITLE_RUNNING: &str = "InputTipRsDaemon";
 const DAEMON_TITLE_PAUSED: &str = "InputTipRsDaemon|PAUSED";
@@ -613,6 +675,11 @@ pub fn msg_exit_daemon() -> u32 {
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_EXIT_V1")) })
 }
 
+pub fn msg_open_settings() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_OPEN_SETTINGS_V1")) })
+}
+
 pub fn notify_daemon_reload() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
@@ -630,6 +697,71 @@ pub fn notify_daemon_exit() {
         {
             let _ = PostMessageW(Some(hwnd), msg_exit_daemon(), WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+pub fn find_settings_window() -> Option<HWND> {
+    let title_wide: Vec<u16> = SETTINGS_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_wide.as_ptr()))
+            && !hwnd.is_invalid()
+        {
+            return Some(hwnd);
+        }
+        None
+    }
+}
+
+pub fn focus_existing_settings_window() -> bool {
+    let Some(hwnd) = find_settings_window() else {
+        return false;
+    };
+    unsafe {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+pub fn focus_existing_settings_window_with_retry() -> bool {
+    for i in 0..10 {
+        if focus_existing_settings_window() {
+            return true;
+        }
+        if i < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    false
+}
+
+/// Asks the already-running daemon to open or focus the settings window so that
+/// `input-tip-settings.exe` is spawned as a direct child of the live daemon
+/// (preserving parent-child process association in Task Manager and avoiding orphans).
+pub fn notify_daemon_open_settings() -> bool {
+    let Some(hwnd) = find_daemon_window() else {
+        return false;
+    };
+    unsafe {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        PostMessageW(Some(hwnd), msg_open_settings(), WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 
@@ -848,4 +980,26 @@ mod tests {
         assert_eq!(parsed.ime_custom_rules, cfg.ime_custom_rules);
     }
 
+    #[test]
+    fn single_instance_mutex_prevents_duplicates_and_releases_on_drop() {
+        let name = w!("Local\\InputTipRsUnitTestSingleInstanceMutex_v1");
+        let first = acquire_single_instance_mutex(name);
+        let guard = match first {
+            SingleInstanceLock::Acquired(g) => g,
+            SingleInstanceLock::AlreadyRunning => panic!("unexpected AlreadyRunning on first lock"),
+            SingleInstanceLock::Unavailable => panic!("unexpected Unavailable on first lock"),
+        };
+
+        assert!(matches!(
+            acquire_single_instance_mutex(name),
+            SingleInstanceLock::AlreadyRunning
+        ));
+
+        drop(guard);
+
+        assert!(matches!(
+            acquire_single_instance_mutex(name),
+            SingleInstanceLock::Acquired(_)
+        ));
+    }
 }

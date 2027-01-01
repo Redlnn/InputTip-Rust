@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, BadgeTheme, settings_exe_path};
+use crate::config::{
+    ARG_FROM_DAEMON, AppConfig, BadgeTheme, focus_existing_settings_window, settings_exe_path,
+};
 use std::mem::size_of;
 use std::process::Command;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -198,8 +200,11 @@ impl Drop for TrayIcon {
 }
 
 pub fn spawn_settings_subprocess() {
+    if focus_existing_settings_window() {
+        return;
+    }
     if let Some(exe) = settings_exe_path() {
-        let _ = Command::new(exe).spawn();
+        let _ = Command::new(exe).arg(ARG_FROM_DAEMON).spawn();
     }
 }
 

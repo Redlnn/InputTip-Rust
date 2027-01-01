@@ -1,11 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use input_tip::config::{
-    AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, DaemonRuntimeState, ImeCustomRule,
-    ImeDetectionMode, ImeRuleTarget, SETTINGS_MUTEX_NAME, SETTINGS_WINDOW_TITLE,
+    APP_USER_MODEL_ID, ARG_FROM_DAEMON, AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme,
+    DaemonRuntimeState, ImeCustomRule, ImeDetectionMode, ImeRuleTarget, SETTINGS_MUTEX_NAME,
+    SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex,
     compute_badge_card_size, default_anticheat_processes, default_game_blacklist,
-    detect_system_dark_mode, notify_daemon_exit, notify_daemon_reload,
-    query_daemon_runtime_state, spawn_daemon_subprocess,
+    detect_system_dark_mode, find_daemon_window, focus_existing_settings_window,
+    focus_existing_settings_window_with_retry, init_process_app_user_model_id, notify_daemon_exit,
+    notify_daemon_open_settings, notify_daemon_reload, query_daemon_runtime_state,
+    spawn_daemon_subprocess,
 };
 use input_tip::ime::{
     BUILTIN_IME_PROFILES, ImeDetector, ImeMatchSource, ImeRuleConfig, ProcessNameCache,
@@ -27,74 +30,67 @@ use nsh_shadcn::{
     theme::{BaseColor, Radius, ThemeColor, ThemeConfig},
 };
 use std::cell::RefCell;
+use std::env;
 use std::time::{Duration, Instant, SystemTime};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, HWND_NOTOPMOST, HWND_TOPMOST, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindow,
+    FindWindowW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos,
 };
 use windows::core::PCWSTR;
 
 /// macOS-style filled CapsLock up-arrow + base bar SVG (matches Direct2D vector glyph in overlay.rs).
 const CAPS_ARROW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5L21 12h-5.2v6h-7.6v-6H3L12 2.5z"/><rect x="8.2" y="19.6" width="7.6" height="2.6" rx="0.6"/></svg>"#;
 
-struct HandleGuard(Option<HANDLE>);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-        }
-    }
-}
-
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    init_process_app_user_model_id();
     run_settings_window();
 }
 
 fn run_settings_window() {
-    unsafe {
-        let _mutex_guard = HandleGuard(CreateMutexW(None, false, SETTINGS_MUTEX_NAME).ok());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let title_wide: Vec<u16> = SETTINGS_WINDOW_TITLE
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            if let Ok(existing) = FindWindowW(PCWSTR::null(), PCWSTR(title_wide.as_ptr()))
-                && !existing.is_invalid()
-            {
-                let _ = ShowWindow(existing, SW_RESTORE);
-                let _ = SetForegroundWindow(existing);
-            }
+    let from_daemon = env::args().any(|a| a == ARG_FROM_DAEMON);
+    if !from_daemon {
+        if focus_existing_settings_window() {
             return;
         }
-
-        let initial_appearance = if detect_system_dark_mode() {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        };
-
-        let _ = run_app(
-            AppSource::Rust(Root::of::<SettingsRoot>()),
-            AppOptions {
-                app_id: "com.inputtip.settings".to_owned(),
-                title: SETTINGS_WINDOW_TITLE.to_owned(),
-                size: (880, 640),
-                appearance: initial_appearance,
-                limits: Limits::standalone(),
-                ..Default::default()
-            },
-        );
+        // If the daemon is already running and the user launched input-tip-settings.exe directly,
+        // delegate launch to the live daemon so Task Manager preserves the parent-child tree.
+        if find_daemon_window().is_some() && notify_daemon_open_settings() {
+            return;
+        }
     }
+
+    let _mutex_guard = match acquire_single_instance_mutex(SETTINGS_MUTEX_NAME) {
+        SingleInstanceLock::Acquired(g) => Some(g),
+        SingleInstanceLock::AlreadyRunning => {
+            let _ = focus_existing_settings_window_with_retry();
+            return;
+        }
+        SingleInstanceLock::Unavailable => None,
+    };
+
+    let initial_appearance = if detect_system_dark_mode() {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    };
+
+    let _ = run_app(
+        AppSource::Rust(Root::of::<SettingsRoot>()),
+        AppOptions {
+            app_id: APP_USER_MODEL_ID.to_owned(),
+            title: SETTINGS_WINDOW_TITLE.to_owned(),
+            size: (880, 640),
+            appearance: initial_appearance,
+            limits: Limits::standalone(),
+            ..Default::default()
+        },
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
