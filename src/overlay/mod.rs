@@ -1,23 +1,24 @@
+mod sdf;
+mod text;
+
 use input_tip::config::{
     AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, compute_badge_card_size,
     detect_system_dark_mode,
 };
 use input_tip::state_machine::{InputStatus, ScreenRect};
+use sdf::{
+    RectF, SurfaceMut, draw_caps_lock_arrow, draw_filled_rrect, draw_soft_shadow,
+    draw_stroked_rrect, relative_luminance,
+};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::time::Instant;
+use text::{TextDrawStyle, create_cpu_text_renderer, draw_badge_text};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN,
-    DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject,
-    IDWritePixelSnapping_Impl, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteTextRenderer,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -36,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, IUnknown, PCWSTR, Ref, implement, s, w};
+use windows::core::{PCWSTR, s, w};
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("InputTipRsOverlayWnd");
 pub const TIMER_ID_ANIM: usize = 0x2001;
@@ -91,446 +92,101 @@ pub(crate) fn set_window_composition_accent(
     unsafe { func(hwnd, &mut data) != 0 }
 }
 
-/// Premultiplied BGRA SrcOver pixel blend directly into a 32-bit top-down DIB.
-#[inline]
-fn blend_over(dst: &mut u32, r: u8, g: u8, b: u8, a: f32) {
-    if a <= 0.0005 {
-        return;
-    }
-    let src_a = a.min(1.0);
-    let sr = (r as f32 / 255.0) * src_a;
-    let sg = (g as f32 / 255.0) * src_a;
-    let sb = (b as f32 / 255.0) * src_a;
-
-    if src_a >= 0.9995 {
-        *dst = (255u32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-        return;
-    }
-
-    let cur = *dst;
-    let da = ((cur >> 24) & 0xFF) as f32 / 255.0;
-    let dr = ((cur >> 16) & 0xFF) as f32 / 255.0;
-    let dg = ((cur >> 8) & 0xFF) as f32 / 255.0;
-    let db = (cur & 0xFF) as f32 / 255.0;
-
-    let inv = 1.0 - src_a;
-    let oa = (src_a + da * inv).clamp(0.0, 1.0);
-    let or = (sr + dr * inv).clamp(0.0, oa);
-    let og = (sg + dg * inv).clamp(0.0, oa);
-    let ob = (sb + db * inv).clamp(0.0, oa);
-
-    *dst = (((oa * 255.0).round() as u32) << 24)
-        | (((or * 255.0).round() as u32) << 16)
-        | (((og * 255.0).round() as u32) << 8)
-        | ((ob * 255.0).round() as u32);
+/// RAII 32-bit top-down premultiplied BGRA DIB surface backed by a GDI memory DC.
+struct DibSurface {
+    dc: HDC,
+    dib: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
 }
 
-/// Signed distance to an axis-aligned rounded rectangle centered at `(cx, cy)` with
-/// half-extents `(hx, hy)` and corner radius `r`. Negative inside, positive outside.
-#[inline]
-fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let r = r.min(hx).min(hy).max(0.0);
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-}
-
-/// Signed distance to a closed triangle `(a, b, c)`. Negative inside, positive outside.
-#[inline]
-fn sd_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
-    let e0 = (b.0 - a.0, b.1 - a.1);
-    let e1 = (c.0 - b.0, c.1 - b.1);
-    let e2 = (a.0 - c.0, a.1 - c.1);
-
-    let v0 = (px - a.0, py - a.1);
-    let v1 = (px - b.0, py - b.1);
-    let v2 = (px - c.0, py - c.1);
-
-    let clamp01 = |t: f32| t.clamp(0.0, 1.0);
-    let dot = |u: (f32, f32), v: (f32, f32)| u.0 * v.0 + u.1 * v.1;
-    let cross = |u: (f32, f32), v: (f32, f32)| u.0 * v.1 - u.1 * v.0;
-
-    let t0 = clamp01(dot(v0, e0) / dot(e0, e0).max(1e-6));
-    let t1 = clamp01(dot(v1, e1) / dot(e1, e1).max(1e-6));
-    let t2 = clamp01(dot(v2, e2) / dot(e2, e2).max(1e-6));
-
-    let pq0 = (v0.0 - e0.0 * t0, v0.1 - e0.1 * t0);
-    let pq1 = (v1.0 - e1.0 * t1, v1.1 - e1.1 * t1);
-    let pq2 = (v2.0 - e2.0 * t2, v2.1 - e2.1 * t2);
-
-    let s = cross(e0, e2).signum();
-    let d0 = (dot(pq0, pq0), s * cross(v0, e0));
-    let d1 = (dot(pq1, pq1), s * cross(v1, e1));
-    let d2 = (dot(pq2, pq2), s * cross(v2, e2));
-
-    let min_d2 = d0.0.min(d1.0).min(d2.0);
-    let min_side = d0.1.min(d1.1).min(d2.1);
-    -min_d2.sqrt() * min_side.signum()
-}
-
-/// Renders an anti-aliased filled rounded rectangle into a top-down premultiplied BGRA surface.
-#[allow(clippy::too_many_arguments)]
-fn draw_filled_rrect(
-    buf: &mut [u32],
-    sw: i32,
-    sh: i32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let cx = (left + right) * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let hx = ((right - left) * 0.5).max(0.0);
-    let hy = ((bottom - top) * 0.5).max(0.0);
-
-    let x0 = (left.floor() as i32 - 1).max(0);
-    let y0 = (top.floor() as i32 - 1).max(0);
-    let x1 = (right.ceil() as i32 + 1).min(sw);
-    let y1 = (bottom.ceil() as i32 + 1).min(sh);
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * sw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let dist = sd_rounded_box(px, py, cx, cy, hx, hy, radius);
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_over(&mut buf[row + x as usize], rgb[0], rgb[1], rgb[2], cov * alpha);
-            }
+impl DibSurface {
+    fn new(label: &str) -> Result<Self, String> {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return Err(format!("CreateCompatibleDC ({label}) failed"));
         }
-    }
-}
-
-/// Renders an anti-aliased inset stroke border of width `stroke` along the inner edge of `(left..right, top..bottom)`.
-#[allow(clippy::too_many_arguments)]
-fn draw_stroked_rrect(
-    buf: &mut [u32],
-    sw: i32,
-    sh: i32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-    stroke: f32,
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let hs = stroke * 0.5;
-    let cx = (left + right) * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let hx = ((right - left) * 0.5 - hs).max(0.0);
-    let hy = ((bottom - top) * 0.5 - hs).max(0.0);
-    let mid_r = if radius <= 0.5 {
-        0.0
-    } else {
-        (radius - hs).max(0.5)
-    };
-
-    let x0 = (left.floor() as i32 - 1).max(0);
-    let y0 = (top.floor() as i32 - 1).max(0);
-    let x1 = (right.ceil() as i32 + 1).min(sw);
-    let y1 = (bottom.ceil() as i32 + 1).min(sh);
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * sw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let d = sd_rounded_box(px, py, cx, cy, hx, hy, mid_r).abs() - hs;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_over(&mut buf[row + x as usize], rgb[0], rgb[1], rgb[2], cov * alpha);
-            }
-        }
-    }
-}
-
-/// Renders a smooth Gaussian-like analytic SDF drop shadow around `(left..right, top..bottom)`.
-#[allow(clippy::too_many_arguments)]
-fn draw_soft_shadow(
-    buf: &mut [u32],
-    sw: i32,
-    sh: i32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-    spread: f32,
-    y_offset: f32,
-    max_alpha: f32,
-    skip_interior: bool,
-) {
-    let cx = (left + right) * 0.5;
-    let cy = (top + bottom) * 0.5 + y_offset;
-    let hx = ((right - left) * 0.5).max(0.0);
-    let hy = ((bottom - top) * 0.5).max(0.0);
-
-    let x0 = ((left - spread).floor() as i32).max(0);
-    let y0 = ((top + y_offset - spread).floor() as i32).max(0);
-    let x1 = ((right + spread).ceil() as i32).min(sw);
-    let y1 = ((bottom + y_offset + spread).ceil() as i32).min(sh);
-
-    let card_x0 = left.round() as i32;
-    let card_y0 = top.round() as i32;
-    let card_x1 = right.round() as i32;
-    let card_y1 = bottom.round() as i32;
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * sw) as usize;
-        let in_card_y = skip_interior && y >= card_y0 && y < card_y1;
-        for x in x0..x1 {
-            if in_card_y && x >= card_x0 && x < card_x1 {
-                continue;
-            }
-            let px = x as f32 + 0.5;
-            let dist = sd_rounded_box(px, py, cx, cy, hx, hy, radius);
-            if dist >= spread {
-                continue;
-            }
-            // Smooth cubic falloff from card edge outward (no visible stepped bands)
-            let t = if dist <= 0.0 {
-                1.0
-            } else {
-                let u = 1.0 - (dist / spread).clamp(0.0, 1.0);
-                u * u * (3.0 - 2.0 * u)
-            };
-            let a = max_alpha * t * t;
-            if a > 0.001 {
-                blend_over(&mut buf[row + x as usize], 0, 0, 0, a);
-            }
-        }
-    }
-}
-
-/// Renders a crisp analytic SDF macOS-style CapsLock up-arrow + base bar.
-#[allow(clippy::too_many_arguments)]
-fn draw_caps_lock_arrow(
-    buf: &mut [u32],
-    sw: i32,
-    sh: i32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    font_size: f32,
-    dpi_scale: f32,
-    fg: [u8; 3],
-) {
-    let cx = (left + right) * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let s = (font_size * 0.96).min((bottom - top) * 0.62);
-    let half_h = s * 0.50;
-    let arrow_top = cy - half_h;
-    let head_base = arrow_top + s * 0.44;
-    let stem_bottom = arrow_top + s * 0.74;
-    let bar_top = arrow_top + s * 0.85;
-    let bar_bottom = arrow_top + s;
-    let head_half_w = s * 0.43;
-    let stem_half_w = s * 0.19;
-
-    let tri_a = (cx, arrow_top);
-    let tri_b = (cx + head_half_w, head_base);
-    let tri_c = (cx - head_half_w, head_base);
-
-    let stem_cy = (head_base - 0.5 + stem_bottom) * 0.5;
-    let stem_hy = ((stem_bottom - (head_base - 0.5)) * 0.5).max(0.5);
-
-    let bar_cy = (bar_top + bar_bottom) * 0.5;
-    let bar_hy = ((bar_bottom - bar_top) * 0.5).max(0.5);
-    let bar_r = (0.35 * dpi_scale).min(bar_hy);
-
-    let x0 = ((cx - head_half_w).floor() as i32 - 2).max(0);
-    let y0 = (arrow_top.floor() as i32 - 2).max(0);
-    let x1 = ((cx + head_half_w).ceil() as i32 + 2).min(sw);
-    let y1 = (bar_bottom.ceil() as i32 + 2).min(sh);
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y * sw) as usize;
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let d_tri = sd_triangle(px, py, tri_a, tri_b, tri_c);
-            let d_stem = sd_rounded_box(px, py, cx, stem_cy, stem_half_w, stem_hy, 0.0);
-            let d_bar = sd_rounded_box(px, py, cx, bar_cy, stem_half_w, bar_hy, bar_r);
-            let d = d_tri.min(d_stem).min(d_bar);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_over(&mut buf[row + x as usize], fg[0], fg[1], fg[2], cov);
-            }
-        }
-    }
-}
-
-struct CpuTextTarget<'a> {
-    buf: &'a mut [u32],
-    sw: i32,
-    sh: i32,
-    fg: [u8; 3],
-    gamma_exp: f32,
-}
-
-#[implement(IDWriteTextRenderer)]
-struct CpuGlyphRenderer {
-    factory: IDWriteFactory,
-}
-
-impl IDWritePixelSnapping_Impl for CpuGlyphRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _ctx: *const c_void) -> windows::core::Result<BOOL> {
-        Ok(BOOL(0))
+        Ok(Self {
+            dc,
+            dib: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+        })
     }
 
-    fn GetCurrentTransform(
-        &self,
-        _ctx: *const c_void,
-        transform: *mut DWRITE_MATRIX,
-    ) -> windows::core::Result<()> {
-        if !transform.is_null() {
+    fn ensure(&mut self, w: i32, h: i32) -> Result<SurfaceMut<'_>, String> {
+        if self.w != w || self.h != h || self.dib.is_invalid() || self.bits.is_null() {
             unsafe {
-                *transform = DWRITE_MATRIX {
-                    m11: 1.0,
-                    m12: 0.0,
-                    m21: 0.0,
-                    m22: 1.0,
-                    dx: 0.0,
-                    dy: 0.0,
+                if !self.dib.is_invalid() {
+                    let _ = SelectObject(self.dc, self.old_obj);
+                    let _ = DeleteObject(self.dib.into());
+                    self.dib = HBITMAP::default();
+                    self.bits = null_mut();
+                }
+
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h, // top-down DIB
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 };
+
+                let mut bits: *mut c_void = null_mut();
+                let dib =
+                    CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        .map_err(|e| e.to_string())?;
+                self.old_obj = SelectObject(self.dc, dib.into());
+                self.dib = dib;
+                self.bits = bits as *mut u32;
+                self.w = w;
+                self.h = h;
             }
         }
-        Ok(())
+        if self.bits.is_null() {
+            return Err("DIB pointer is null".into());
+        }
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, (w as usize) * (h as usize)) };
+        Ok(SurfaceMut { buf, w, h })
     }
 
-    fn GetPixelsPerDip(&self, _ctx: *const c_void) -> windows::core::Result<f32> {
-        Ok(1.0)
+    fn is_ready(&self) -> bool {
+        !self.dib.is_invalid() && self.w > 0 && self.h > 0
+    }
+
+    fn size(&self) -> SIZE {
+        SIZE {
+            cx: self.w,
+            cy: self.h,
+        }
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w as usize) * (self.h as usize)) }
     }
 }
 
-impl IDWriteTextRenderer_Impl for CpuGlyphRenderer_Impl {
-    fn DrawGlyphRun(
-        &self,
-        clientdrawingcontext: *const c_void,
-        baselineoriginx: f32,
-        baselineoriginy: f32,
-        _measuringmode: DWRITE_MEASURING_MODE,
-        glyphrun: *const DWRITE_GLYPH_RUN,
-        _glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
-        _clientdrawingeffect: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
-        if clientdrawingcontext.is_null() || glyphrun.is_null() {
-            return Ok(());
-        }
+impl Drop for DibSurface {
+    fn drop(&mut self) {
         unsafe {
-            let analysis = self.factory.CreateGlyphRunAnalysis(
-                glyphrun,
-                1.0,
-                None,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_MEASURING_MODE_NATURAL,
-                baselineoriginx,
-                baselineoriginy,
-            )?;
-
-            let ct_bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)?;
-            let ct_w = ct_bounds.right - ct_bounds.left;
-            let ct_h = ct_bounds.bottom - ct_bounds.top;
-            let (tex_type, bounds, channels) = if ct_w > 0 && ct_h > 0 {
-                (DWRITE_TEXTURE_CLEARTYPE_3x1, ct_bounds, 3usize)
-            } else {
-                let al_bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?;
-                (DWRITE_TEXTURE_ALIASED_1x1, al_bounds, 1usize)
-            };
-            let bw = bounds.right - bounds.left;
-            let bh = bounds.bottom - bounds.top;
-            if bw <= 0 || bh <= 0 {
-                return Ok(());
+            if !self.dib.is_invalid() {
+                let _ = SelectObject(self.dc, self.old_obj);
+                let _ = DeleteObject(self.dib.into());
             }
-
-            let mut alpha_tex = vec![0u8; (bw as usize) * (bh as usize) * channels];
-            analysis.CreateAlphaTexture(tex_type, &bounds, &mut alpha_tex)?;
-
-            let target = &mut *(clientdrawingcontext as *mut CpuTextTarget<'_>);
-            for ty in 0..bh {
-                let dst_y = bounds.top + ty;
-                if dst_y < 0 || dst_y >= target.sh {
-                    continue;
-                }
-                let dst_row = (dst_y * target.sw) as usize;
-                let src_row = (ty as usize) * (bw as usize) * channels;
-                for tx in 0..bw {
-                    let dst_x = bounds.left + tx;
-                    if dst_x < 0 || dst_x >= target.sw {
-                        continue;
-                    }
-                    let idx = src_row + (tx as usize) * channels;
-                    let raw = if channels == 3 {
-                        let r_cov = alpha_tex[idx] as u32;
-                        let g_cov = alpha_tex[idx + 1] as u32;
-                        let b_cov = alpha_tex[idx + 2] as u32;
-                        if (r_cov | g_cov | b_cov) == 0 {
-                            continue;
-                        }
-                        (r_cov + g_cov + b_cov) as f32 / (3.0 * 255.0)
-                    } else {
-                        let a_cov = alpha_tex[idx];
-                        if a_cov == 0 {
-                            continue;
-                        }
-                        a_cov as f32 / 255.0
-                    };
-                    let cov = raw.powf(target.gamma_exp);
-                    blend_over(
-                        &mut target.buf[dst_row + dst_x as usize],
-                        target.fg[0],
-                        target.fg[1],
-                        target.fg[2],
-                        cov,
-                    );
-                }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
             }
         }
-        Ok(())
-    }
-
-    fn DrawUnderline(
-        &self,
-        _ctx: *const c_void,
-        _x: f32,
-        _y: f32,
-        _underline: *const DWRITE_UNDERLINE,
-        _effect: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn DrawStrikethrough(
-        &self,
-        _ctx: *const c_void,
-        _x: f32,
-        _y: f32,
-        _strikethrough: *const DWRITE_STRIKETHROUGH,
-        _effect: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn DrawInlineObject(
-        &self,
-        _ctx: *const c_void,
-        _x: f32,
-        _y: f32,
-        _inline: Ref<IDWriteInlineObject>,
-        _sideways: BOOL,
-        _rtl: BOOL,
-        _effect: Ref<IUnknown>,
-    ) -> windows::core::Result<()> {
-        Ok(())
     }
 }
 
@@ -572,22 +228,11 @@ pub struct BadgeOverlay {
     dwrite_factory: IDWriteFactory,
     text_renderer: IDWriteTextRenderer,
 
-    mem_dc: HDC,
-    dib: HBITMAP,
-    old_obj: HGDIOBJ,
-    surf_bits: *mut u32,
-    surf_w: i32,
-    surf_h: i32,
-
+    main_surface: DibSurface,
     // Companion drop-shadow layered surface used ONLY for sharp (non-rounded) system-material
     // badges (Win8 preset), because Win11 DWMWCP_DONOTROUND drops DWM's elevation shadow on
     // borderless WS_POPUP windows and CS_DROPSHADOW is ignored on WS_EX_LAYERED windows.
-    shadow_dc: HDC,
-    shadow_dib: HBITMAP,
-    shadow_old_obj: HGDIOBJ,
-    shadow_bits: *mut u32,
-    shadow_surf_w: i32,
-    shadow_surf_h: i32,
+    shadow_surface: DibSurface,
     ext_shadow_pad: i32,
     ext_shadow_active: bool,
 
@@ -595,6 +240,7 @@ pub struct BadgeOverlay {
     card_w: i32,
     card_h: i32,
     cached_key: Option<RenderKey>,
+    cached_dark_mode: Option<bool>,
     applied_backdrop: Option<(BackdropMaterial, bool, bool)>,
     system_material_active: bool,
     dwm_native_border: bool,
@@ -669,28 +315,20 @@ impl BadgeOverlay {
                 }
             };
 
-            let init_cpu_gfx = || -> Result<(IDWriteFactory, IDWriteTextRenderer, HDC, HDC), String> {
+            let init_cpu_gfx =
+                || -> Result<(IDWriteFactory, IDWriteTextRenderer, DibSurface, DibSurface), String>
+            {
                 // Pure-CPU DirectWrite only (ZERO d2d1.dll / d3d11.dll / dxgi.dll / GPU driver!)
                 let dwrite_factory: IDWriteFactory =
                     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
-                let text_renderer: IDWriteTextRenderer = CpuGlyphRenderer {
-                    factory: dwrite_factory.clone(),
-                }
-                .into();
-
-                let mem_dc = CreateCompatibleDC(None);
-                if mem_dc.is_invalid() {
-                    return Err("CreateCompatibleDC failed".into());
-                }
-                let shadow_dc = CreateCompatibleDC(None);
-                if shadow_dc.is_invalid() {
-                    let _ = DeleteDC(mem_dc);
-                    return Err("CreateCompatibleDC (shadow) failed".into());
-                }
-                Ok((dwrite_factory, text_renderer, mem_dc, shadow_dc))
+                let text_renderer = create_cpu_text_renderer(&dwrite_factory);
+                let main_surface = DibSurface::new("main")?;
+                let shadow_surface = DibSurface::new("shadow")?;
+                Ok((dwrite_factory, text_renderer, main_surface, shadow_surface))
             };
 
-            let (dwrite_factory, text_renderer, mem_dc, shadow_dc) = match init_cpu_gfx() {
+            let (dwrite_factory, text_renderer, main_surface, shadow_surface) = match init_cpu_gfx()
+            {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = DestroyWindow(shadow_hwnd);
@@ -704,24 +342,15 @@ impl BadgeOverlay {
                 shadow_hwnd,
                 dwrite_factory,
                 text_renderer,
-                mem_dc,
-                dib: HBITMAP::default(),
-                old_obj: HGDIOBJ::default(),
-                surf_bits: null_mut(),
-                surf_w: 0,
-                surf_h: 0,
-                shadow_dc,
-                shadow_dib: HBITMAP::default(),
-                shadow_old_obj: HGDIOBJ::default(),
-                shadow_bits: null_mut(),
-                shadow_surf_w: 0,
-                shadow_surf_h: 0,
+                main_surface,
+                shadow_surface,
                 ext_shadow_pad: 0,
                 ext_shadow_active: false,
                 shadow_pad: 8,
                 card_w: 32,
                 card_h: 32,
                 cached_key: None,
+                cached_dark_mode: None,
                 applied_backdrop: None,
                 system_material_active: false,
                 dwm_native_border: false,
@@ -738,87 +367,16 @@ impl BadgeOverlay {
         }
     }
 
-    fn ensure_surface(&mut self, w: i32, h: i32) -> Result<(), String> {
-        if self.surf_w == w
-            && self.surf_h == h
-            && !self.dib.is_invalid()
-            && !self.surf_bits.is_null()
-        {
-            return Ok(());
-        }
-        unsafe {
-            if !self.dib.is_invalid() {
-                let _ = SelectObject(self.mem_dc, self.old_obj);
-                let _ = DeleteObject(self.dib.into());
-                self.dib = HBITMAP::default();
-                self.surf_bits = null_mut();
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|e| e.to_string())?;
-            self.old_obj = SelectObject(self.mem_dc, dib.into());
-            self.dib = dib;
-            self.surf_bits = bits as *mut u32;
-            self.surf_w = w;
-            self.surf_h = h;
-            Ok(())
-        }
+    /// Invalidates cached Windows light/dark theme detection so the next popup re-reads the
+    /// registry (called on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`, and power resume).
+    pub fn invalidate_theme_cache(&mut self) {
+        self.cached_dark_mode = None;
     }
 
-    fn ensure_shadow_surface(&mut self, w: i32, h: i32) -> Result<(), String> {
-        if self.shadow_surf_w == w
-            && self.shadow_surf_h == h
-            && !self.shadow_dib.is_invalid()
-            && !self.shadow_bits.is_null()
-        {
-            return Ok(());
-        }
-        unsafe {
-            if !self.shadow_dib.is_invalid() {
-                let _ = SelectObject(self.shadow_dc, self.shadow_old_obj);
-                let _ = DeleteObject(self.shadow_dib.into());
-                self.shadow_dib = HBITMAP::default();
-                self.shadow_bits = null_mut();
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits: *mut c_void = null_mut();
-            let dib =
-                CreateDIBSection(Some(self.shadow_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                    .map_err(|e| e.to_string())?;
-            self.shadow_old_obj = SelectObject(self.shadow_dc, dib.into());
-            self.shadow_dib = dib;
-            self.shadow_bits = bits as *mut u32;
-            self.shadow_surf_w = w;
-            self.shadow_surf_h = h;
-            Ok(())
-        }
+    fn system_dark_mode(&mut self) -> bool {
+        *self
+            .cached_dark_mode
+            .get_or_insert_with(detect_system_dark_mode)
     }
 
     /// Renders a soft outer-only SDF drop shadow for sharp (non-rounded) system-material badges
@@ -833,29 +391,19 @@ impl BadgeOverlay {
         let pad = (10.0 * dpi_scale).ceil() as i32;
         let sw = card_w + pad * 2;
         let sh = card_h + pad * 2;
-        self.ensure_shadow_surface(sw, sh)?;
+        let mut surf = self.shadow_surface.ensure(sw, sh)?;
         self.ext_shadow_pad = pad;
+        surf.buf.fill(0);
 
-        if self.shadow_bits.is_null() {
-            return Err("shadow DIB pointer is null".into());
-        }
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(self.shadow_bits, (sw as usize) * (sh as usize))
-        };
-        buf.fill(0);
-
-        let left = pad as f32;
-        let top = pad as f32;
-        let right = (pad + card_w) as f32;
-        let bottom = (pad + card_h) as f32;
+        let card = RectF::new(
+            pad as f32,
+            pad as f32,
+            (pad + card_w) as f32,
+            (pad + card_h) as f32,
+        );
         draw_soft_shadow(
-            buf,
-            sw,
-            sh,
-            left,
-            top,
-            right,
-            bottom,
+            &mut surf,
+            card,
             0.0,
             7.5 * dpi_scale,
             2.2 * dpi_scale,
@@ -984,218 +532,142 @@ impl BadgeOverlay {
 
         let surf_w = card_w + pad_px * 2;
         let surf_h = card_h + pad_px * 2;
-        self.ensure_surface(surf_w, surf_h)?;
         self.shadow_pad = pad_px;
         self.card_w = card_w;
         self.card_h = card_h;
 
-        if self.surf_bits.is_null() {
-            return Err("surface DIB pointer is null".into());
-        }
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(self.surf_bits, (surf_w as usize) * (surf_h as usize))
-        };
-        buf.fill(0);
+        {
+            let mut surf = self.main_surface.ensure(surf_w, surf_h)?;
+            surf.buf.fill(0);
 
-        let left = pad_px as f32;
-        let top = pad_px as f32;
-        let right = (pad_px + card_w) as f32;
-        let bottom = (pad_px + card_h) as f32;
+            let card = RectF::new(
+                pad_px as f32,
+                pad_px as f32,
+                (pad_px + card_w) as f32,
+                (pad_px + card_h) as f32,
+            );
 
-        if key.system_material_active {
-            // Unified System Material: DWM renders Mica/Acrylic backdrop; overlay optional tint
-            let tint_alpha = (key.tint_milli as f32 / 1000.0).clamp(0.0, 0.85);
-            if tint_alpha > 0.002 {
-                draw_filled_rrect(
-                    buf, surf_w, surf_h, left, top, right, bottom, 0.0, key.bg, tint_alpha,
-                );
-            }
+            if key.system_material_active {
+                // Unified System Material: DWM renders Mica/Acrylic backdrop; overlay optional tint
+                let tint_alpha = (key.tint_milli as f32 / 1000.0).clamp(0.0, 0.85);
+                if tint_alpha > 0.002 {
+                    draw_filled_rrect(&mut surf, card, 0.0, key.bg, tint_alpha);
+                }
 
-            // Win11 omits its native border & shadow when DWMWCP_DONOTROUND (sharp corners)
-            // is requested on a borderless WS_POPUP, so draw a crisp 1px outer rim for sharp
-            // system-material badges (Win8 preset) as well as Win10 fallbacks.
-            if !key.dwm_native_border || corner_ratio <= 0.05 {
-                let (rim_rgb, rim_a) = if key.is_dark {
-                    ([255, 255, 255], 0.18)
-                } else {
-                    ([0, 0, 0], 0.16)
-                };
-                let stroke = (1.0 * dpi_scale).max(1.0);
-                draw_stroked_rrect(
-                    buf, surf_w, surf_h, left, top, right, bottom, 0.0, stroke, rim_rgb, rim_a,
-                );
-            }
-        } else {
-            let max_radius = (card_w.min(card_h) as f32) * 0.5;
-            let radius = (card_h as f32 * 0.5 * corner_ratio).min(max_radius);
-            let is_macos = key.theme == BadgeTheme::MacOsPill;
-
-            if radius <= 0.5 {
-                // Sharp solid card shadow + fill + contrast rim
-                let sh_off = (1.5 * box_factor).max(1.0);
-                draw_filled_rrect(
-                    buf,
-                    surf_w,
-                    surf_h,
-                    left + sh_off,
-                    top + sh_off,
-                    right + sh_off,
-                    bottom + sh_off,
-                    0.0,
-                    [0, 0, 0],
-                    0.22,
-                );
-                draw_filled_rrect(
-                    buf, surf_w, surf_h, left, top, right, bottom, 0.0, key.bg, 1.0,
-                );
-
-                let lum = 0.299 * (key.bg[0] as f32 / 255.0)
-                    + 0.587 * (key.bg[1] as f32 / 255.0)
-                    + 0.114 * (key.bg[2] as f32 / 255.0);
-                let (rim_rgb, rim_a) = if lum > 0.72 {
-                    ([0, 0, 0], 0.35)
-                } else {
-                    ([255, 255, 255], 0.28)
-                };
-                let stroke = (1.1 * box_factor).max(1.0);
-                draw_stroked_rrect(
-                    buf, surf_w, surf_h, left, top, right, bottom, 0.0, stroke, rim_rgb, rim_a,
-                );
-            } else {
-                // Smooth analytic SDF elevation shadow + rounded card + subtle glass rim
-                let spread = (if is_macos { 5.2 } else { 6.0 }) * box_factor;
-                let y_off = (if is_macos { 2.2 } else { 1.8 }) * box_factor;
-                let max_a = if is_macos { 0.28 } else { 0.32 };
-                draw_soft_shadow(
-                    buf, surf_w, surf_h, left, top, right, bottom, radius, spread, y_off, max_a,
-                    false,
-                );
-                draw_filled_rrect(
-                    buf, surf_w, surf_h, left, top, right, bottom, radius, key.bg, 1.0,
-                );
-                let rim_alpha = if is_macos { 0.10 } else { 0.22 };
-                let stroke = (1.0 * box_factor).max(1.0);
-                draw_stroked_rrect(
-                    buf,
-                    surf_w,
-                    surf_h,
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    radius,
-                    stroke,
-                    [255, 255, 255],
-                    rim_alpha,
-                );
-            }
-        }
-
-        // Optional classic Win8-style inner inset border (works on both System & Solid)
-        if key.inner_border {
-            let inset = (2.5 * dpi_scale).round().max(2.0);
-            let stroke = (1.0 * dpi_scale).max(1.0);
-            let i_left = left + inset;
-            let i_top = top + inset;
-            let i_right = right - inset;
-            let i_bottom = bottom - inset;
-            if i_right > i_left + 2.0 && i_bottom > i_top + 2.0 {
-                let (inner_rgb, inner_a) = if key.system_material_active {
-                    if key.is_dark {
-                        ([255, 255, 255], 0.28)
+                // Win11 omits its native border & shadow when DWMWCP_DONOTROUND (sharp corners)
+                // is requested on a borderless WS_POPUP, so draw a crisp 1px outer rim for sharp
+                // system-material badges (Win8 preset) as well as Win10 fallbacks.
+                if !key.dwm_native_border || corner_ratio <= 0.05 {
+                    let (rim_rgb, rim_a) = if key.is_dark {
+                        ([255, 255, 255], 0.18)
                     } else {
-                        ([0, 0, 0], 0.24)
-                    }
+                        ([0, 0, 0], 0.16)
+                    };
+                    let stroke = (1.0 * dpi_scale).max(1.0);
+                    draw_stroked_rrect(&mut surf, card, 0.0, stroke, rim_rgb, rim_a);
+                }
+            } else {
+                let max_radius = (card_w.min(card_h) as f32) * 0.5;
+                let radius = (card_h as f32 * 0.5 * corner_ratio).min(max_radius);
+                let is_macos = key.theme == BadgeTheme::MacOsPill;
+
+                if radius <= 0.5 {
+                    // Sharp solid card shadow + fill + contrast rim
+                    let sh_off = (1.5 * box_factor).max(1.0);
+                    draw_filled_rrect(
+                        &mut surf,
+                        card.offset(sh_off, sh_off),
+                        0.0,
+                        [0, 0, 0],
+                        0.22,
+                    );
+                    draw_filled_rrect(&mut surf, card, 0.0, key.bg, 1.0);
+
+                    let (rim_rgb, rim_a) = if relative_luminance(key.bg) > 0.72 {
+                        ([0, 0, 0], 0.35)
+                    } else {
+                        ([255, 255, 255], 0.28)
+                    };
+                    let stroke = (1.1 * box_factor).max(1.0);
+                    draw_stroked_rrect(&mut surf, card, 0.0, stroke, rim_rgb, rim_a);
                 } else {
-                    let lum = 0.299 * (key.bg[0] as f32 / 255.0)
-                        + 0.587 * (key.bg[1] as f32 / 255.0)
-                        + 0.114 * (key.bg[2] as f32 / 255.0);
-                    if lum > 0.72 {
+                    // Smooth analytic SDF elevation shadow + rounded card + subtle glass rim
+                    let spread = (if is_macos { 5.2 } else { 6.0 }) * box_factor;
+                    let y_off = (if is_macos { 2.2 } else { 1.8 }) * box_factor;
+                    let max_a = if is_macos { 0.28 } else { 0.32 };
+                    draw_soft_shadow(&mut surf, card, radius, spread, y_off, max_a, false);
+                    draw_filled_rrect(&mut surf, card, radius, key.bg, 1.0);
+                    let rim_alpha = if is_macos { 0.10 } else { 0.22 };
+                    let stroke = (1.0 * box_factor).max(1.0);
+                    draw_stroked_rrect(
+                        &mut surf,
+                        card,
+                        radius,
+                        stroke,
+                        [255, 255, 255],
+                        rim_alpha,
+                    );
+                }
+            }
+
+            // Optional classic Win8-style inner inset border (works on both System & Solid)
+            if key.inner_border {
+                let inset = (2.5 * dpi_scale).round().max(2.0);
+                let stroke = (1.0 * dpi_scale).max(1.0);
+                if let Some(inner_rect) = card.inset(inset) {
+                    let (inner_rgb, inner_a) = if key.system_material_active {
+                        if key.is_dark {
+                            ([255, 255, 255], 0.28)
+                        } else {
+                            ([0, 0, 0], 0.24)
+                        }
+                    } else if relative_luminance(key.bg) > 0.72 {
                         ([0, 0, 0], 0.30)
                     } else {
                         ([255, 255, 255], 0.36)
-                    }
-                };
+                    };
 
-                let inner_r = if key.system_material_active {
-                    if corner_ratio > 0.05 {
-                        // Match Win11 DWMWCP_ROUNDSMALL (~4px logical outer radius) concentrically
-                        (4.0 * dpi_scale - inset).max(1.0)
+                    let inner_r = if key.system_material_active {
+                        if corner_ratio > 0.05 {
+                            // Match Win11 DWMWCP_ROUNDSMALL (~4px logical outer radius) concentrically
+                            (4.0 * dpi_scale - inset).max(1.0)
+                        } else {
+                            0.0
+                        }
                     } else {
-                        0.0
-                    }
-                } else {
-                    let max_r = (card_w.min(card_h) as f32) * 0.5;
-                    let outer_r = (card_h as f32 * 0.5 * corner_ratio).min(max_r);
-                    if outer_r <= 0.5 {
-                        0.0
-                    } else {
-                        (outer_r - inset).max(1.0)
-                    }
-                };
+                        let max_r = (card_w.min(card_h) as f32) * 0.5;
+                        let outer_r = (card_h as f32 * 0.5 * corner_ratio).min(max_r);
+                        if outer_r <= 0.5 {
+                            0.0
+                        } else {
+                            (outer_r - inset).max(1.0)
+                        }
+                    };
 
-                draw_stroked_rrect(
-                    buf, surf_w, surf_h, i_left, i_top, i_right, i_bottom, inner_r, stroke,
-                    inner_rgb, inner_a,
-                );
+                    draw_stroked_rrect(
+                        &mut surf, inner_rect, inner_r, stroke, inner_rgb, inner_a,
+                    );
+                }
             }
-        }
 
-        // Foreground glyph: crisp analytic SDF CapsLock arrow OR pure-CPU DirectWrite text
-        if key.is_caps_arrow {
-            draw_caps_lock_arrow(
-                buf, surf_w, surf_h, left, top, right, bottom, font_size, dpi_scale, key.fg,
-            );
-        } else {
-            let weight = match key.theme {
-                BadgeTheme::Win8Classic | BadgeTheme::MacOsPill => DWRITE_FONT_WEIGHT_BOLD,
-                BadgeTheme::FluentCapsule => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            };
-            let wide_text: Vec<u16> = key.text.encode_utf16().collect();
-            let optical_y = -0.5 * dpi_scale;
-            let fg_lum = 0.299 * (key.fg[0] as f32 / 255.0)
-                + 0.587 * (key.fg[1] as f32 / 255.0)
-                + 0.114 * (key.fg[2] as f32 / 255.0);
-            let gamma_exp = if fg_lum > 0.5 { 0.84 } else { 0.88 };
-
-            let mut target = CpuTextTarget {
-                buf,
-                sw: surf_w,
-                sh: surf_h,
-                fg: key.fg,
-                gamma_exp,
-            };
-
-            unsafe {
-                let text_format = self
-                    .dwrite_factory
-                    .CreateTextFormat(
-                        w!("Microsoft YaHei UI"),
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size,
-                        w!("zh-CN"),
-                    )
-                    .map_err(|e| e.to_string())?;
-                let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = text_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-                let layout = self
-                    .dwrite_factory
-                    .CreateTextLayout(&wide_text, &text_format, card_w as f32, card_h as f32)
-                    .map_err(|e| e.to_string())?;
-
-                layout
-                    .Draw(
-                        Some(&mut target as *mut CpuTextTarget<'_> as *const c_void),
-                        &self.text_renderer,
-                        left,
-                        top + optical_y,
-                    )
-                    .map_err(|e| e.to_string())?;
+            // Foreground glyph: crisp analytic SDF CapsLock arrow OR pure-CPU DirectWrite text
+            if key.is_caps_arrow {
+                draw_caps_lock_arrow(&mut surf, card, font_size, dpi_scale, key.fg);
+            } else {
+                let text_style = TextDrawStyle {
+                    text: key.text,
+                    theme: key.theme,
+                    font_size,
+                    dpi_scale,
+                    fg: key.fg,
+                };
+                draw_badge_text(
+                    &self.dwrite_factory,
+                    &self.text_renderer,
+                    &mut surf,
+                    card,
+                    &text_style,
+                )?;
             }
         }
 
@@ -1233,7 +705,11 @@ impl BadgeOverlay {
                 ..Default::default()
             };
             let bounds = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                if full_monitor {
+                let caret_outside_work = caret.left < mi.rcWork.left
+                    || caret.right > mi.rcWork.right
+                    || caret.top < mi.rcWork.top
+                    || caret.bottom > mi.rcWork.bottom;
+                if full_monitor || caret_outside_work {
                     mi.rcMonitor
                 } else {
                     mi.rcWork
@@ -1293,7 +769,7 @@ impl BadgeOverlay {
         full_monitor_clamp: bool,
     ) {
         let (dpi, work_rect) = Self::query_monitor_dpi_and_bounds(caret, full_monitor_clamp);
-        let is_dark = detect_system_dark_mode();
+        let is_dark = self.system_dark_mode();
         self.sync_dwm_backdrop(cfg.backdrop, cfg.corner_radius > 0.05, is_dark);
 
         let effective_fg =
@@ -1505,7 +981,7 @@ impl BadgeOverlay {
     }
 
     fn commit_layered_frame(&mut self, alpha: f32, y_offset: i32, ensure_topmost: bool) {
-        if self.dib.is_invalid() || self.surf_w <= 0 || self.surf_h <= 0 {
+        if !self.main_surface.is_ready() {
             return;
         }
         let byte_alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1513,10 +989,7 @@ impl BadgeOverlay {
             x: self.target_x,
             y: self.target_y + y_offset,
         };
-        let size = SIZE {
-            cx: self.surf_w,
-            cy: self.surf_h,
-        };
+        let size = self.main_surface.size();
         let src_pt = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -1524,10 +997,7 @@ impl BadgeOverlay {
             SourceConstantAlpha: byte_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let need_show_shadow = self.ext_shadow_active
-            && !self.shadow_dib.is_invalid()
-            && self.shadow_surf_w > 0
-            && self.shadow_surf_h > 0;
+        let need_show_shadow = self.ext_shadow_active && self.shadow_surface.is_ready();
 
         unsafe {
             if need_show_shadow {
@@ -1535,16 +1005,13 @@ impl BadgeOverlay {
                     x: self.target_x - self.ext_shadow_pad,
                     y: self.target_y + y_offset - self.ext_shadow_pad,
                 };
-                let sh_size = SIZE {
-                    cx: self.shadow_surf_w,
-                    cy: self.shadow_surf_h,
-                };
+                let sh_size = self.shadow_surface.size();
                 let _ = UpdateLayeredWindow(
                     self.shadow_hwnd,
                     None,
                     Some(&sh_dst),
                     Some(&sh_size),
-                    Some(self.shadow_dc),
+                    Some(self.shadow_surface.dc),
                     Some(&src_pt),
                     COLORREF(0),
                     Some(&blend),
@@ -1557,7 +1024,7 @@ impl BadgeOverlay {
                 None,
                 Some(&dst_pt),
                 Some(&size),
-                Some(self.mem_dc),
+                Some(self.main_surface.dc),
                 Some(&src_pt),
                 COLORREF(0),
                 Some(&blend),
@@ -1603,20 +1070,6 @@ impl Drop for BadgeOverlay {
                 let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
                 let _ = DestroyWindow(self.shadow_hwnd);
             }
-            if !self.dib.is_invalid() {
-                let _ = SelectObject(self.mem_dc, self.old_obj);
-                let _ = DeleteObject(self.dib.into());
-            }
-            if !self.mem_dc.is_invalid() {
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.shadow_dib.is_invalid() {
-                let _ = SelectObject(self.shadow_dc, self.shadow_old_obj);
-                let _ = DeleteObject(self.shadow_dib.into());
-            }
-            if !self.shadow_dc.is_invalid() {
-                let _ = DeleteDC(self.shadow_dc);
-            }
         }
     }
 }
@@ -1624,6 +1077,16 @@ impl Drop for BadgeOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_cache_populates_and_invalidates_cleanly() {
+        let mut overlay = BadgeOverlay::new().expect("BadgeOverlay::new");
+        assert!(overlay.cached_dark_mode.is_none());
+        let first = overlay.system_dark_mode();
+        assert_eq!(overlay.cached_dark_mode, Some(first));
+        overlay.invalidate_theme_cache();
+        assert!(overlay.cached_dark_mode.is_none());
+    }
 
     #[test]
     fn cpu_sdf_and_directwrite_render_win8_shadow_caps_arrow_and_cjk_text() {
@@ -1652,15 +1115,14 @@ mod tests {
             .expect("render Win8 sharp system material + CapsLock arrow");
         assert!(overlay.ext_shadow_active);
         assert!(overlay.ext_shadow_pad >= 8);
-        assert!(!overlay.shadow_bits.is_null());
-        assert!(!overlay.surf_bits.is_null());
+        assert!(overlay.shadow_surface.is_ready());
+        assert!(overlay.main_surface.is_ready());
 
-        let sw = overlay.shadow_surf_w as usize;
-        let sh = overlay.shadow_surf_h as usize;
+        let sw = overlay.shadow_surface.w as usize;
         let pad = overlay.ext_shadow_pad as usize;
         let cw = overlay.card_w as usize;
         let ch = overlay.card_h as usize;
-        let sbuf = unsafe { std::slice::from_raw_parts(overlay.shadow_bits, sw * sh) };
+        let sbuf = overlay.shadow_surface.as_slice();
 
         // Interior behind Mica card must remain 100% transparent (0x00000000)
         for y in pad..(pad + ch) {
@@ -1674,12 +1136,7 @@ mod tests {
         assert_ne!(sbuf[below_y * sw + mid_x], 0);
 
         // CapsLock SDF arrow center pixel must be drawn
-        let main_buf = unsafe {
-            std::slice::from_raw_parts(
-                overlay.surf_bits,
-                (overlay.surf_w as usize) * (overlay.surf_h as usize),
-            )
-        };
+        let main_buf = overlay.main_surface.as_slice();
         assert_ne!(main_buf[(ch / 2) * cw + (cw / 2)], 0);
 
         // 2. macOS solid rounded pill with CJK DirectWrite glyph ("中")
@@ -1712,9 +1169,7 @@ mod tests {
         );
 
         // Verify white text pixels actually blended inside the blue macOS pill
-        let mw = overlay.surf_w as usize;
-        let mh = overlay.surf_h as usize;
-        let mbuf = unsafe { std::slice::from_raw_parts(overlay.surf_bits, mw * mh) };
+        let mbuf = overlay.main_surface.as_slice();
         let bright_text_pixels = mbuf
             .iter()
             .filter(|&&p| {

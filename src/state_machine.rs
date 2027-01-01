@@ -246,9 +246,13 @@ impl Win8StateMachine {
             };
         }
 
-        // Fullscreen window with `pause_on_fullscreen == false` AND `fallback_to_mouse == true`:
-        // Always anchor & track at the live mouse pointer instead of relying on caret geometry.
-        if snap.is_fullscreen && cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
+        // Fullscreen window with `pause_on_fullscreen == false` AND `fallback_to_mouse == true`
+        // AND a visible (non-touch-suppressed) mouse pointer: always anchor & track at the live
+        // mouse pointer instead of relying on caret geometry. When `cursor_pos` is `None` (e.g.
+        // Windows suppressed the cursor for touch/pen), pause mouse fallback and fall through to
+        // real caret detection if available.
+        if snap.is_fullscreen && cfg.fallback_to_mouse && cursor_pos.is_some() && snap.focus_hwnd != 0
+        {
             if cfg.ignore_password && snap.is_password {
                 let was_showing = self.is_active_editable();
                 self.active_editable = true;
@@ -508,7 +512,8 @@ impl Win8StateMachine {
             }
         }
 
-        if focus_entered && resolved_caret.is_none() && !cfg.fallback_to_mouse && was_showing {
+        let has_mouse_fallback = cfg.fallback_to_mouse && cursor_pos.is_some();
+        if focus_entered && resolved_caret.is_none() && !has_mouse_fallback && was_showing {
             return StateAction::FadeOutNormal;
         }
 
@@ -922,7 +927,7 @@ mod tests {
         ));
 
         // Switching IME mode inside fullscreen pops at updated mouse coordinates
-        let mut fs_mode = fs_snap;
+        let mut fs_mode = fs_snap.clone();
         fs_mode.trigger = TriggerKind::ModeProbe;
         fs_mode.status = InputStatus::ChineseAscii;
         match sm.on_snapshot_at(fs_mode, &cfg, None, Some((1200, 800)), t0 + Duration::from_secs(1)) {
@@ -934,6 +939,64 @@ mod tests {
             } => assert_eq!(rect, mouse_anchor_rect(1200, 800)),
             other => panic!("expected fullscreen mode-switch mouse ShowBadge, got {other:?}"),
         }
+
+        // When touch suppresses the mouse cursor (`cursor_pos == None`), fullscreen mouse fallback
+        // pauses automatically (fades out previously shown fullscreen mouse badge) instead of
+        // popping at an invisible cursor.
+        let mut fs_touch = fs_snap;
+        fs_touch.trigger = TriggerKind::ModeProbe;
+        fs_touch.status = InputStatus::ChineseNative;
+        assert!(matches!(
+            sm.on_snapshot_at(fs_touch, &cfg, None, None, t0 + Duration::from_secs(2)),
+            StateAction::FadeOutNormal
+        ));
+    }
+
+    #[test]
+    fn touch_suppressed_cursor_pauses_mouse_fallback_but_keeps_real_caret_working() {
+        let cfg = AppConfig {
+            fallback_to_mouse: true,
+            ..AppConfig::default()
+        };
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+
+        // 1. Editable control with NO caret + cursor suppressed by touch (`cursor_pos == None`):
+        //    mouse fallback is automatically paused.
+        let mut no_caret = editable_snap(501, 1, InputStatus::ChineseNative);
+        no_caret.caret_rect = None;
+        assert!(matches!(
+            sm.on_snapshot_at(no_caret, &cfg, None, None, t0),
+            StateAction::None
+        ));
+
+        // 2. Editable control WITH a real caret + cursor suppressed by touch (`cursor_pos == None`):
+        //    still shows normally at the text caret!
+        let with_caret = editable_snap(502, 2, InputStatus::ChineseNative);
+        assert!(matches!(
+            sm.on_snapshot_at(with_caret, &cfg, None, None, t0 + Duration::from_secs(1)),
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                anchor_mode: BadgeAnchorMode::Caret,
+                ..
+            }
+        ));
+
+        // 3. Moving from a shown real-caret control into a caret-less control while touch still
+        //    suppresses the mouse cursor (`cursor_pos == None`) must fade out the old badge
+        //    instead of leaving it stuck at the previous control!
+        let mut next_no_caret = editable_snap(503, 3, InputStatus::ChineseNative);
+        next_no_caret.caret_rect = None;
+        assert!(matches!(
+            sm.on_snapshot_at(
+                next_no_caret,
+                &cfg,
+                None,
+                None,
+                t0 + Duration::from_secs(2)
+            ),
+            StateAction::FadeOutNormal
+        ));
     }
 
     #[test]

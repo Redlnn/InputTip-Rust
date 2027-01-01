@@ -18,8 +18,8 @@ use windows::Win32::System::Services::{
 };
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GUITHREADINFO, GWL_STYLE, GetClientRect, GetClipCursor,
-    GetCursorInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsZoomed,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GUITHREADINFO, GWL_STYLE, GetClientRect,
+    GetClipCursor, GetCursorInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsZoomed,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
@@ -265,16 +265,52 @@ fn detect_running_driver_via_psapi(driver_set: &HashSet<String>) -> Option<Strin
     }
 }
 
+/// Returns `true` when Windows Shell host processes own the active window (Taskbar,
+/// Start Menu, Windows Search, Action Center). These borderless XAML `CoreWindow` hosts
+/// must never be mistaken for fullscreen games/videos.
+pub fn is_windows_shell_ui_process(process_name: &str) -> bool {
+    matches!(
+        process_name,
+        "explorer.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+    )
+}
+
+/// Returns `true` when Windows is suppressing the mouse cursor because the user is
+/// currently interacting via touch or pen (`CURSOR_SUPPRESSED`, 0x00000002).
+pub fn is_cursor_suppressed_by_touch() -> bool {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SUPPRESSED.0) != 0
+    }
+}
+
+/// Returns `true` only when the cursor was explicitly hidden by software (e.g. `ShowCursor(FALSE)`
+/// in a 3D/FPS game), and NOT when Windows merely suppressed it for touch/pen input.
+#[inline]
+pub(crate) fn is_cursor_programmatically_hidden(cursor_flags: u32) -> bool {
+    (cursor_flags & (CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0)) == 0
+}
+
 /// Detects exclusive Direct3D fullscreen, borderless fullscreen games, F11 fullscreen browsers,
-/// and fullscreen video players, while NOT false-triggering on normal maximized desktop apps.
-pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str) -> bool {
+/// and fullscreen video players, while NOT false-triggering on normal maximized desktop apps
+/// or Windows Shell flyouts (Start Menu, Taskbar Search, Action Center).
+pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str, process_name: &str) -> bool {
     if fg_hwnd.is_invalid() || fg_hwnd.0.is_null() {
         return false;
     }
     if matches!(
         fg_class,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
+    ) || is_windows_shell_ui_process(process_name)
+    {
         return false;
     }
 
@@ -348,7 +384,7 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
             ..Default::default()
         };
         if GetCursorInfo(&mut ci).is_ok() {
-            let cursor_hidden = (ci.flags.0 & CURSOR_SHOWING.0) == 0;
+            let cursor_hidden = is_cursor_programmatically_hidden(ci.flags.0);
             if cursor_hidden {
                 if !gti.hwndCapture.is_invalid() && !gti.hwndCapture.0.is_null() {
                     return true;
@@ -472,5 +508,23 @@ mod tests {
 
         let hit = detect_running_anticheat(&["__nonexistent_driver_9981__.sys".to_string()]);
         assert!(hit.is_none());
+    }
+
+    #[test]
+    fn touch_suppressed_cursor_is_not_treated_as_game_hidden_and_shell_hosts_exempt_from_fullscreen()
+    {
+        assert!(is_cursor_programmatically_hidden(0));
+        assert!(!is_cursor_programmatically_hidden(CURSOR_SHOWING.0));
+        assert!(!is_cursor_programmatically_hidden(CURSOR_SUPPRESSED.0));
+        assert!(!is_cursor_programmatically_hidden(
+            CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0
+        ));
+
+        assert!(is_windows_shell_ui_process("searchhost.exe"));
+        assert!(is_windows_shell_ui_process("startmenuexperiencehost.exe"));
+        assert!(is_windows_shell_ui_process("searchapp.exe"));
+        assert!(is_windows_shell_ui_process("explorer.exe"));
+        assert!(!is_windows_shell_ui_process("cs2.exe"));
+        assert!(!is_windows_shell_ui_process("applicationframehost.exe"));
     }
 }

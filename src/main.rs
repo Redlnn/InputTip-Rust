@@ -17,7 +17,7 @@ use input_tip::config::{
     init_process_app_user_model_id, msg_exit_daemon, msg_open_settings, msg_preview_badge,
     msg_reload_config, notify_daemon_open_settings,
 };
-use input_tip::guard::CompiledAnticheatList;
+use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::logger;
 use input_tip::state_machine::{
     BadgeAnchorMode, InputStatus, StateAction, TriggerKind, Win8StateMachine, mouse_anchor_rect,
@@ -39,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, KillTimer, MSG, MSGFLT_ALLOW,
     PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -55,11 +55,18 @@ const TIMER_ID_CARET_FOLLOW: usize = 0x3008;
 const TIMER_ID_A11Y_RETRY: usize = 0x3009;
 const TIMER_ID_MOUSE_FOLLOW: usize = 0x300A;
 
-fn query_live_cursor_pos() -> Option<(i32, i32)> {
+fn query_raw_cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt).is_ok().then_some((pt.x, pt.y))
     }
+}
+
+fn query_live_cursor_pos() -> Option<(i32, i32)> {
+    if guard::is_cursor_suppressed_by_touch() {
+        return None;
+    }
+    query_raw_cursor_pos()
 }
 
 struct DaemonContext {
@@ -97,9 +104,16 @@ impl DaemonContext {
         self.cfg.enabled && self.anticheat_stopped_by.is_none()
     }
 
-    fn kill_probe_timers(&mut self) {
+    fn stop_mouse_follow(&mut self) {
         self.mouse_follow_active = false;
         self.last_follow_cursor = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW);
+        }
+    }
+
+    fn kill_probe_timers(&mut self) {
+        self.stop_mouse_follow();
         unsafe {
             for tid in [
                 TIMER_ID_FOCUS_DEBOUNCE,
@@ -109,7 +123,6 @@ impl DaemonContext {
                 TIMER_ID_MOUSE_CHECK,
                 TIMER_ID_CARET_FOLLOW,
                 TIMER_ID_A11Y_RETRY,
-                TIMER_ID_MOUSE_FOLLOW,
             ] {
                 let _ = KillTimer(Some(self.hwnd), tid);
             }
@@ -394,7 +407,15 @@ fn run_daemon() {
             msg_exit: msg_exit_daemon(),
             msg_open_settings: msg_open_settings(),
         };
-        let _ = ChangeWindowMessageFilterEx(hwnd, ctx.msg_open_settings, MSGFLT_ALLOW, None);
+        // Allow all settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1)
+        for ipc_msg in [
+            ctx.msg_reload,
+            ctx.msg_preview,
+            ctx.msg_exit,
+            ctx.msg_open_settings,
+        ] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, ipc_msg, MSGFLT_ALLOW, None);
+        }
         ctx.sync_anticheat_timer();
         ctx.update_window_title_if_changed();
 
@@ -579,15 +600,17 @@ unsafe extern "system" fn daemon_wnd_proc(
                             let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
                         }
                     },
-                    TIMER_ID_MOUSE_FOLLOW => unsafe {
+                    TIMER_ID_MOUSE_FOLLOW => {
                         if !ctx.is_monitoring_active()
                             || !ctx.mouse_follow_active
                             || ctx.overlay.is_hidden()
                         {
-                            ctx.mouse_follow_active = false;
-                            ctx.last_follow_cursor = None;
-                            let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_FOLLOW);
-                        } else if let Some((mx, my)) = query_live_cursor_pos()
+                            ctx.stop_mouse_follow();
+                        } else if guard::is_cursor_suppressed_by_touch() {
+                            // Touch/pen hid the mouse pointer: pause mouse-anchored badge cleanly.
+                            ctx.stop_mouse_follow();
+                            ctx.overlay.fade_out_fast(ctx.hwnd);
+                        } else if let Some((mx, my)) = query_raw_cursor_pos()
                             && ctx.last_follow_cursor != Some((mx, my))
                         {
                             ctx.last_follow_cursor = Some((mx, my));
@@ -597,7 +620,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                                 ctx.mouse_follow_full_monitor,
                             );
                         }
-                    },
+                    }
                     TIMER_ID_FOCUS_DEBOUNCE => unsafe {
                         let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_FOCUS_DEBOUNCE);
                         if ctx.is_monitoring_active() {
@@ -679,9 +702,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                             unsafe {
                                 match anchor_mode {
                                     BadgeAnchorMode::Caret => {
-                                        ctx.mouse_follow_active = false;
-                                        ctx.last_follow_cursor = None;
-                                        let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_FOLLOW);
+                                        ctx.stop_mouse_follow();
                                         let _ = SetTimer(
                                             Some(ctx.hwnd),
                                             TIMER_ID_CARET_FOLLOW,
@@ -724,11 +745,9 @@ unsafe extern "system" fn daemon_wnd_proc(
                         }
                         StateAction::HideImmediate => {
                             ctx.overlay.hide_immediate(ctx.hwnd);
-                            ctx.mouse_follow_active = false;
-                            ctx.last_follow_cursor = None;
+                            ctx.stop_mouse_follow();
                             unsafe {
                                 let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_CARET_FOLLOW);
-                                let _ = KillTimer(Some(ctx.hwnd), TIMER_ID_MOUSE_FOLLOW);
                             }
                         }
                         StateAction::None => {}
@@ -785,6 +804,41 @@ unsafe extern "system" fn daemon_wnd_proc(
                         ctx.shutdown_all();
                     }
                     _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_DISPLAYCHANGE => {
+                // Monitor layout or DPI scaling changed: hide stale badge & clear cached coordinates.
+                ctx.kill_probe_timers();
+                ctx.state_machine.reset();
+                ctx.overlay.hide_immediate(ctx.hwnd);
+                ctx.overlay.invalidate_theme_cache();
+                Some(LRESULT(0))
+            }
+            WM_SETTINGCHANGE => {
+                ctx.overlay.invalidate_theme_cache();
+                Some(LRESULT(0))
+            }
+            WM_POWERBROADCAST => {
+                // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012):
+                // Clear stale timers, reset input state, and refresh focus after waking from sleep.
+                if matches!(wparam.0, 0x0007 | 0x0012) {
+                    ctx.kill_probe_timers();
+                    ctx.raw_tracker.reset();
+                    ctx.caps_dirty.store(true, Ordering::Release);
+                    ctx.state_machine.reset();
+                    ctx.overlay.hide_immediate(ctx.hwnd);
+                    ctx.overlay.invalidate_theme_cache();
+                    let _ = ctx.sync_runtime_hooks_and_anticheat(true);
+                    if ctx.is_monitoring_active() {
+                        let _ = ctx.worker.req_tx.send(ProbeRequest::FocusChanged);
+                    }
+                }
+                Some(LRESULT(1))
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    ctx.shutdown_all();
                 }
                 Some(LRESULT(0))
             }
