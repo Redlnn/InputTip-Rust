@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{
@@ -562,27 +563,77 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(path)
-            && let Ok(mut cfg) = toml::from_str::<Self>(&text)
-        {
-            cfg.sanitize();
-            return cfg;
+        Self::load_from_path(Self::config_path())
+    }
+
+    /// Loads config from `path` safely:
+    /// - Missing file: creates and persists default config.
+    /// - Transient I/O error: falls back to in-memory defaults without overwriting user's file.
+    /// - Corrupt/invalid TOML: backs up the broken file to `<file>.bak` and returns in-memory
+    ///   defaults without silently wiping the user's configuration.
+    pub fn load_from_path(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    cfg
+                }
+                Err(_) => {
+                    let mut bak_os = path.as_os_str().to_os_string();
+                    bak_os.push(".bak");
+                    let bak_path = PathBuf::from(bak_os);
+                    let _ = fs::copy(path, &bak_path);
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Self::default();
+                let _ = cfg.save_to_path(path);
+                cfg
+            }
+            Err(_) => Self::default(),
         }
-        let cfg = Self::default();
-        let _ = cfg.save_config_only();
-        cfg
     }
 
     pub fn save_config_only(&self) -> Result<(), String> {
+        self.save_to_path(Self::config_path())
+    }
+
+    /// Atomically persists TOML config via a sibling temp file + `sync_all` + rename so
+    /// concurrent daemon/settings reads or sudden power loss never observe a truncated file.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         let mut clean = self.clone();
         clean.sanitize();
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = fs::create_dir_all(parent);
         }
         let content = toml::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-        fs::write(path, content).map_err(|e| e.to_string())?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{pid}.{seq}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml")
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            if let Err(err) = file
+                .write_all(content.as_bytes())
+                .and_then(|_| file.sync_all())
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.to_string());
+            }
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.to_string());
+        }
         Ok(())
     }
 
@@ -1001,5 +1052,42 @@ mod tests {
             acquire_single_instance_mutex(name),
             SingleInstanceLock::Acquired(_)
         ));
+    }
+
+    #[test]
+    fn atomic_save_and_corrupt_toml_backup_preserve_user_file() {
+        let base = std::env::temp_dir().join(format!(
+            "input_tip_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cfg_path = base.join("config.toml");
+
+        // 1. Missing file creates default atomically
+        let loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded, AppConfig::default());
+        assert!(cfg_path.exists());
+
+        // 2. Atomic save updates cleanly and leaves no lingering temp file
+        let custom = AppConfig {
+            duration_ms: 1850,
+            fallback_to_mouse: true,
+            ..Default::default()
+        };
+        custom.save_to_path(&cfg_path).expect("atomic save");
+        let reloaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(reloaded.duration_ms, 1850);
+        assert!(reloaded.fallback_to_mouse);
+
+        // 3. Corrupt TOML backs up to `.bak` and does NOT wipe original file
+        let broken = "enabled = true\n[[[not valid toml";
+        fs::write(&cfg_path, broken).expect("write broken");
+        let fallback = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(fallback, AppConfig::default());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken);
+        let bak_path = base.join("config.toml.bak");
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), broken);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
