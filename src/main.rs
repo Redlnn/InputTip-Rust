@@ -18,6 +18,7 @@ use input_tip::config::{
     msg_reload_config, notify_daemon_open_settings,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
+use input_tip::ime::query_keyboard_layout_hkl;
 use input_tip::logger;
 use input_tip::state_machine::{
     BadgeAnchorMode, InputStatus, StateAction, TriggerKind, Win8StateMachine, mouse_anchor_rect,
@@ -94,8 +95,10 @@ struct DaemonContext {
     caps_dirty: Arc<AtomicBool>,
     anticheat_stopped_by: Option<String>,
     last_ac_scan: Instant,
-    anticheat_timer_on: bool,
+    anticheat_timer_ms: u32,
     kvm_timer_on: bool,
+    last_observed_focus_hkl: Option<(isize, usize)>,
+    last_kvm_precheck_tick: u32,
     last_window_title: String,
     state_machine: Win8StateMachine,
     overlay: BadgeOverlay,
@@ -146,18 +149,30 @@ impl DaemonContext {
     }
 
     fn sync_anticheat_timer(&mut self) {
-        let want = self.cfg.enabled && self.cfg.stop_on_anticheat && !self.compiled_anticheat.is_empty();
-        if want == self.anticheat_timer_on {
+        let want_ms =
+            if self.cfg.enabled && self.cfg.stop_on_anticheat && !self.compiled_anticheat.is_empty()
+            {
+                // Foreground switches already trigger immediate scans while monitoring is active;
+                // use a slower 6s fallback when active and 2.5s while auto-paused (hooks unloaded).
+                if self.anticheat_stopped_by.is_some() {
+                    2500
+                } else {
+                    6000
+                }
+            } else {
+                0
+            };
+        if want_ms == self.anticheat_timer_ms {
             return;
         }
         unsafe {
-            if want {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_ANTICHEAT_CHECK, 2500, None);
+            if want_ms > 0 {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_ANTICHEAT_CHECK, want_ms, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANTICHEAT_CHECK);
             }
         }
-        self.anticheat_timer_on = want;
+        self.anticheat_timer_ms = want_ms;
     }
 
     fn sync_kvm_timer(&mut self) {
@@ -200,9 +215,9 @@ impl DaemonContext {
         }
         self.kill_probe_timers();
         unsafe {
-            if self.anticheat_timer_on {
+            if self.anticheat_timer_ms > 0 {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANTICHEAT_CHECK);
-                self.anticheat_timer_on = false;
+                self.anticheat_timer_ms = 0;
             }
             if self.kvm_timer_on {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_KVM_MODE_SYNC);
@@ -407,8 +422,10 @@ fn run_daemon() {
             caps_dirty,
             anticheat_stopped_by: initial_ac,
             last_ac_scan: Instant::now(),
-            anticheat_timer_on: false,
+            anticheat_timer_ms: 0,
             kvm_timer_on: false,
+            last_observed_focus_hkl: None,
+            last_kvm_precheck_tick: 0,
             last_window_title: String::new(),
             state_machine: Win8StateMachine::new(),
             overlay,
@@ -600,7 +617,47 @@ unsafe extern "system" fn daemon_wnd_proc(
                             && ctx.cfg.show_on_mode_change
                             && ctx.state_machine.is_active_editable()
                         {
-                            let _ = ctx.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                            // Pre-filter on the daemon thread with pure read-only kernel queries so
+                            // the MTA worker thread stays 100% asleep on idle 500ms ticks.
+                            let hkl_changed = if let Some((prev_hwnd_raw, prev_hkl)) =
+                                ctx.last_observed_focus_hkl
+                            {
+                                let cur_hkl = query_keyboard_layout_hkl(HWND(
+                                    prev_hwnd_raw as *mut std::ffi::c_void,
+                                ));
+                                cur_hkl != 0 && cur_hkl != prev_hkl
+                            } else {
+                                false
+                            };
+                            let kvm_settled = if !hkl_changed {
+                                let now_tick = unsafe { GetTickCount() };
+                                let key_tick = ctx.last_key_activity_tick.load(Ordering::Relaxed);
+                                if key_tick != 0 && now_tick.wrapping_sub(key_tick) < 1000 {
+                                    false
+                                } else if let Some(lii_tick) = query_last_input_tick() {
+                                    let raw_tick =
+                                        ctx.last_raw_input_tick.load(Ordering::Relaxed);
+                                    let synth_ahead_ms = lii_tick.wrapping_sub(raw_tick) as i32;
+                                    let idle_ms = now_tick.wrapping_sub(lii_tick);
+                                    if synth_ahead_ms > 80
+                                        && lii_tick != ctx.last_kvm_precheck_tick
+                                        && idle_ms >= 200
+                                    {
+                                        ctx.last_kvm_precheck_tick = lii_tick;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+
+                            if hkl_changed || kvm_settled {
+                                let _ = ctx.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                            }
                         } else {
                             ctx.sync_kvm_timer();
                         }
@@ -701,6 +758,16 @@ unsafe extern "system" fn daemon_wnd_proc(
                         continue;
                     }
                     let trigger = snap.trigger;
+                    if trigger != TriggerKind::CaretFollow {
+                        if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
+                            let hkl = query_keyboard_layout_hkl(HWND(
+                                snap.focus_hwnd as *mut std::ffi::c_void,
+                            ));
+                            ctx.last_observed_focus_hkl = Some((snap.focus_hwnd, hkl));
+                        } else {
+                            ctx.last_observed_focus_hkl = None;
+                        }
+                    }
                     if snap.retry_a11y_probe {
                         unsafe {
                             let _ = SetTimer(Some(ctx.hwnd), TIMER_ID_A11Y_RETRY, 180, None);

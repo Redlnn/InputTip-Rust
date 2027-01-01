@@ -15,7 +15,7 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::time::Instant;
-use text::{TextDrawStyle, create_cpu_text_renderer, draw_badge_text};
+use text::{CachedTextFormat, TextDrawStyle, create_cpu_text_renderer, draw_badge_text};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteTextRenderer,
@@ -224,15 +224,16 @@ enum AnimPhase {
 
 pub struct BadgeOverlay {
     hwnd: HWND,
-    shadow_hwnd: HWND,
+    // Lazily created ONLY for sharp (non-rounded) system-material badges (Win8 preset),
+    // saving a Win32 HWND + GDI DC permanently on Fluent/macOS presets.
+    shadow_hwnd: Option<HWND>,
     dwrite_factory: IDWriteFactory,
     text_renderer: IDWriteTextRenderer,
+    cached_text_format: Option<CachedTextFormat>,
+    alpha_scratch: Vec<u8>,
 
     main_surface: DibSurface,
-    // Companion drop-shadow layered surface used ONLY for sharp (non-rounded) system-material
-    // badges (Win8 preset), because Win11 DWMWCP_DONOTROUND drops DWM's elevation shadow on
-    // borderless WS_POPUP windows and CS_DROPSHADOW is ignored on WS_EX_LAYERED windows.
-    shadow_surface: DibSurface,
+    shadow_surface: Option<DibSurface>,
     ext_shadow_pad: i32,
     ext_shadow_active: bool,
 
@@ -307,31 +308,20 @@ impl BadgeOverlay {
             let _ = RegisterClassW(&wc);
 
             let hwnd = create_overlay_hwnd()?;
-            let shadow_hwnd = match create_overlay_hwnd() {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(e);
-                }
-            };
-
             let init_cpu_gfx =
-                || -> Result<(IDWriteFactory, IDWriteTextRenderer, DibSurface, DibSurface), String>
-            {
-                // Pure-CPU DirectWrite only (ZERO d2d1.dll / d3d11.dll / dxgi.dll / GPU driver!)
-                let dwrite_factory: IDWriteFactory =
-                    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
-                let text_renderer = create_cpu_text_renderer(&dwrite_factory);
-                let main_surface = DibSurface::new("main")?;
-                let shadow_surface = DibSurface::new("shadow")?;
-                Ok((dwrite_factory, text_renderer, main_surface, shadow_surface))
-            };
+                || -> Result<(IDWriteFactory, IDWriteTextRenderer, DibSurface), String> {
+                    // Pure-CPU DirectWrite only (ZERO d2d1.dll / d3d11.dll / dxgi.dll / GPU driver!)
+                    let dwrite_factory: IDWriteFactory =
+                        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                            .map_err(|e| e.to_string())?;
+                    let text_renderer = create_cpu_text_renderer(&dwrite_factory);
+                    let main_surface = DibSurface::new("main")?;
+                    Ok((dwrite_factory, text_renderer, main_surface))
+                };
 
-            let (dwrite_factory, text_renderer, main_surface, shadow_surface) = match init_cpu_gfx()
-            {
+            let (dwrite_factory, text_renderer, main_surface) = match init_cpu_gfx() {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = DestroyWindow(shadow_hwnd);
                     let _ = DestroyWindow(hwnd);
                     return Err(e);
                 }
@@ -339,11 +329,13 @@ impl BadgeOverlay {
 
             Ok(Self {
                 hwnd,
-                shadow_hwnd,
+                shadow_hwnd: None,
                 dwrite_factory,
                 text_renderer,
+                cached_text_format: None,
+                alpha_scratch: Vec::new(),
                 main_surface,
-                shadow_surface,
+                shadow_surface: None,
                 ext_shadow_pad: 0,
                 ext_shadow_active: false,
                 shadow_pad: 8,
@@ -391,7 +383,14 @@ impl BadgeOverlay {
         let pad = (10.0 * dpi_scale).ceil() as i32;
         let sw = card_w + pad * 2;
         let sh = card_h + pad * 2;
-        let mut surf = self.shadow_surface.ensure(sw, sh)?;
+        if self.shadow_hwnd.is_none() {
+            self.shadow_hwnd = Some(create_overlay_hwnd()?);
+        }
+        let shadow_surface = match self.shadow_surface {
+            Some(ref mut s) => s,
+            None => self.shadow_surface.insert(DibSurface::new("shadow")?),
+        };
+        let mut surf = shadow_surface.ensure(sw, sh)?;
         self.ext_shadow_pad = pad;
         surf.buf.fill(0);
 
@@ -664,6 +663,8 @@ impl BadgeOverlay {
                 draw_badge_text(
                     &self.dwrite_factory,
                     &self.text_renderer,
+                    &mut self.cached_text_format,
+                    &mut self.alpha_scratch,
                     &mut surf,
                     card,
                     &text_style,
@@ -677,9 +678,11 @@ impl BadgeOverlay {
             self.render_external_shadow(card_w, card_h, dpi_scale)?;
             self.ext_shadow_active = true;
         } else {
-            if self.shadow_shown {
+            if self.shadow_shown
+                && let Some(sh_hwnd) = self.shadow_hwnd
+            {
                 unsafe {
-                    let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
+                    let _ = ShowWindow(sh_hwnd, SW_HIDE);
                 }
                 self.shadow_shown = false;
             }
@@ -912,8 +915,10 @@ impl BadgeOverlay {
             if self.is_shown {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
-            if self.shadow_shown {
-                let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
+            if self.shadow_shown
+                && let Some(sh_hwnd) = self.shadow_hwnd
+            {
+                let _ = ShowWindow(sh_hwnd, SW_HIDE);
             }
         }
         self.is_shown = false;
@@ -997,21 +1002,26 @@ impl BadgeOverlay {
             SourceConstantAlpha: byte_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let need_show_shadow = self.ext_shadow_active && self.shadow_surface.is_ready();
+        let shadow_pair = if self.ext_shadow_active {
+            self.shadow_hwnd
+                .zip(self.shadow_surface.as_ref().filter(|s| s.is_ready()))
+        } else {
+            None
+        };
 
         unsafe {
-            if need_show_shadow {
+            if let Some((sh_hwnd, sh_surf)) = shadow_pair {
                 let sh_dst = POINT {
                     x: self.target_x - self.ext_shadow_pad,
                     y: self.target_y + y_offset - self.ext_shadow_pad,
                 };
-                let sh_size = self.shadow_surface.size();
+                let sh_size = sh_surf.size();
                 let _ = UpdateLayeredWindow(
-                    self.shadow_hwnd,
+                    sh_hwnd,
                     None,
                     Some(&sh_dst),
                     Some(&sh_size),
-                    Some(self.shadow_surface.dc),
+                    Some(sh_surf.dc),
                     Some(&src_pt),
                     COLORREF(0),
                     Some(&blend),
@@ -1031,7 +1041,7 @@ impl BadgeOverlay {
                 ULW_ALPHA,
             );
 
-            if ensure_topmost || !self.is_shown || (need_show_shadow && !self.shadow_shown) {
+            if ensure_topmost || !self.is_shown || (shadow_pair.is_some() && !self.shadow_shown) {
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
@@ -1042,9 +1052,9 @@ impl BadgeOverlay {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.is_shown = true;
-                if need_show_shadow {
+                if let Some((sh_hwnd, _)) = shadow_pair {
                     let _ = SetWindowPos(
-                        self.shadow_hwnd,
+                        sh_hwnd,
                         Some(self.hwnd),
                         0,
                         0,
@@ -1066,9 +1076,11 @@ impl Drop for BadgeOverlay {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = DestroyWindow(self.hwnd);
             }
-            if !self.shadow_hwnd.is_invalid() {
-                let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
-                let _ = DestroyWindow(self.shadow_hwnd);
+            if let Some(sh_hwnd) = self.shadow_hwnd
+                && !sh_hwnd.is_invalid()
+            {
+                let _ = ShowWindow(sh_hwnd, SW_HIDE);
+                let _ = DestroyWindow(sh_hwnd);
             }
         }
     }
@@ -1115,14 +1127,18 @@ mod tests {
             .expect("render Win8 sharp system material + CapsLock arrow");
         assert!(overlay.ext_shadow_active);
         assert!(overlay.ext_shadow_pad >= 8);
-        assert!(overlay.shadow_surface.is_ready());
+        let sh_surf = overlay
+            .shadow_surface
+            .as_ref()
+            .expect("lazy Win8 shadow surface created");
+        assert!(sh_surf.is_ready());
         assert!(overlay.main_surface.is_ready());
 
-        let sw = overlay.shadow_surface.w as usize;
+        let sw = sh_surf.w as usize;
         let pad = overlay.ext_shadow_pad as usize;
         let cw = overlay.card_w as usize;
         let ch = overlay.card_h as usize;
-        let sbuf = overlay.shadow_surface.as_slice();
+        let sbuf = sh_surf.as_slice();
 
         // Interior behind Mica card must remain 100% transparent (0x00000000)
         for y in pad..(pad + ch) {

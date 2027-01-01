@@ -1,6 +1,7 @@
 use crate::config::{
     ARG_FROM_DAEMON, AppConfig, BadgeTheme, focus_existing_settings_window, settings_exe_path,
 };
+use std::borrow::Cow;
 use std::mem::size_of;
 use std::process::Command;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -58,18 +59,19 @@ impl TrayIcon {
     }
 
     pub fn add_or_update(&mut self, is_add: bool, enabled: bool, anticheat_hit: Option<&str>) {
-        let tip = if !enabled {
-            "InputTip · 光标输入法状态提示 (已暂停)".to_string()
+        let tip: Cow<'static, str> = if !enabled {
+            Cow::Borrowed("InputTip · 光标输入法状态提示 (已暂停)")
         } else if let Some(ac) = anticheat_hit {
-            format!("InputTip · 自动暂停中 ({ac})")
+            Cow::Owned(format!("InputTip · 自动暂停中 ({ac})"))
         } else {
-            "InputTip · 光标输入法状态提示 (运行中)".to_string()
+            Cow::Borrowed("InputTip · 光标输入法状态提示 (运行中)")
         };
 
-        if !is_add && self.last_tip == tip {
+        if !is_add && self.last_tip == tip.as_ref() {
             return;
         }
-        self.last_tip = tip.clone();
+        self.last_tip.clear();
+        self.last_tip.push_str(&tip);
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,

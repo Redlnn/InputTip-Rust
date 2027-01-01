@@ -301,7 +301,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
     let ico_path = out_dir.join("app.ico");
-    fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48, 64])).expect("write app.ico");
+    fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48])).expect("write app.ico");
 
     let base_manifest_path = manifest_dir.join("assets").join("app.manifest");
     let enable_uiaccess = env::var("INPUTTIP_UIACCESS").as_deref() == Ok("1");

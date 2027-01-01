@@ -47,7 +47,7 @@ pub struct WorkerGuardConfig {
     pub pause_on_fullscreen: bool,
     pub pause_on_mouse_lock: bool,
     pub fallback_to_mouse: bool,
-    pub ime_rules: ImeRuleConfig,
+    pub ime_rules: Arc<ImeRuleConfig>,
 }
 
 impl WorkerGuardConfig {
@@ -57,7 +57,7 @@ impl WorkerGuardConfig {
             pause_on_fullscreen: cfg.pause_on_fullscreen,
             pause_on_mouse_lock: cfg.pause_on_mouse_lock,
             fallback_to_mouse: cfg.fallback_to_mouse,
-            ime_rules: ImeRuleConfig::from_app_config(cfg),
+            ime_rules: Arc::new(ImeRuleConfig::from_app_config(cfg)),
         }
     }
 
@@ -202,6 +202,7 @@ pub fn spawn_caret_worker(
 
     let join_handle = thread::Builder::new()
         .name("input-tip-mta-uia".into())
+        .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let _exit_flag = WorkerExitFlag(exited_for_worker);
             let _com_guard = ComUninitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
@@ -462,9 +463,9 @@ fn check_lightweight_mode_changed(
         {
             return false;
         }
-        g.ime_rules.clone()
+        Arc::clone(&g.ime_rules)
     } else {
-        ImeRuleConfig::default()
+        Arc::new(ImeRuleConfig::default())
     };
 
     if hkl_changed {
@@ -511,9 +512,9 @@ fn evaluate_guard_bypass(
     target: &FocusTarget,
     fg_class: &str,
     is_fullscreen: bool,
-) -> (Option<&'static str>, ImeRuleConfig, bool) {
+) -> (Option<&'static str>, Arc<ImeRuleConfig>, bool) {
     let Ok(g) = guard_cfg.read() else {
-        return (None, ImeRuleConfig::default(), false);
+        return (None, Arc::new(ImeRuleConfig::default()), false);
     };
     let reason = if trigger == TriggerKind::Preview {
         None
@@ -532,7 +533,7 @@ fn evaluate_guard_bypass(
     } else {
         None
     };
-    (reason, g.ime_rules.clone(), g.fallback_to_mouse)
+    (reason, Arc::clone(&g.ime_rules), g.fallback_to_mouse)
 }
 
 enum ImeResolution {

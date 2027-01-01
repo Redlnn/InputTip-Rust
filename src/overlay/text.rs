@@ -8,7 +8,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteInlineObject, IDWritePixelSnapping_Impl,
-    IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    IDWriteTextFormat, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{BOOL, IUnknown, Ref, implement, w};
 
@@ -18,6 +18,7 @@ struct CpuTextTarget<'a> {
     sh: i32,
     fg: [u8; 3],
     gamma_exp: f32,
+    alpha_scratch: &'a mut Vec<u8>,
 }
 
 #[implement(IDWriteTextRenderer)]
@@ -95,10 +96,12 @@ impl IDWriteTextRenderer_Impl for CpuGlyphRenderer_Impl {
                 return Ok(());
             }
 
-            let mut alpha_tex = vec![0u8; (bw as usize) * (bh as usize) * channels];
-            analysis.CreateAlphaTexture(tex_type, &bounds, &mut alpha_tex)?;
-
             let target = &mut *(clientdrawingcontext as *mut CpuTextTarget<'_>);
+            let needed = (bw as usize) * (bh as usize) * channels;
+            target.alpha_scratch.resize(needed, 0);
+            let alpha_tex = &mut target.alpha_scratch[..needed];
+            analysis.CreateAlphaTexture(tex_type, &bounds, alpha_tex)?;
+
             for ty in 0..bh {
                 let dst_y = bounds.top + ty;
                 if dst_y < 0 || dst_y >= target.sh {
@@ -192,9 +195,16 @@ pub(super) struct TextDrawStyle<'a> {
     pub(super) fg: [u8; 3],
 }
 
+pub(super) struct CachedTextFormat {
+    key: (i32, u32),
+    format: IDWriteTextFormat,
+}
+
 pub(super) fn draw_badge_text(
     factory: &IDWriteFactory,
     renderer: &IDWriteTextRenderer,
+    cached_fmt: &mut Option<CachedTextFormat>,
+    alpha_scratch: &mut Vec<u8>,
     surf: &mut SurfaceMut<'_>,
     card: RectF,
     style: &TextDrawStyle<'_>,
@@ -203,6 +213,36 @@ pub(super) fn draw_badge_text(
         BadgeTheme::Win8Classic | BadgeTheme::MacOsPill => DWRITE_FONT_WEIGHT_BOLD,
         BadgeTheme::FluentCapsule => DWRITE_FONT_WEIGHT_SEMI_BOLD,
     };
+    let fmt_key = (weight.0, (style.font_size * 10.0).round() as u32);
+    let text_format = match cached_fmt {
+        Some(c) if c.key == fmt_key => &c.format,
+        slot => {
+            let fmt = unsafe {
+                let f = factory
+                    .CreateTextFormat(
+                        w!("Microsoft YaHei UI"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        style.font_size,
+                        w!("zh-CN"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                f
+            };
+            &slot
+                .insert(CachedTextFormat {
+                    key: fmt_key,
+                    format: fmt,
+                })
+                .format
+        }
+    };
+
     let wide_text: Vec<u16> = style.text.encode_utf16().collect();
     let optical_y = -0.5 * style.dpi_scale;
     let gamma_exp = if relative_luminance(style.fg) > 0.5 {
@@ -217,28 +257,14 @@ pub(super) fn draw_badge_text(
         sh: surf.h,
         fg: style.fg,
         gamma_exp,
+        alpha_scratch,
     };
 
     unsafe {
-        let text_format = factory
-            .CreateTextFormat(
-                w!("Microsoft YaHei UI"),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                style.font_size,
-                w!("zh-CN"),
-            )
-            .map_err(|e| e.to_string())?;
-        let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = text_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
         let layout = factory
             .CreateTextLayout(
                 &wide_text,
-                &text_format,
+                text_format,
                 card.right - card.left,
                 card.bottom - card.top,
             )
