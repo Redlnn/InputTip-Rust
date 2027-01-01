@@ -2242,6 +2242,13 @@ fn build_behavior_page(store: ConfigStore) -> impl IntoElement {
                         view()
                             .flex_col()
                             .gap_4()
+                            .child(switch_setting_row(
+                                "无法获取光标时在鼠标旁显示",
+                                Some("获取不到文本光标，或全屏窗口未开启自动静默时，改为在鼠标指针旁弹出并实时跟随鼠标移动"),
+                                move || cfg_sig.with(|c| c.fallback_to_mouse),
+                                move |v| store.commit(|c| c.fallback_to_mouse = v),
+                            ))
+                            .child(ui::separator())
                             .child(
                                 view()
                                     .flex_col()
@@ -3652,7 +3659,7 @@ fn build_gaming_page(
                             .child(ui::separator())
                             .child(switch_setting_row(
                                 "全屏窗口自动静默",
-                                Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示"),
+                                Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示；关闭后若启用“在鼠标旁显示”，全屏下将改为跟随鼠标弹出"),
                                 move || cfg_sig.with(|c| c.pause_on_fullscreen),
                                 move |v| store.commit(|c| c.pause_on_fullscreen = v),
                             ))

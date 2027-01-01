@@ -56,6 +56,7 @@ pub struct WorkerGuardConfig {
     pub blacklist_processes: Vec<String>,
     pub pause_on_fullscreen: bool,
     pub pause_on_mouse_lock: bool,
+    pub fallback_to_mouse: bool,
     pub ime_rules: ImeRuleConfig,
 }
 
@@ -65,6 +66,7 @@ impl WorkerGuardConfig {
             blacklist_processes: cfg.blacklist_processes.clone(),
             pause_on_fullscreen: cfg.pause_on_fullscreen,
             pause_on_mouse_lock: cfg.pause_on_mouse_lock,
+            fallback_to_mouse: cfg.fallback_to_mouse,
             ime_rules: ImeRuleConfig::from_app_config(cfg),
         }
     }
@@ -347,7 +349,7 @@ pub fn spawn_caret_worker(
                     force_caps,
                     &mut woken_chromium_hwnds,
                 ) {
-                    if snap.is_editable && snap.focus_hwnd != 0 {
+                    if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
                         if trigger != TriggerKind::CaretFollow {
                             last_observed_mode = Some((snap.focus_hwnd, snap.status));
                             let hkl =
@@ -517,6 +519,7 @@ unsafe fn execute_probe(
             process_name: String::new(),
             is_editable: false,
             is_password: false,
+            is_fullscreen: false,
             terminal_awaiting_prompt: false,
             retry_a11y_probe: false,
             caret_rect: None,
@@ -529,12 +532,14 @@ unsafe fn execute_probe(
     }
 
     let fg_class = get_window_class(target.fg_hwnd);
-    let (bypass_reason, ime_rules) = if let Ok(g) = guard_cfg.read() {
+    let is_fullscreen = guard::is_window_fullscreen(target.fg_hwnd, &fg_class);
+
+    let (bypass_reason, ime_rules, fallback_to_mouse) = if let Ok(g) = guard_cfg.read() {
         let reason = if trigger == TriggerKind::Preview {
             None
         } else if g.is_blacklisted(&target.process_name) {
             Some("blacklist")
-        } else if g.pause_on_fullscreen && guard::is_window_fullscreen(target.fg_hwnd, &fg_class) {
+        } else if g.pause_on_fullscreen && is_fullscreen {
             Some("fullscreen")
         } else if g.pause_on_mouse_lock
             && guard::is_mouse_captured_or_locked(target.fg_hwnd, &fg_class, &target.gti)
@@ -543,9 +548,9 @@ unsafe fn execute_probe(
         } else {
             None
         };
-        (reason, g.ime_rules.clone())
+        (reason, g.ime_rules.clone(), g.fallback_to_mouse)
     } else {
-        (None, ImeRuleConfig::default())
+        (None, ImeRuleConfig::default(), false)
     };
 
     // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
@@ -570,6 +575,7 @@ unsafe fn execute_probe(
             process_name: target.process_name,
             is_editable: false,
             is_password: false,
+            is_fullscreen: false,
             terminal_awaiting_prompt: false,
             retry_a11y_probe: false,
             caret_rect: None,
@@ -601,7 +607,8 @@ unsafe fn execute_probe(
                             process_name: target.process_name,
                             is_editable: false,
                             is_password: false,
-                                            terminal_awaiting_prompt: false,
+                            is_fullscreen: false,
+                            terminal_awaiting_prompt: false,
                             retry_a11y_probe: false,
                             caret_rect: None,
                             status: cached_status.unwrap_or(InputStatus::EnglishLayout),
@@ -613,6 +620,38 @@ unsafe fn execute_probe(
         }
     };
 
+    // Fullscreen app with auto-pause disabled + mouse fallback enabled: skip heavy cross-process
+    // UIA/MSAA caret probing and anchor/track directly at the live mouse pointer.
+    if trigger != TriggerKind::Preview && is_fullscreen && fallback_to_mouse {
+        if logger::is_enabled() {
+            logger::log_event(
+                "probe",
+                &format!(
+                    "trig={:?} proc='{}' fg_cls='{}' hwnd=0x{:X} fullscreen_mouse status={:?}",
+                    trigger,
+                    target.process_name,
+                    fg_class,
+                    target.fg_hwnd.0 as usize,
+                    status
+                ),
+            );
+        }
+        return Some(ProbeSnapshot {
+            trigger,
+            fg_hwnd: target.fg_hwnd.0 as isize,
+            focus_hwnd: target.focus_hwnd.0 as isize,
+            element_hash: 0,
+            element_bounds: None,
+            process_name: target.process_name,
+            is_editable: false,
+            is_password: false,
+            is_fullscreen: true,
+            terminal_awaiting_prompt: false,
+            retry_a11y_probe: false,
+            caret_rect: None,
+            status,
+        });
+    }
 
     // Stage 1: Fast Win32 GetGUIThreadInfo system caret
     let raw_gui_caret = extract_gui_caret(&target);
@@ -657,6 +696,7 @@ unsafe fn execute_probe(
             process_name: target.process_name,
             is_editable,
             is_password: win32_password,
+            is_fullscreen,
             terminal_awaiting_prompt: false,
             retry_a11y_probe: false,
             caret_rect: raw_gui_caret,
@@ -1000,6 +1040,7 @@ unsafe fn execute_probe(
         process_name: target.process_name,
         is_editable,
         is_password,
+        is_fullscreen,
         terminal_awaiting_prompt,
         retry_a11y_probe,
         caret_rect,

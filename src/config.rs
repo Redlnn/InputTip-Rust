@@ -218,6 +218,7 @@ pub struct AppConfig {
     pub hide_on_typing: bool,
     pub ignore_password: bool,
     pub ignore_repeat_same_input: bool,
+    pub fallback_to_mouse: bool,
 
     pub anchor: BadgeAnchor,
     pub offset_x: i32,
@@ -268,6 +269,7 @@ impl Default for AppConfig {
             hide_on_typing: true,
             ignore_password: true,
             ignore_repeat_same_input: true,
+            fallback_to_mouse: false,
 
             anchor: BadgeAnchor::BottomRight,
             offset_x: 6,
@@ -818,10 +820,12 @@ mod tests {
     #[test]
     fn ime_detection_config_and_custom_rules_roundtrip_toml() {
         let mut cfg = AppConfig::default();
+        assert!(!cfg.fallback_to_mouse);
         assert_eq!(cfg.ime_detection_mode, ImeDetectionMode::Auto);
         assert_eq!(cfg.ime_custom_base_state, ImeRuleTarget::En);
         assert!(cfg.ime_custom_rules.is_empty());
 
+        cfg.fallback_to_mouse = true;
         cfg.ime_detection_mode = ImeDetectionMode::Custom;
         cfg.ime_custom_base_state = ImeRuleTarget::Cn;
         cfg.ime_custom_rules.push(ImeCustomRule {
@@ -838,6 +842,7 @@ mod tests {
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
         let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize config");
+        assert!(parsed.fallback_to_mouse);
         assert_eq!(parsed.ime_detection_mode, ImeDetectionMode::Custom);
         assert_eq!(parsed.ime_custom_base_state, ImeRuleTarget::Cn);
         assert_eq!(parsed.ime_custom_rules, cfg.ime_custom_rules);

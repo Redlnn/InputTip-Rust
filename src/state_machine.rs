@@ -68,6 +68,23 @@ impl ScreenRect {
     }
 }
 
+/// Constructs an anchor rectangle around a mouse cursor hotspot `(x, y)` so the badge
+/// sits cleanly beside the pointer without covering the arrow tip.
+pub fn mouse_anchor_rect(x: i32, y: i32) -> ScreenRect {
+    ScreenRect {
+        left: x,
+        top: y,
+        right: x + 12,
+        bottom: y + 20,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeAnchorMode {
+    Caret,
+    Mouse,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
     FocusChanged,
@@ -86,6 +103,7 @@ pub struct ProbeSnapshot {
     pub process_name: String,
     pub is_editable: bool,
     pub is_password: bool,
+    pub is_fullscreen: bool,
     pub terminal_awaiting_prompt: bool,
     pub retry_a11y_probe: bool,
     pub caret_rect: Option<ScreenRect>,
@@ -97,6 +115,8 @@ pub enum StateAction {
     ShowBadge {
         status: InputStatus,
         rect: ScreenRect,
+        anchor_mode: BadgeAnchorMode,
+        full_monitor_clamp: bool,
     },
     RelocateBadge {
         rect: ScreenRect,
@@ -113,9 +133,14 @@ pub struct Win8StateMachine {
     active_focus_key: Option<(isize, u64)>,
     active_editable: bool,
     active_password: bool,
+    active_fullscreen_mouse: bool,
     last_status: Option<InputStatus>,
     last_caret: Option<ScreenRect>,
     deferred_terminal_since: Option<(isize, Instant)>,
+
+    // Tracks last observed IME status on non-editable windows so `fallback_to_mouse`
+    // can pop on genuine ModeProbe changes without spamming on clicks or no-op Shift taps.
+    last_non_editable_status: Option<(isize, InputStatus)>,
 
     // Same-window repeat-focus suppression (prevents blank-space click auto-refocus spam in Electron/Antigravity)
     last_editable_fg_hwnd: isize,
@@ -127,28 +152,18 @@ pub struct Win8StateMachine {
 
 impl Win8StateMachine {
     pub fn new() -> Self {
-        Self {
-            active_focus_key: None,
-            active_editable: false,
-            active_password: false,
-            last_status: None,
-            last_caret: None,
-            deferred_terminal_since: None,
-            last_editable_fg_hwnd: 0,
-            last_editable_key: None,
-            last_editable_bounds: None,
-            last_editable_status: None,
-            blurred_in_same_fg_at: None,
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
         self.active_focus_key = None;
         self.active_editable = false;
         self.active_password = false;
+        self.active_fullscreen_mouse = false;
         self.last_status = None;
         self.last_caret = None;
         self.deferred_terminal_since = None;
+        self.last_non_editable_status = None;
         self.last_editable_fg_hwnd = 0;
         self.last_editable_key = None;
         self.last_editable_bounds = None;
@@ -157,7 +172,7 @@ impl Win8StateMachine {
     }
 
     pub fn is_active_editable(&self) -> bool {
-        self.active_editable && !self.active_password
+        (self.active_editable && !self.active_password) || self.active_fullscreen_mouse
     }
 
     pub fn is_awaiting_terminal_prompt(&self) -> bool {
@@ -177,8 +192,9 @@ impl Win8StateMachine {
         snap: ProbeSnapshot,
         cfg: &AppConfig,
         last_mouse_click: Option<(i32, i32, Instant)>,
+        cursor_pos: Option<(i32, i32)>,
     ) -> StateAction {
-        self.on_snapshot_at(snap, cfg, last_mouse_click, Instant::now())
+        self.on_snapshot_at(snap, cfg, last_mouse_click, cursor_pos, Instant::now())
     }
 
     pub fn on_snapshot_at(
@@ -186,6 +202,7 @@ impl Win8StateMachine {
         snap: ProbeSnapshot,
         cfg: &AppConfig,
         last_mouse_click: Option<(i32, i32, Instant)>,
+        cursor_pos: Option<(i32, i32)>,
         now: Instant,
     ) -> StateAction {
         if !cfg.enabled {
@@ -194,30 +211,33 @@ impl Win8StateMachine {
         }
 
         if snap.trigger == TriggerKind::Preview {
-            let rect = snap
-                .caret_rect
-                .or_else(|| {
-                    last_mouse_click.map(|(mx, my, _)| ScreenRect {
-                        left: mx,
-                        top: my - 10,
-                        right: mx + 2,
-                        bottom: my + 10,
-                    })
-                })
-                .unwrap_or(ScreenRect {
-                    left: 500,
-                    top: 400,
-                    right: 502,
-                    bottom: 420,
-                });
+            let (rect, anchor_mode) = if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
+                (r, BadgeAnchorMode::Caret)
+            } else if let Some((mx, my)) = cursor_pos {
+                (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+            } else if let Some((mx, my, _)) = last_mouse_click {
+                (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+            } else {
+                (
+                    ScreenRect {
+                        left: 500,
+                        top: 400,
+                        right: 502,
+                        bottom: 420,
+                    },
+                    BadgeAnchorMode::Caret,
+                )
+            };
             return StateAction::ShowBadge {
                 status: snap.status,
                 rect,
+                anchor_mode,
+                full_monitor_clamp: snap.is_fullscreen,
             };
         }
 
         if cfg.is_process_blacklisted(&snap.process_name) {
-            let was_showing = self.active_editable && !self.active_password;
+            let was_showing = self.is_active_editable();
             self.reset();
             return if was_showing {
                 StateAction::FadeOutNormal
@@ -226,9 +246,60 @@ impl Win8StateMachine {
             };
         }
 
+        // Fullscreen window with `pause_on_fullscreen == false` AND `fallback_to_mouse == true`:
+        // Always anchor & track at the live mouse pointer instead of relying on caret geometry.
+        if snap.is_fullscreen && cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
+            if cfg.ignore_password && snap.is_password {
+                let was_showing = self.is_active_editable();
+                self.active_editable = true;
+                self.active_password = true;
+                self.active_fullscreen_mouse = false;
+                self.last_status = Some(snap.status);
+                self.last_caret = None;
+                return if was_showing {
+                    StateAction::FadeOutNormal
+                } else {
+                    StateAction::None
+                };
+            }
+
+            if snap.trigger == TriggerKind::CaretFollow {
+                return StateAction::None;
+            }
+
+            self.deferred_terminal_since = None;
+            let fs_key = (snap.fg_hwnd, 0u64);
+            let focus_entered =
+                !self.active_fullscreen_mouse || self.active_focus_key != Some(fs_key);
+            let mode_switched =
+                self.active_fullscreen_mouse && !focus_entered && self.last_status != Some(snap.status);
+
+            self.active_focus_key = Some(fs_key);
+            self.active_editable = false;
+            self.active_password = false;
+            self.active_fullscreen_mouse = true;
+            self.last_status = Some(snap.status);
+            self.last_caret = None;
+            self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
+
+            let should_show = (focus_entered && cfg.show_on_focus)
+                || (mode_switched && cfg.show_on_mode_change);
+            if should_show && let Some((mx, my)) = cursor_pos {
+                return StateAction::ShowBadge {
+                    status: snap.status,
+                    rect: mouse_anchor_rect(mx, my),
+                    anchor_mode: BadgeAnchorMode::Mouse,
+                    full_monitor_clamp: true,
+                };
+            }
+            return StateAction::None;
+        }
+
         if !snap.is_editable || snap.focus_hwnd == 0 {
             self.deferred_terminal_since = None;
-            let was_showing = self.active_editable && !self.active_password;
+            let was_showing = self.is_active_editable();
+            self.active_fullscreen_mouse = false;
+
             if snap.fg_hwnd != 0 && snap.fg_hwnd == self.last_editable_fg_hwnd {
                 // Still in the same foreground window (e.g. clicked blank area in Antigravity/Electron):
                 // keep last_editable_* memory so bounce-back to the exact same input won't spam!
@@ -247,12 +318,42 @@ impl Win8StateMachine {
             self.active_editable = false;
             self.active_password = false;
             self.last_caret = None;
+
+            // When `fallback_to_mouse` is enabled, a genuine IME mode toggle (`ModeProbe`) in a
+            // window that exposes neither editability nor caret (e.g. windowed game / Java / RDP /
+            // custom canvas) still pops at the live mouse pointer without spamming on plain clicks.
+            if cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
+                let prev_status = self
+                    .last_non_editable_status
+                    .filter(|(h, _)| *h == snap.fg_hwnd)
+                    .map(|(_, s)| s);
+                self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
+
+                if snap.trigger == TriggerKind::ModeProbe
+                    && cfg.show_on_mode_change
+                    && prev_status.is_some_and(|prev| prev != snap.status)
+                    && let Some((mx, my)) = cursor_pos
+                {
+                    return StateAction::ShowBadge {
+                        status: snap.status,
+                        rect: mouse_anchor_rect(mx, my),
+                        anchor_mode: BadgeAnchorMode::Mouse,
+                        full_monitor_clamp: snap.is_fullscreen,
+                    };
+                }
+            } else {
+                self.last_non_editable_status = None;
+            }
+
             return if was_showing {
                 StateAction::FadeOutNormal
             } else {
                 StateAction::None
             };
         }
+
+        self.active_fullscreen_mouse = false;
+        self.last_non_editable_status = Some((snap.fg_hwnd, snap.status));
 
         if cfg.ignore_password && snap.is_password {
             self.deferred_terminal_since = None;
@@ -374,26 +475,40 @@ impl Win8StateMachine {
         self.last_editable_status = Some(snap.status);
         self.blurred_in_same_fg_at = None;
 
-        let resolved_rect = snap
+        let resolved_caret = snap
             .caret_rect
             .filter(|r| r.is_valid())
             .or(if !focus_entered { self.last_caret } else { None });
 
-        if focus_entered || resolved_rect.is_some() {
-            self.last_caret = resolved_rect;
+        if focus_entered || resolved_caret.is_some() {
+            self.last_caret = resolved_caret;
         }
 
         let should_show = (focus_entered && cfg.show_on_focus)
             || (mode_switched && cfg.show_on_mode_change);
 
-        if should_show && let Some(rect) = resolved_rect {
-            return StateAction::ShowBadge {
-                status: snap.status,
-                rect,
-            };
+        if should_show {
+            if let Some(rect) = resolved_caret {
+                return StateAction::ShowBadge {
+                    status: snap.status,
+                    rect,
+                    anchor_mode: BadgeAnchorMode::Caret,
+                    full_monitor_clamp: snap.is_fullscreen,
+                };
+            }
+            if cfg.fallback_to_mouse
+                && let Some((mx, my)) = cursor_pos
+            {
+                return StateAction::ShowBadge {
+                    status: snap.status,
+                    rect: mouse_anchor_rect(mx, my),
+                    anchor_mode: BadgeAnchorMode::Mouse,
+                    full_monitor_clamp: snap.is_fullscreen,
+                };
+            }
         }
 
-        if focus_entered && resolved_rect.is_none() && was_showing {
+        if focus_entered && resolved_caret.is_none() && !cfg.fallback_to_mouse && was_showing {
             return StateAction::FadeOutNormal;
         }
 
@@ -444,6 +559,7 @@ mod tests {
             process_name: "notepad.exe".into(),
             is_editable: true,
             is_password: false,
+            is_fullscreen: false,
             terminal_awaiting_prompt: false,
             retry_a11y_probe: false,
             caret_rect: Some(sample_rect()),
@@ -456,17 +572,18 @@ mod tests {
         let cfg = AppConfig::default();
         let mut sm = Win8StateMachine::new();
 
-        let a1 = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None);
+        let a1 = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
         assert!(matches!(
             a1,
             StateAction::ShowBadge {
                 status: InputStatus::ChineseNative,
+                anchor_mode: BadgeAnchorMode::Caret,
                 ..
             }
         ));
 
         // Duplicate focus event in same control with same status -> no spam
-        let a2 = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None);
+        let a2 = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
         assert!(matches!(a2, StateAction::None));
 
         // Switching to a different <input> inside the same HWND (different hash & different bounds) -> pops!
@@ -477,11 +594,12 @@ mod tests {
             right: 900,
             bottom: 140,
         });
-        let a3 = sm.on_snapshot(second_box, &cfg, None);
+        let a3 = sm.on_snapshot(second_box, &cfg, None, None);
         assert!(matches!(
             a3,
             StateAction::ShowBadge {
                 status: InputStatus::ChineseNative,
+                anchor_mode: BadgeAnchorMode::Caret,
                 ..
             }
         ));
@@ -498,6 +616,7 @@ mod tests {
             editable_snap(101, 1, InputStatus::ChineseNative),
             &cfg,
             None,
+            None,
             t0,
         );
         assert!(matches!(a1, StateAction::ShowBadge { .. }));
@@ -509,6 +628,7 @@ mod tests {
             blank.clone(),
             &cfg,
             Some((450, 250, t0 + Duration::from_millis(500))),
+            None,
             t0 + Duration::from_millis(510),
         );
         assert!(matches!(a2, StateAction::FadeOutNormal));
@@ -518,6 +638,7 @@ mod tests {
             editable_snap(101, 1, InputStatus::ChineseNative),
             &cfg,
             Some((450, 250, t0 + Duration::from_millis(500))),
+            None,
             t0 + Duration::from_millis(555),
         );
         assert!(matches!(a3, StateAction::None));
@@ -525,12 +646,13 @@ mod tests {
         // 4. Even 10 seconds later after sitting unfocused in the same window, clicking blank space (y=250, outside y=785..840)
         // that programmatically redirects focus to chatInput is ALSO suppressed!
         let t_blur = t0 + Duration::from_secs(2);
-        let _ = sm.on_snapshot_at(blank, &cfg, None, t_blur);
+        let _ = sm.on_snapshot_at(blank, &cfg, None, None, t_blur);
         let t_blank_click = t0 + Duration::from_secs(12);
         let a4 = sm.on_snapshot_at(
             editable_snap(101, 1, InputStatus::ChineseNative),
             &cfg,
             Some((450, 250, t_blank_click)),
+            None,
             t_blank_click + Duration::from_millis(40),
         );
         assert!(matches!(a4, StateAction::None));
@@ -539,10 +661,11 @@ mod tests {
         let mut other_win = editable_snap(202, 0, InputStatus::ChineseNative);
         other_win.fg_hwnd = 6000;
         other_win.is_editable = false;
-        let _ = sm.on_snapshot_at(other_win, &cfg, None, t0 + Duration::from_secs(15));
+        let _ = sm.on_snapshot_at(other_win, &cfg, None, None, t0 + Duration::from_secs(15));
         let a5 = sm.on_snapshot_at(
             editable_snap(101, 1, InputStatus::ChineseNative),
             &cfg,
+            None,
             None,
             t0 + Duration::from_secs(16),
         );
@@ -554,15 +677,16 @@ mod tests {
         let cfg = AppConfig::default();
         let mut sm = Win8StateMachine::new();
 
-        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None);
+        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
         let mut probe = editable_snap(101, 1, InputStatus::ChineseAscii);
         probe.trigger = TriggerKind::ModeProbe;
 
-        let act = sm.on_snapshot(probe, &cfg, None);
+        let act = sm.on_snapshot(probe, &cfg, None, None);
         assert!(matches!(
             act,
             StateAction::ShowBadge {
                 status: InputStatus::ChineseAscii,
+                anchor_mode: BadgeAnchorMode::Caret,
                 ..
             }
         ));
@@ -573,24 +697,24 @@ mod tests {
         let cfg = AppConfig::default();
         let mut sm = Win8StateMachine::new();
 
-        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::JapaneseHiragana), &cfg, None);
+        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::JapaneseHiragana), &cfg, None, None);
         assert!(matches!(sm.on_typing_key(&cfg), StateAction::FadeOutFast));
 
         // Password box fades out active badge smoothly instead of abrupt flash
         let mut pwd = editable_snap(101, 9, InputStatus::EnglishLayout);
         pwd.is_password = true;
         assert!(matches!(
-            sm.on_snapshot(pwd, &cfg, None),
+            sm.on_snapshot(pwd, &cfg, None, None),
             StateAction::FadeOutNormal
         ));
 
         // Leaving editable control to another window fades out smoothly
-        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None);
+        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
         let mut non_edit = editable_snap(102, 0, InputStatus::EnglishLayout);
         non_edit.fg_hwnd = 9999;
         non_edit.is_editable = false;
         assert!(matches!(
-            sm.on_snapshot(non_edit, &cfg, None),
+            sm.on_snapshot(non_edit, &cfg, None, None),
             StateAction::FadeOutNormal
         ));
     }
@@ -611,7 +735,7 @@ mod tests {
             bottom: 138,
         });
         assert!(matches!(
-            sm.on_snapshot_at(cold_term.clone(), &cfg, None, t0),
+            sm.on_snapshot_at(cold_term.clone(), &cfg, None, None, t0),
             StateAction::DeferPrompt
         ));
         assert!(sm.is_awaiting_terminal_prompt());
@@ -629,6 +753,7 @@ mod tests {
             ready_term.clone(),
             &cfg,
             None,
+            None,
             t0 + Duration::from_millis(220),
         ) {
             StateAction::ShowBadge { rect, .. } => assert_eq!(rect.left, 275),
@@ -645,7 +770,7 @@ mod tests {
             right: 342,
             bottom: 158,
         });
-        match sm.on_snapshot_at(follow, &cfg, None, t0 + Duration::from_millis(400)) {
+        match sm.on_snapshot_at(follow, &cfg, None, None, t0 + Duration::from_millis(400)) {
             StateAction::RelocateBadge { rect } => assert_eq!(rect.left, 340),
             other => panic!("expected RelocateBadge, got {other:?}"),
         }
@@ -657,21 +782,22 @@ mod tests {
         let mut sm = Win8StateMachine::new();
         let t0 = Instant::now();
         let click = Some((900, 460, t0));
+        let cursor = Some((900, 460));
 
-        // 1. Entering a window with no caret rect does NOT fall back to mouse click
+        // 1. Entering a window with no caret rect does NOT fall back to mouse when switch is OFF
         let mut no_caret = editable_snap(888, 7, InputStatus::ChineseNative);
         no_caret.caret_rect = None;
         assert!(matches!(
-            sm.on_snapshot_at(no_caret.clone(), &cfg, click, t0 + Duration::from_millis(20)),
+            sm.on_snapshot_at(no_caret.clone(), &cfg, click, cursor, t0 + Duration::from_millis(20)),
             StateAction::None
         ));
 
-        // 2. Mode switch in that same no-caret window also does NOT show at mouse click
+        // 2. Mode switch in that same no-caret window also does NOT show at mouse
         let mut mode_change = no_caret.clone();
         mode_change.trigger = TriggerKind::ModeProbe;
         mode_change.status = InputStatus::ChineseAscii;
         assert!(matches!(
-            sm.on_snapshot_at(mode_change, &cfg, click, t0 + Duration::from_millis(200)),
+            sm.on_snapshot_at(mode_change, &cfg, click, cursor, t0 + Duration::from_millis(200)),
             StateAction::None
         ));
 
@@ -680,6 +806,7 @@ mod tests {
             editable_snap(101, 1, InputStatus::ChineseNative),
             &cfg,
             None,
+            cursor,
             t0 + Duration::from_secs(1),
         );
         let mut no_caret_other = no_caret;
@@ -690,6 +817,7 @@ mod tests {
                 no_caret_other.clone(),
                 &cfg,
                 click,
+                cursor,
                 t0 + Duration::from_secs(2)
             ),
             StateAction::FadeOutNormal
@@ -698,9 +826,114 @@ mod tests {
         no_caret_other.trigger = TriggerKind::ModeProbe;
         no_caret_other.status = InputStatus::ChineseAscii;
         assert!(matches!(
-            sm.on_snapshot_at(no_caret_other, &cfg, click, t0 + Duration::from_secs(3)),
+            sm.on_snapshot_at(no_caret_other, &cfg, click, cursor, t0 + Duration::from_secs(3)),
             StateAction::None
         ));
+    }
+
+    #[test]
+    fn falls_back_to_mouse_when_switch_enabled_and_caret_unavailable() {
+        let cfg = AppConfig {
+            fallback_to_mouse: true,
+            ..AppConfig::default()
+        };
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+        let cursor = Some((640, 360));
+
+        // 1. Editable control with NO caret falls back to mouse position on focus & mode switch
+        let mut no_caret = editable_snap(888, 7, InputStatus::ChineseNative);
+        no_caret.caret_rect = None;
+        match sm.on_snapshot_at(no_caret.clone(), &cfg, None, cursor, t0) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: false,
+            } => assert_eq!(rect, mouse_anchor_rect(640, 360)),
+            other => panic!("expected mouse fallback ShowBadge, got {other:?}"),
+        }
+
+        // 2. Non-editable custom window (e.g. windowed game/Java): FocusChanged does NOT spam,
+        //    but ModeProbe with genuine IME status change pops at live mouse position!
+        let mut custom_win = editable_snap(999, 0, InputStatus::ChineseNative);
+        custom_win.fg_hwnd = 9990;
+        custom_win.is_editable = false;
+        custom_win.caret_rect = None;
+        assert!(matches!(
+            sm.on_snapshot_at(custom_win.clone(), &cfg, None, cursor, t0 + Duration::from_secs(1)),
+            StateAction::FadeOutNormal
+        ));
+
+        // No-op ModeProbe (status unchanged) does NOT spam
+        let mut noop_probe = custom_win.clone();
+        noop_probe.trigger = TriggerKind::ModeProbe;
+        assert!(matches!(
+            sm.on_snapshot_at(noop_probe, &cfg, None, cursor, t0 + Duration::from_secs(2)),
+            StateAction::None
+        ));
+
+        // Actual mode switch CN -> EN pops at live mouse position
+        let mut mode_probe = custom_win;
+        mode_probe.trigger = TriggerKind::ModeProbe;
+        mode_probe.status = InputStatus::ChineseAscii;
+        match sm.on_snapshot_at(mode_probe, &cfg, None, Some((700, 420)), t0 + Duration::from_secs(3)) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseAscii,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: false,
+            } => assert_eq!(rect, mouse_anchor_rect(700, 420)),
+            other => panic!("expected mouse ShowBadge on non-editable ModeProbe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fullscreen_without_auto_pause_anchors_and_tracks_at_mouse_when_fallback_enabled() {
+        let cfg = AppConfig {
+            pause_on_fullscreen: false,
+            fallback_to_mouse: true,
+            ..AppConfig::default()
+        };
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+
+        let mut fs_snap = editable_snap(1234, 0, InputStatus::ChineseNative);
+        fs_snap.fg_hwnd = 1234;
+        fs_snap.is_editable = false;
+        fs_snap.is_fullscreen = true;
+        fs_snap.caret_rect = None;
+
+        // Entering fullscreen app pops at mouse with full_monitor_clamp = true
+        match sm.on_snapshot_at(fs_snap.clone(), &cfg, None, Some((1000, 500)), t0) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: true,
+            } => assert_eq!(rect, mouse_anchor_rect(1000, 500)),
+            other => panic!("expected fullscreen mouse ShowBadge, got {other:?}"),
+        }
+
+        // Duplicate FocusChanged inside same fullscreen window does not spam
+        assert!(matches!(
+            sm.on_snapshot_at(fs_snap.clone(), &cfg, None, Some((1010, 500)), t0 + Duration::from_millis(100)),
+            StateAction::None
+        ));
+
+        // Switching IME mode inside fullscreen pops at updated mouse coordinates
+        let mut fs_mode = fs_snap;
+        fs_mode.trigger = TriggerKind::ModeProbe;
+        fs_mode.status = InputStatus::ChineseAscii;
+        match sm.on_snapshot_at(fs_mode, &cfg, None, Some((1200, 800)), t0 + Duration::from_secs(1)) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseAscii,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: true,
+            } => assert_eq!(rect, mouse_anchor_rect(1200, 800)),
+            other => panic!("expected fullscreen mode-switch mouse ShowBadge, got {other:?}"),
+        }
     }
 
     #[test]

@@ -1217,7 +1217,7 @@ impl BadgeOverlay {
         Ok(())
     }
 
-    fn query_monitor_dpi_and_work(caret: ScreenRect) -> (u32, RECT) {
+    fn query_monitor_dpi_and_bounds(caret: ScreenRect, full_monitor: bool) -> (u32, RECT) {
         let probe_pt = POINT {
             x: caret.left,
             y: caret.top,
@@ -1232,8 +1232,12 @@ impl BadgeOverlay {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mi.rcWork
+            let bounds = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                if full_monitor {
+                    mi.rcMonitor
+                } else {
+                    mi.rcWork
+                }
             } else {
                 RECT {
                     left: -32000,
@@ -1242,7 +1246,7 @@ impl BadgeOverlay {
                     bottom: 32000,
                 }
             };
-            (dpi_x.max(96), work)
+            (dpi_x.max(96), bounds)
         }
     }
 
@@ -1286,8 +1290,9 @@ impl BadgeOverlay {
         status: InputStatus,
         caret: ScreenRect,
         cfg: &AppConfig,
+        full_monitor_clamp: bool,
     ) {
-        let (dpi, work_rect) = Self::query_monitor_dpi_and_work(caret);
+        let (dpi, work_rect) = Self::query_monitor_dpi_and_bounds(caret, full_monitor_clamp);
         let is_dark = detect_system_dark_mode();
         self.sync_dwm_backdrop(cfg.backdrop, cfg.corner_radius > 0.05, is_dark);
 
@@ -1368,16 +1373,24 @@ impl BadgeOverlay {
         matches!(self.phase, AnimPhase::FadeIn { .. } | AnimPhase::Hold)
     }
 
-    pub fn relocate_to(&mut self, caret: ScreenRect, cfg: &AppConfig) {
-        if !self.is_active_for_follow() {
+    pub fn is_hidden(&self) -> bool {
+        self.phase == AnimPhase::Hidden
+    }
+
+    pub fn relocate_to(&mut self, caret: ScreenRect, cfg: &AppConfig, full_monitor_clamp: bool) {
+        if self.is_hidden() {
             return;
         }
-        let (dpi, work_rect) = Self::query_monitor_dpi_and_work(caret);
+        let (dpi, work_rect) = Self::query_monitor_dpi_and_bounds(caret, full_monitor_clamp);
         let (new_tx, new_ty) = self.compute_target_origin(caret, dpi, work_rect, cfg);
         if new_tx != self.target_x || new_ty != self.target_y {
             self.target_x = new_tx;
             self.target_y = new_ty;
-            self.commit_layered_frame(self.current_alpha, 0, false);
+            // During Hold there is no active animation timer, so commit immediately;
+            // during FadeIn / FadeOut the 8ms animation tick paints the updated coordinates.
+            if self.phase == AnimPhase::Hold {
+                self.commit_layered_frame(self.current_alpha, 0, false);
+            }
         }
     }
 
