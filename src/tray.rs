@@ -1,9 +1,11 @@
 use crate::config::{
-    ARG_FROM_DAEMON, AppConfig, BadgeTheme, focus_existing_settings_window, settings_exe_path,
+    ARG_FROM_DAEMON, AppConfig, BadgeTheme, SETTINGS_MUTEX_NAME, focus_existing_settings_window,
+    is_single_instance_running, settings_exe_path,
 };
 use std::borrow::Cow;
 use std::mem::size_of;
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -201,12 +203,38 @@ impl Drop for TrayIcon {
     }
 }
 
+static SETTINGS_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
 pub fn spawn_settings_subprocess() {
     if focus_existing_settings_window() {
         return;
     }
-    if let Some(exe) = settings_exe_path() {
-        let _ = Command::new(exe).arg(ARG_FROM_DAEMON).spawn();
+
+    let Ok(mut slot) = SETTINGS_CHILD.lock() else {
+        return;
+    };
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            // Previous settings process is still booting/running: focus if ready and never spawn a 2nd one.
+            Ok(None) => {
+                let _ = focus_existing_settings_window();
+                return;
+            }
+            Ok(Some(_)) | Err(_) => {
+                *slot = None;
+            }
+        }
+    }
+
+    if is_single_instance_running(SETTINGS_MUTEX_NAME) {
+        let _ = focus_existing_settings_window();
+        return;
+    }
+
+    if let Some(exe) = settings_exe_path()
+        && let Ok(child) = Command::new(exe).arg(ARG_FROM_DAEMON).spawn()
+    {
+        *slot = Some(child);
     }
 }
 

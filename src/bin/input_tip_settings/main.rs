@@ -89,7 +89,9 @@ fn run_settings_window() {
         AppSource::Rust(Root::of::<SettingsRoot>()),
         AppOptions {
             app_id: APP_USER_MODEL_ID.to_owned(),
-            title: SETTINGS_WINDOW_TITLE.to_owned(),
+            // Keep the framework's internal hidden root host title distinct from `SETTINGS_WINDOW_TITLE`
+            // so `FindWindow`/window enumeration only ever targets the real `desktop::window()`.
+            title: "InputTipSettingsHost".to_owned(),
             size: (880, 640),
             appearance: initial_appearance,
             limits: Limits::standalone(),

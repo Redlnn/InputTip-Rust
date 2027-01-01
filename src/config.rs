@@ -13,12 +13,14 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, ShowWindow, WM_CLOSE,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -80,6 +82,23 @@ pub fn acquire_single_instance_mutex(name: PCWSTR) -> SingleInstanceLock {
                 } else {
                     SingleInstanceLock::Unavailable
                 }
+            }
+        }
+    }
+}
+
+/// Returns `true` if another process currently holds the named single-instance mutex
+/// (including an elevated/UIAccess instance that returns `ERROR_ACCESS_DENIED`).
+pub fn is_single_instance_running(name: PCWSTR) -> bool {
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(err) => {
+                err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                    || GetLastError() == ERROR_ACCESS_DENIED
             }
         }
     }
@@ -752,16 +771,33 @@ pub fn notify_daemon_exit() {
 }
 
 pub fn find_settings_window() -> Option<HWND> {
-    let title_wide: Vec<u16> = SETTINGS_WINDOW_TITLE
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_wide.as_ptr()))
-            && !hwnd.is_invalid()
-        {
-            return Some(hwnd);
+    // Only match visible (including minimized) top-level settings windows so we never
+    // match and unhide an internal hidden framework host window via `ShowWindow(SW_SHOW)`.
+    unsafe extern "system" fn enum_find_visible_settings(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == SETTINGS_WINDOW_TITLE {
+                *(lparam.0 as *mut isize) = hwnd.0 as isize;
+                return BOOL(0);
+            }
+            BOOL(1)
         }
+    }
+
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_find_visible_settings),
+            LPARAM(&mut found as *mut isize as isize),
+        );
+    }
+    if found != 0 {
+        Some(HWND(found as *mut std::ffi::c_void))
+    } else {
         None
     }
 }
@@ -788,12 +824,12 @@ pub fn focus_existing_settings_window() -> bool {
 }
 
 pub fn focus_existing_settings_window_with_retry() -> bool {
-    for i in 0..10 {
+    for i in 0..25 {
         if focus_existing_settings_window() {
             return true;
         }
-        if i < 9 {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        if i < 24 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
     false
@@ -1041,12 +1077,14 @@ mod tests {
             SingleInstanceLock::Unavailable => panic!("unexpected Unavailable on first lock"),
         };
 
+        assert!(is_single_instance_running(name));
         assert!(matches!(
             acquire_single_instance_mutex(name),
             SingleInstanceLock::AlreadyRunning
         ));
 
         drop(guard);
+        assert!(!is_single_instance_running(name));
 
         assert!(matches!(
             acquire_single_instance_mutex(name),
