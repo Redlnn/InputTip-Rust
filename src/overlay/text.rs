@@ -1,5 +1,5 @@
 use super::sdf::{RectF, SurfaceMut, blend_over};
-use ime_cue::config::{BadgeTheme, relative_luminance};
+use ime_cue::config::{BadgeTheme, relative_luminance, resolve_system_ui_font};
 use std::ffi::c_void;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -10,7 +10,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteInlineObject, IDWritePixelSnapping_Impl,
     IDWriteTextFormat, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
-use windows::core::{BOOL, IUnknown, Ref, implement, w};
+use windows::core::{BOOL, IUnknown, PCWSTR, Ref, implement, w};
 
 struct CpuTextTarget<'a> {
     buf: &'a mut [u32],
@@ -201,6 +201,7 @@ pub(super) fn create_cpu_text_renderer(factory: &IDWriteFactory) -> IDWriteTextR
 
 pub(super) struct TextDrawStyle<'a> {
     pub(super) text: &'a str,
+    pub(super) font_family: &'a str,
     pub(super) theme: BadgeTheme,
     pub(super) font_size: f32,
     pub(super) dpi_scale: f32,
@@ -208,7 +209,9 @@ pub(super) struct TextDrawStyle<'a> {
 }
 
 struct CachedTextFormat {
-    key: (i32, u32),
+    font_family: String,
+    weight: i32,
+    size_deci: u32,
     format: IDWriteTextFormat,
 }
 
@@ -222,27 +225,37 @@ impl TextFormatCache {
     fn get_or_create(
         &mut self,
         factory: &IDWriteFactory,
+        font_family: &str,
         weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
         font_size: f32,
     ) -> Option<&IDWriteTextFormat> {
-        let fmt_key = (weight.0, (font_size * 10.0).round() as u32);
-        if let Some(pos) = self
-            .slots
-            .iter()
-            .position(|s| s.as_ref().is_some_and(|c| c.key == fmt_key))
-        {
+        let size_deci = (font_size * 10.0).round() as u32;
+        if let Some(pos) = self.slots.iter().position(|s| {
+            s.as_ref().is_some_and(|c| {
+                c.weight == weight.0 && c.size_deci == size_deci && c.font_family == font_family
+            })
+        }) {
             return self.slots[pos].as_ref().map(|c| &c.format);
         }
+        let effective_family: std::borrow::Cow<'_, str> = if font_family.trim().is_empty() {
+            std::borrow::Cow::Owned(resolve_system_ui_font())
+        } else {
+            std::borrow::Cow::Borrowed(font_family)
+        };
+        let wide_family: Vec<u16> = effective_family
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let fmt = unsafe {
             let f = factory
                 .CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
+                    PCWSTR(wide_family.as_ptr()),
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     font_size,
-                    w!("zh-CN"),
+                    w!(""),
                 )
                 .ok()?;
             let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -262,7 +275,9 @@ impl TextFormatCache {
         Some(
             &self.slots[slot_idx]
                 .insert(CachedTextFormat {
-                    key: fmt_key,
+                    font_family: font_family.to_owned(),
+                    weight: weight.0,
+                    size_deci,
                     format: fmt,
                 })
                 .format,
@@ -283,7 +298,9 @@ pub(super) fn draw_badge_text(
         BadgeTheme::Win8Classic | BadgeTheme::MacOsPill => DWRITE_FONT_WEIGHT_BOLD,
         BadgeTheme::FluentCapsule => DWRITE_FONT_WEIGHT_SEMI_BOLD,
     };
-    let Some(text_format) = format_cache.get_or_create(factory, weight, style.font_size) else {
+    let Some(text_format) =
+        format_cache.get_or_create(factory, style.font_family, weight, style.font_size)
+    else {
         return false;
     };
 

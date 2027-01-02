@@ -3,7 +3,7 @@ mod text;
 
 use ime_cue::config::{
     AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, BadgeVisualStyle, SystemBackdropSupport,
-    detect_system_dark_mode, system_backdrop_support,
+    detect_system_dark_mode, resolve_system_ui_font, system_backdrop_support,
 };
 use ime_cue::state_machine::{InputStatus, ScreenRect};
 use sdf::{
@@ -176,6 +176,7 @@ struct RenderKey {
     is_dark: bool,
     dpi: u32,
     badge_height_deci: u32,
+    font_family: String,
     font_size_deci: u32,
     aspect_ratio_milli: u32,
     corner_radius_milli: u32,
@@ -259,6 +260,7 @@ pub struct BadgeOverlay {
     active_key: Option<RenderKey>,
     badge_cache: Vec<CachedBadgeBitmap>,
     cached_dark_mode: Option<bool>,
+    cached_system_font: Option<String>,
     cached_monitor: Option<CachedMonitorMetrics>,
     applied_backdrop: Option<(BackdropMaterial, bool, bool)>,
     system_material_active: bool,
@@ -395,6 +397,7 @@ impl BadgeOverlay {
             active_key: None,
             badge_cache: Vec::with_capacity(BADGE_CACHE_SLOTS),
             cached_dark_mode: None,
+            cached_system_font: None,
             cached_monitor: None,
             applied_backdrop: None,
             system_material_active: false,
@@ -407,7 +410,7 @@ impl BadgeOverlay {
             current_y_offset: 0,
             no_float: false,
             float_px: 0,
-            max_opacity: 0.96,
+            max_opacity: 1.0,
             current_alpha: 0.0,
             hold_ms: 1200,
             is_shown: false,
@@ -421,7 +424,18 @@ impl BadgeOverlay {
     /// and power resume).
     pub fn invalidate_theme_cache(&mut self) {
         self.cached_dark_mode = None;
+        self.cached_system_font = None;
         self.cached_monitor = None;
+    }
+
+    fn effective_font_family(&mut self, cfg: &AppConfig) -> String {
+        if !cfg.font_family.is_empty() {
+            cfg.font_family.clone()
+        } else {
+            self.cached_system_font
+                .get_or_insert_with(resolve_system_ui_font)
+                .clone()
+        }
     }
 
     fn system_dark_mode(&mut self) -> bool {
@@ -728,6 +742,7 @@ impl BadgeOverlay {
             } else {
                 let text_style = TextDrawStyle {
                     text: key.text,
+                    font_family: &key.font_family,
                     theme: key.theme,
                     font_size,
                     dpi_scale,
@@ -862,6 +877,7 @@ impl BadgeOverlay {
             dpi_scale,
         );
 
+        let font_family = self.effective_font_family(cfg);
         let key = RenderKey {
             text,
             is_caps_arrow,
@@ -874,6 +890,7 @@ impl BadgeOverlay {
             is_dark,
             dpi,
             badge_height_deci: (cfg.badge_height * 10.0).round() as u32,
+            font_family,
             font_size_deci: (cfg.font_size * 10.0).round() as u32,
             aspect_ratio_milli: (cfg.aspect_ratio * 1000.0).round() as u32,
             corner_radius_milli: (cfg.corner_radius * 1000.0).round() as u32,
@@ -1435,6 +1452,7 @@ mod tests {
             is_dark: false,
             dpi: 96,
             badge_height_deci: 260,
+            font_family: resolve_system_ui_font(),
             font_size_deci: 120,
             aspect_ratio_milli: 1000,
             corner_radius_milli: 0,
@@ -1501,6 +1519,7 @@ mod tests {
             is_dark: false,
             dpi: 144, // 150% DPI
             badge_height_deci: 260,
+            font_family: resolve_system_ui_font(),
             font_size_deci: 120,
             aspect_ratio_milli: 1300,
             corner_radius_milli: 1000,

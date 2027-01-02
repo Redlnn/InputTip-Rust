@@ -1,7 +1,9 @@
+mod font;
 mod ipc;
 mod platform;
 mod visual;
 
+pub use font::*;
 pub use ipc::*;
 pub use platform::*;
 pub use visual::*;
@@ -208,6 +210,7 @@ pub struct AppConfig {
     pub theme: BadgeTheme,
     pub backdrop: BackdropMaterial,
     pub badge_height: f32,
+    pub font_family: String,
     pub font_size: f32,
     pub aspect_ratio: f32,
     pub corner_radius: f32,
@@ -258,11 +261,12 @@ impl Default for AppConfig {
             theme: BadgeTheme::FluentCapsule,
             backdrop: BackdropMaterial::System,
             badge_height: 26.0,
+            font_family: String::new(),
             font_size: 12.0,
             aspect_ratio: 1.0,
             corner_radius: 0.58,
             inner_border: false,
-            opacity: 0.96,
+            opacity: 1.0,
             auto_text_color: true,
             duration_ms: 1200,
 
@@ -503,7 +507,7 @@ impl AppConfig {
                 self.aspect_ratio = 1.0;
                 self.corner_radius = 0.58;
                 self.inner_border = false;
-                self.opacity = 0.96;
+                self.opacity = 1.0;
                 self.auto_text_color = true;
                 self.color_cn = [0, 120, 212];
                 self.color_en = [42, 46, 54];
@@ -517,7 +521,7 @@ impl AppConfig {
                 self.aspect_ratio = 1.3;
                 self.corner_radius = 1.0;
                 self.inner_border = false;
-                self.opacity = 0.98;
+                self.opacity = 1.0;
                 self.auto_text_color = false;
                 self.color_cn = [0, 122, 255]; // macOS Vibrant Blue (#007AFF)
                 self.color_en = [58, 58, 60]; // macOS Dark Gray (#3A3A3C)
@@ -531,7 +535,7 @@ impl AppConfig {
                 self.aspect_ratio = 1.0;
                 self.corner_radius = 0.0;
                 self.inner_border = true;
-                self.opacity = 0.96;
+                self.opacity = 1.0;
                 self.auto_text_color = true;
                 self.color_cn = [0, 120, 212];
                 self.color_en = [42, 46, 54];
@@ -545,10 +549,11 @@ impl AppConfig {
 
     pub fn sanitize(&mut self) {
         self.badge_height = sanitize_f32(self.badge_height, 26.0, 18.0, 64.0);
+        self.font_family = sanitize_font_family(&self.font_family);
         self.font_size = sanitize_f32(self.font_size, 12.0, 8.0, 32.0);
         self.aspect_ratio = sanitize_f32(self.aspect_ratio, 1.0, 0.75, 2.20);
         self.corner_radius = sanitize_f32(self.corner_radius, 0.58, 0.0, 1.0);
-        self.opacity = sanitize_f32(self.opacity, 0.96, 0.35, 1.00);
+        self.opacity = sanitize_f32(self.opacity, 1.0, 0.35, 1.00);
         self.duration_ms = self.duration_ms.clamp(350, 4000);
         self.offset_x = self.offset_x.clamp(-120, 120);
         self.offset_y = self.offset_y.clamp(-120, 120);
@@ -834,12 +839,18 @@ mod tests {
         mac.badge_height = f32::NEG_INFINITY;
         mac.opacity = f32::NAN;
         mac.font_size = f32::NAN;
+        mac.font_family = "  Consolas\r\n ".to_string();
         mac.sanitize();
         assert!(mac.aspect_ratio.is_finite() && (mac.aspect_ratio - 1.0).abs() < 0.001);
         assert!(mac.corner_radius.is_finite() && (mac.corner_radius - 0.58).abs() < 0.001);
         assert!(mac.badge_height.is_finite() && (mac.badge_height - 26.0).abs() < 0.001);
-        assert!(mac.opacity.is_finite() && (mac.opacity - 0.96).abs() < 0.001);
+        assert!(mac.opacity.is_finite() && (mac.opacity - 1.0).abs() < 0.001);
         assert!(mac.font_size.is_finite() && (mac.font_size - 12.0).abs() < 0.001);
+        assert_eq!(mac.font_family, "Consolas");
+        assert!(AppConfig::default().font_family.is_empty());
+
+        let legacy: AppConfig = toml::from_str("enabled = true\n").expect("legacy toml");
+        assert!(legacy.font_family.is_empty());
     }
 
     #[test]
