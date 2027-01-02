@@ -3,8 +3,8 @@ mod win32;
 
 pub use input_tip::config::WM_APP_SNAPSHOT_READY;
 
-use input_tip::config::{AppConfig, is_builtin_blacklisted_process};
-use input_tip::guard;
+use input_tip::config::{AppConfig, WM_APP_ANTICHEAT_RESULT, is_builtin_blacklisted_process};
+use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::ime::{
     FocusTarget, ImeDetector, ImeRuleConfig, ProcessNameCache, get_window_class,
     query_keyboard_layout_hkl, resolve_focus_target,
@@ -14,14 +14,13 @@ use input_tip::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKi
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use uia::{
-    ChromiumA11yState, UiaProbeInput, UiaProbeOutcome, WpfCaretQueryCache, build_cache_request,
-    build_follow_cache_request, create_focus_handler, probe_uia_caret_follow,
+    ChromiumA11yState, UiaProbeInput, UiaProbeOutcome, build_cache_request, create_focus_handler,
     probe_uia_focused_element,
 };
 use win32::{
@@ -76,8 +75,7 @@ impl WorkerGuardConfig {
     }
 }
 
-/// Shared pure read-only pre-check for HKL changes and synthetic KVM input settling.
-/// Used by both the daemon timer and the MTA worker to eliminate duplicate logic.
+/// Pure read-only pre-check for HKL changes and synthetic KVM input settling on the daemon timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvmPrecheckOutcome {
     Idle,
@@ -98,8 +96,8 @@ pub fn query_last_input_tick() -> Option<u32> {
 
 pub fn evaluate_kvm_or_hkl_precheck(
     prev_hkl: Option<(isize, usize)>,
-    last_raw_input_tick: &AtomicU32,
-    last_key_activity_tick: &AtomicU32,
+    last_raw_input_tick: u32,
+    last_key_activity_tick: u32,
     last_checked_kvm_tick: u32,
 ) -> KvmPrecheckOutcome {
     if let Some((prev_hwnd_raw, prev_hkl_val)) = prev_hkl {
@@ -113,16 +111,14 @@ pub fn evaluate_kvm_or_hkl_precheck(
     }
 
     let now_tick = unsafe { GetTickCount() };
-    let key_tick = last_key_activity_tick.load(Ordering::Relaxed);
-    if key_tick != 0 && now_tick.wrapping_sub(key_tick) < 1000 {
+    if last_key_activity_tick != 0 && now_tick.wrapping_sub(last_key_activity_tick) < 1000 {
         return KvmPrecheckOutcome::Idle;
     }
 
     let Some(lii_tick) = query_last_input_tick() else {
         return KvmPrecheckOutcome::Idle;
     };
-    let raw_tick = last_raw_input_tick.load(Ordering::Relaxed);
-    let synth_ahead_ms = lii_tick.wrapping_sub(raw_tick) as i32;
+    let synth_ahead_ms = lii_tick.wrapping_sub(last_raw_input_tick) as i32;
     let idle_ms = now_tick.wrapping_sub(lii_tick);
     if synth_ahead_ms > 80 && lii_tick != last_checked_kvm_tick && idle_ms >= 200 {
         KvmPrecheckOutcome::KvmInputSettled(lii_tick)
@@ -131,12 +127,13 @@ pub fn evaluate_kvm_or_hkl_precheck(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ProbeRequest {
     FocusChanged,
     ModeProbe,
     CaretFollow,
-    LightweightModeSync,
+    ModeSync { hkl_changed: bool },
+    ScanAnticheat(CompiledAnticheatList),
     Preview(Option<InputStatus>),
     SetSuspended(bool),
     Shutdown,
@@ -145,6 +142,7 @@ pub enum ProbeRequest {
 pub struct CaretWorkerHandle {
     pub req_tx: Sender<ProbeRequest>,
     pub snap_rx: Receiver<ProbeSnapshot>,
+    pub ac_res_rx: Receiver<Option<String>>,
     daemon_hwnd_shared: Arc<AtomicIsize>,
     worker_exited: Arc<AtomicBool>,
     join_handle: Option<thread::JoinHandle<()>>,
@@ -207,23 +205,11 @@ enum ChromiumWakeStage {
     MsaaWoken,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LastEditableFocus {
-    focus_hwnd: isize,
-    is_password: bool,
-    element_bounds: Option<ScreenRect>,
-    runtime_id_hash: Option<u64>,
-    caret_source: CaretSource,
-}
-
 struct ProbeWorkerState {
     self_pid: u32,
     ime_detector: ImeDetector,
     proc_cache: ProcessNameCache,
     last_observed_mode: Option<(isize, InputStatus)>,
-    last_observed_hkl: Option<(isize, usize)>,
-    last_editable_focus: Option<LastEditableFocus>,
-    last_kvm_checked_tick: u32,
     chromium_wake_stages: HashMap<isize, ChromiumWakeStage>,
     shell_retry_state: Option<(isize, Instant)>,
 }
@@ -235,9 +221,6 @@ impl ProbeWorkerState {
             ime_detector: ImeDetector::new(),
             proc_cache: ProcessNameCache::default(),
             last_observed_mode: None,
-            last_observed_hkl: None,
-            last_editable_focus: None,
-            last_kvm_checked_tick: 0,
             chromium_wake_stages: HashMap::new(),
             shell_retry_state: None,
         }
@@ -245,8 +228,6 @@ impl ProbeWorkerState {
 
     fn reset_on_suspend(&mut self) {
         self.last_observed_mode = None;
-        self.last_observed_hkl = None;
-        self.last_editable_focus = None;
         self.proc_cache.invalidate();
         self.ime_detector.invalidate_caps_cache();
     }
@@ -255,8 +236,6 @@ impl ProbeWorkerState {
 struct UiaWorkerResources {
     uia: Option<IUIAutomation>,
     cache_req: Option<IUIAutomationCacheRequest>,
-    follow_cache_req: Option<IUIAutomationCacheRequest>,
-    wpf_cache: Option<WpfCaretQueryCache>,
 }
 
 impl UiaWorkerResources {
@@ -264,27 +243,19 @@ impl UiaWorkerResources {
         let uia: Option<IUIAutomation> =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
         let cache_req = uia.as_ref().and_then(build_cache_request);
-        let follow_cache_req = uia.as_ref().and_then(build_follow_cache_request);
-        let wpf_cache = uia.as_ref().and_then(WpfCaretQueryCache::new);
-        Self {
-            uia,
-            cache_req,
-            follow_cache_req,
-            wpf_cache,
-        }
+        Self { uia, cache_req }
     }
 }
 
 pub fn spawn_caret_worker(
     daemon_hwnd: HWND,
     guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
-    last_raw_input_tick: Arc<AtomicU32>,
-    last_key_activity_tick: Arc<AtomicU32>,
     caps_dirty: Arc<AtomicBool>,
     start_suspended: bool,
 ) -> CaretWorkerHandle {
     let (req_tx, req_rx) = mpsc::channel::<ProbeRequest>();
     let (snap_tx, snap_rx) = mpsc::channel::<ProbeSnapshot>();
+    let (ac_res_tx, ac_res_rx) = mpsc::channel::<Option<String>>();
     let daemon_hwnd_shared = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
     let worker_exited = Arc::new(AtomicBool::new(false));
     let hwnd_for_worker = daemon_hwnd_shared.clone();
@@ -331,6 +302,7 @@ pub fn spawn_caret_worker(
 
             while let Ok(first_req) = req_rx.recv() {
                 let mut active_probe: Option<ProbeRequest> = None;
+                let mut pending_ac_scan: Option<CompiledAnticheatList> = None;
                 match first_req {
                     ProbeRequest::Shutdown => break,
                     ProbeRequest::SetSuspended(s) => {
@@ -339,10 +311,11 @@ pub fn spawn_caret_worker(
                             state.reset_on_suspend();
                         }
                     }
+                    ProbeRequest::ScanAnticheat(list) => pending_ac_scan = Some(list),
                     other => active_probe = Some(other),
                 }
 
-                // Coalesce burst of duplicate queued requests without losing SetSuspended transitions
+                // Coalesce burst of duplicate queued requests without losing SetSuspended or ScanAnticheat
                 while let Ok(next) = req_rx.try_recv() {
                     match next {
                         ProbeRequest::Shutdown => {
@@ -360,6 +333,9 @@ pub fn spawn_caret_worker(
                                 state.reset_on_suspend();
                             }
                         }
+                        ProbeRequest::ScanAnticheat(list) => {
+                            pending_ac_scan = Some(list);
+                        }
                         ProbeRequest::Preview(st) => {
                             active_probe = Some(ProbeRequest::Preview(st));
                         }
@@ -372,7 +348,7 @@ pub fn spawn_caret_worker(
                             if matches!(
                                 active_probe,
                                 None | Some(
-                                    ProbeRequest::LightweightModeSync | ProbeRequest::CaretFollow
+                                    ProbeRequest::ModeSync { .. } | ProbeRequest::CaretFollow
                                 )
                             ) {
                                 active_probe = Some(ProbeRequest::ModeProbe);
@@ -381,16 +357,33 @@ pub fn spawn_caret_worker(
                         ProbeRequest::CaretFollow => {
                             if matches!(
                                 active_probe,
-                                None | Some(ProbeRequest::LightweightModeSync)
+                                None | Some(ProbeRequest::ModeSync { .. })
                             ) {
                                 active_probe = Some(ProbeRequest::CaretFollow);
                             }
                         }
-                        ProbeRequest::LightweightModeSync => {
-                            if active_probe.is_none() {
-                                active_probe = Some(ProbeRequest::LightweightModeSync);
+                        ProbeRequest::ModeSync { hkl_changed } => match active_probe {
+                            None => active_probe = Some(ProbeRequest::ModeSync { hkl_changed }),
+                            Some(ProbeRequest::ModeSync { hkl_changed: prev }) => {
+                                active_probe = Some(ProbeRequest::ModeSync {
+                                    hkl_changed: prev || hkl_changed,
+                                });
                             }
-                        }
+                            _ => {}
+                        },
+                    }
+                }
+
+                // Always execute queued anti-cheat scans even while suspended (auto-paused mode
+                // relies on them to detect when the game / anti-cheat exits).
+                if let Some(list) = pending_ac_scan.take() {
+                    let hit = list.detect_running();
+                    let notify_raw = hwnd_for_worker.load(Ordering::Acquire);
+                    if notify_raw != 0 && ac_res_tx.send(hit).is_ok() {
+                        let dst = HWND(notify_raw as *mut c_void);
+                        let _ = unsafe {
+                            PostMessageW(Some(dst), WM_APP_ANTICHEAT_RESULT, WPARAM(0), LPARAM(0))
+                        };
                     }
                 }
 
@@ -401,13 +394,8 @@ pub fn spawn_caret_worker(
                     continue;
                 }
 
-                if matches!(req, ProbeRequest::LightweightModeSync) {
-                    if check_lightweight_mode_changed(
-                        &guard_cfg,
-                        &last_raw_input_tick,
-                        &last_key_activity_tick,
-                        &mut state,
-                    ) {
+                if let ProbeRequest::ModeSync { hkl_changed } = req {
+                    if should_promote_mode_sync(&guard_cfg, hkl_changed, &mut state) {
                         req = ProbeRequest::ModeProbe;
                     } else {
                         continue;
@@ -419,7 +407,8 @@ pub fn spawn_caret_worker(
                     ProbeRequest::ModeProbe => (TriggerKind::ModeProbe, None),
                     ProbeRequest::CaretFollow => (TriggerKind::CaretFollow, None),
                     ProbeRequest::Preview(st) => (TriggerKind::Preview, st),
-                    ProbeRequest::LightweightModeSync
+                    ProbeRequest::ModeSync { .. }
+                    | ProbeRequest::ScanAnticheat(_)
                     | ProbeRequest::SetSuspended(_)
                     | ProbeRequest::Shutdown => continue,
                 };
@@ -427,16 +416,12 @@ pub fn spawn_caret_worker(
                 if let Some(mut snap) =
                     execute_probe(trigger, &guard_cfg, &res, &mut state, &caps_dirty)
                 {
-                    if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
-                        if trigger != TriggerKind::CaretFollow {
+                    if trigger != TriggerKind::CaretFollow {
+                        if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
                             state.last_observed_mode = Some((snap.focus_hwnd, snap.status));
-                            let hkl =
-                                query_keyboard_layout_hkl(HWND(snap.focus_hwnd as *mut c_void));
-                            state.last_observed_hkl = (hkl != 0).then_some((snap.focus_hwnd, hkl));
+                        } else {
+                            state.last_observed_mode = None;
                         }
-                    } else if trigger != TriggerKind::CaretFollow {
-                        state.last_observed_mode = None;
-                        state.last_observed_hkl = None;
                     }
                     if let Some(st) = forced_status {
                         snap.status = st;
@@ -462,44 +447,24 @@ pub fn spawn_caret_worker(
     CaretWorkerHandle {
         req_tx,
         snap_rx,
+        ac_res_rx,
         daemon_hwnd_shared,
         worker_exited,
         join_handle: Some(join_handle),
     }
 }
 
-fn check_lightweight_mode_changed(
+fn should_promote_mode_sync(
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
-    last_raw_input_tick: &AtomicU32,
-    last_key_activity_tick: &AtomicU32,
+    hkl_changed: bool,
     state: &mut ProbeWorkerState,
 ) -> bool {
     let Some((prev_hwnd_raw, prev_status)) = state.last_observed_mode else {
         return false;
     };
-    let hkl_pair = state
-        .last_observed_hkl
-        .filter(|(h, _)| *h == prev_hwnd_raw);
 
-    let (hkl_changed, kvm_tick_to_record) = match evaluate_kvm_or_hkl_precheck(
-        hkl_pair,
-        last_raw_input_tick,
-        last_key_activity_tick,
-        state.last_kvm_checked_tick,
-    ) {
-        KvmPrecheckOutcome::Idle => return false,
-        KvmPrecheckOutcome::HklInvalidated => {
-            state.last_observed_hkl = None;
-            return false;
-        }
-        KvmPrecheckOutcome::HklChanged(new_hkl) => {
-            state.last_observed_hkl = Some((prev_hwnd_raw, new_hkl));
-            (true, None)
-        }
-        KvmPrecheckOutcome::KvmInputSettled(tick) => (false, Some(tick)),
-    };
-
-    // Only verify foreground target & game guards when HKL changed or synthetic KVM input settled
+    // Only verify foreground target & game guards after the daemon timer observed an HKL change
+    // or settled synthetic KVM input.
     let Some(target) = resolve_focus_target(&mut state.proc_cache) else {
         return false;
     };
@@ -535,9 +500,6 @@ fn check_lightweight_mode_changed(
         return true;
     }
 
-    if let Some(tick) = kvm_tick_to_record {
-        state.last_kvm_checked_tick = tick;
-    }
     let probe = state
         .ime_detector
         .detect_detailed(target.focus_hwnd, true, &ime_rules);
@@ -859,37 +821,6 @@ fn is_win32_edit_class(win32_class: &str) -> bool {
         || lower.starts_with("thunderrt6textbox")
 }
 
-/// Determines whether `TriggerKind::CaretFollow` can safely short-circuit with the pure-local
-/// Win32 `GetGUIThreadInfo` caret and skip cross-process UIA COM RPCs (e.g. GPUI, WinForms,
-/// custom Win32 editors) while still rejecting UWP/WPF and stale shared-HWND carets.
-fn should_fast_path_gui_caret_follow(
-    win32_class: &str,
-    win32_password: bool,
-    win32_readonly: bool,
-    raw_gui_caret: Option<ScreenRect>,
-    focus_hwnd: isize,
-    prev_focus: Option<LastEditableFocus>,
-    margin: i32,
-) -> bool {
-    if win32_password || win32_readonly || is_prefer_uia_class(win32_class) {
-        return false;
-    }
-    let Some(gc) = raw_gui_caret else {
-        return false;
-    };
-    let Some(prev) = prev_focus else {
-        return false;
-    };
-    if prev.focus_hwnd != focus_hwnd || prev.is_password {
-        return false;
-    }
-    prev.caret_source == CaretSource::Gui
-        || prev
-            .element_bounds
-            .map(|eb| rect_within_bounds(gc, eb, margin))
-            .unwrap_or(true)
-}
-
 fn try_fullscreen_mouse_fast_path(
     trigger: TriggerKind,
     target: &FocusTarget,
@@ -945,21 +876,11 @@ fn try_native_win32_edit_fast_path(
     win32_readonly: bool,
     is_fullscreen: bool,
     status: InputStatus,
-    state: &mut ProbeWorkerState,
 ) -> Option<ProbeSnapshot> {
     if !is_native_single_control_edit_class(win32_class) || raw_gui_caret.is_none() {
         return None;
     }
     let is_editable = !win32_readonly;
-    if trigger != TriggerKind::CaretFollow {
-        state.last_editable_focus = is_editable.then_some(LastEditableFocus {
-            focus_hwnd: target.focus_hwnd.0 as isize,
-            is_password: win32_password,
-            element_bounds: None,
-            runtime_id_hash: None,
-            caret_source: CaretSource::Gui,
-        });
-    }
     if logger::is_enabled() {
         logger::log_event(
             "probe",
@@ -993,134 +914,6 @@ fn try_native_win32_edit_fast_path(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_caret_follow_fast_path(
-    target: &FocusTarget,
-    win32_class: &str,
-    prefer_uia: bool,
-    dpi_scale: f32,
-    raw_gui_caret: Option<ScreenRect>,
-    win32_password: bool,
-    win32_readonly: bool,
-    is_fullscreen: bool,
-    chromium_render_hwnd: Option<HWND>,
-    status: InputStatus,
-    res: &UiaWorkerResources,
-    prev_focus: Option<LastEditableFocus>,
-) -> Option<ProbeSnapshot> {
-    let focus_hwnd_raw = target.focus_hwnd.0 as isize;
-    let margin = (16.0 * dpi_scale.max(1.0)).round() as i32;
-
-    if should_fast_path_gui_caret_follow(
-        win32_class,
-        win32_password,
-        win32_readonly,
-        raw_gui_caret,
-        focus_hwnd_raw,
-        prev_focus,
-        margin,
-    ) {
-        return Some(ProbeSnapshot {
-            trigger: TriggerKind::CaretFollow,
-            fg_hwnd: target.fg_hwnd.0 as isize,
-            focus_hwnd: focus_hwnd_raw,
-            element_hash: 0,
-            element_bounds: prev_focus.and_then(|f| f.element_bounds),
-            process_name: target.process_name.clone(),
-            is_editable: true,
-            is_password: false,
-            is_fullscreen,
-            terminal_awaiting_prompt: false,
-            retry_a11y_probe: false,
-            caret_rect: raw_gui_caret,
-            status,
-        });
-    }
-
-    if win32_password || win32_readonly {
-        return None;
-    }
-    let prev = prev_focus.filter(|p| p.focus_hwnd == focus_hwnd_raw && !p.is_password)?;
-
-    if prev.caret_source == CaretSource::Msaa {
-        let mc = probe_msaa_fallback(
-            target,
-            chromium_render_hwnd,
-            prev.element_bounds,
-            false,
-            margin,
-        )?;
-        return Some(ProbeSnapshot {
-            trigger: TriggerKind::CaretFollow,
-            fg_hwnd: target.fg_hwnd.0 as isize,
-            focus_hwnd: focus_hwnd_raw,
-            element_hash: 0,
-            element_bounds: prev.element_bounds,
-            process_name: target.process_name.clone(),
-            is_editable: true,
-            is_password: false,
-            is_fullscreen,
-            terminal_awaiting_prompt: false,
-            retry_a11y_probe: false,
-            caret_rect: Some(mc),
-            status,
-        });
-    }
-
-    if let (Some(uia), Some(follow_req)) = (res.uia.as_ref(), res.follow_cache_req.as_ref()) {
-        let follow = probe_uia_caret_follow(
-            uia,
-            follow_req,
-            res.wpf_cache.as_ref(),
-            win32_class,
-            prefer_uia,
-            dpi_scale,
-            raw_gui_caret,
-        );
-        // If UIA focus failed or shifted off the tracked control (e.g. SPA modal closed / page
-        // navigated back to RootWebArea), fall through to full probe so disappearance hides fast.
-        if !follow.succeeded {
-            return None;
-        }
-        if let (Some(prev_rid), Some(cur_rid)) = (prev.runtime_id_hash, follow.runtime_id_hash)
-            && prev_rid != cur_rid
-        {
-            return None;
-        }
-        let bounds = follow.element_bounds.or(prev.element_bounds);
-        let gui_caret = raw_gui_caret.filter(|gc| {
-            bounds
-                .map(|eb| rect_within_bounds(*gc, eb, margin))
-                .unwrap_or(true)
-        });
-        let caret_rect = if prefer_uia {
-            follow.caret.or(gui_caret)
-        } else {
-            gui_caret.or(follow.caret)
-        };
-        if caret_rect.is_none() && !follow.is_password {
-            return None;
-        }
-        return Some(ProbeSnapshot {
-            trigger: TriggerKind::CaretFollow,
-            fg_hwnd: target.fg_hwnd.0 as isize,
-            focus_hwnd: focus_hwnd_raw,
-            element_hash: 0,
-            element_bounds: bounds,
-            process_name: target.process_name.clone(),
-            is_editable: true,
-            is_password: follow.is_password,
-            is_fullscreen,
-            terminal_awaiting_prompt: false,
-            retry_a11y_probe: false,
-            caret_rect,
-            status,
-        });
-    }
-
-    None
-}
-
 fn execute_probe(
     trigger: TriggerKind,
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
@@ -1129,9 +922,6 @@ fn execute_probe(
     caps_dirty: &AtomicBool,
 ) -> Option<ProbeSnapshot> {
     let Some(target) = resolve_focus_target(&mut state.proc_cache) else {
-        if trigger != TriggerKind::CaretFollow {
-            state.last_editable_focus = None;
-        }
         return Some(empty_snapshot(
             trigger,
             String::new(),
@@ -1151,9 +941,6 @@ fn execute_probe(
 
     // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
     if let Some(reason) = guard_eval.bypass_reason {
-        if trigger != TriggerKind::CaretFollow {
-            state.last_editable_focus = None;
-        }
         if logger::is_enabled() {
             logger::log_event(
                 "guard",
@@ -1184,7 +971,6 @@ fn execute_probe(
         ImeResolution::Status(st) => st,
         ImeResolution::DropSilently => return None,
         ImeResolution::EmitInactive { retry_shell } => {
-            state.last_editable_focus = None;
             let fallback = state
                 .last_observed_mode
                 .map(|(_, s)| s)
@@ -1226,7 +1012,6 @@ fn execute_probe(
         win32_readonly,
         is_fullscreen,
         status,
-        state,
     ) {
         return Some(snap);
     }
@@ -1244,25 +1029,6 @@ fn execute_probe(
     } else {
         None
     };
-
-    if trigger == TriggerKind::CaretFollow
-        && let Some(snap) = try_caret_follow_fast_path(
-            &target,
-            &win32_class,
-            prefer_uia,
-            dpi_scale,
-            raw_gui_caret,
-            win32_password,
-            win32_readonly,
-            is_fullscreen,
-            chromium_render_hwnd,
-            status,
-            res,
-            state.last_editable_focus,
-        )
-    {
-        return Some(snap);
-    }
 
     run_full_caret_probe(
         trigger,
@@ -1320,7 +1086,7 @@ fn run_full_caret_probe(
             raw_gui_caret,
             chromium_render_hwnd,
         };
-        probe_uia_focused_element(uia, cache_req, res.wpf_cache.as_ref(), &input)
+        probe_uia_focused_element(uia, cache_req, &input)
     } else {
         UiaProbeOutcome::default()
     };
@@ -1375,16 +1141,6 @@ fn run_full_caret_probe(
         msaa_caret.is_some(),
         is_win32_edit,
     );
-
-    if trigger != TriggerKind::CaretFollow {
-        state.last_editable_focus = (is_editable && focus_hwnd_raw != 0).then_some(LastEditableFocus {
-            focus_hwnd: focus_hwnd_raw,
-            is_password,
-            element_bounds: uia_out.element_bounds,
-            runtime_id_hash: uia_out.runtime_id_hash,
-            caret_source,
-        });
-    }
 
     let retry_a11y_probe = (!is_editable || caret_rect.is_none())
         && !any_readonly
@@ -1585,108 +1341,5 @@ mod tests {
             resolve_caret_and_source(true, Some(gui_rect), Some(uia_rect), Some(msaa_rect), None),
             (Some(uia_rect), CaretSource::Uia)
         );
-    }
-
-    #[test]
-    fn caret_follow_gui_fast_path_accepts_custom_windows_and_rejects_wpf_uwp_and_stale_carets() {
-        let caret = ScreenRect {
-            left: 200,
-            top: 300,
-            right: 202,
-            bottom: 320,
-        };
-        let bounds = ScreenRect {
-            left: 180,
-            top: 280,
-            right: 600,
-            bottom: 340,
-        };
-        let gui_focus = Some(LastEditableFocus {
-            focus_hwnd: 0x1234,
-            is_password: false,
-            element_bounds: Some(bounds),
-            runtime_id_hash: None,
-            caret_source: CaretSource::Gui,
-        });
-
-        assert!(should_fast_path_gui_caret_follow(
-            "Zed::Window",
-            false,
-            false,
-            Some(caret),
-            0x1234,
-            gui_focus,
-            16
-        ));
-        assert!(should_fast_path_gui_caret_follow(
-            "WindowsForms10.Window.8.app.0",
-            false,
-            false,
-            Some(caret),
-            0x1234,
-            gui_focus,
-            16
-        ));
-
-        assert!(!should_fast_path_gui_caret_follow(
-            "HwndWrapper[App;;123]",
-            false,
-            false,
-            Some(caret),
-            0x1234,
-            gui_focus,
-            16
-        ));
-        assert!(!should_fast_path_gui_caret_follow(
-            "Windows.UI.Core.CoreWindow",
-            false,
-            false,
-            Some(caret),
-            0x1234,
-            gui_focus,
-            16
-        ));
-
-        let stale_caret = ScreenRect {
-            left: 20,
-            top: 20,
-            right: 22,
-            bottom: 40,
-        };
-        let uia_focus = Some(LastEditableFocus {
-            focus_hwnd: 0x1234,
-            is_password: false,
-            element_bounds: Some(bounds),
-            runtime_id_hash: Some(0xABCD),
-            caret_source: CaretSource::Uia,
-        });
-        assert!(!should_fast_path_gui_caret_follow(
-            "Chrome_WidgetWin_1",
-            false,
-            false,
-            Some(stale_caret),
-            0x1234,
-            uia_focus,
-            16
-        ));
-
-        assert!(!should_fast_path_gui_caret_follow(
-            "Zed::Window",
-            true,
-            false,
-            Some(caret),
-            0x1234,
-            gui_focus,
-            16
-        ));
-        assert!(!should_fast_path_gui_caret_follow(
-            "Zed::Window",
-            false,
-            false,
-            Some(caret),
-            0x9999,
-            gui_focus,
-            16
-        ));
     }
 }

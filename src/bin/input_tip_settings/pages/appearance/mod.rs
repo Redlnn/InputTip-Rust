@@ -7,10 +7,12 @@ pub(crate) use color_palette::{ColorSlot, build_color_palette_card};
 pub(crate) use preview::{build_live_badge_preview, build_live_preview_card, preview_state_info};
 
 use crate::widgets::{
-    ConfigStore, cls, divided_stack, format_px, format_ratio, rgb_col, rgba_col, section_card,
-    selectable_option_card, slider_setting_row, switch_setting_row,
+    ConfigStore, cls, disabled_option_card, divided_stack, format_px, format_ratio, rgb_col,
+    rgba_col, section_card, selectable_option_card, slider_setting_row, switch_setting_row,
 };
-use input_tip::config::{AppConfig, BackdropMaterial, BadgeTheme};
+use input_tip::config::{
+    AppConfig, BackdropMaterial, BadgeTheme, SystemBackdropSupport, system_backdrop_support,
+};
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
 
@@ -37,22 +39,48 @@ pub(crate) fn build_appearance_page(
 
 fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
+    let backdrop_support = system_backdrop_support();
+    let system_supported = backdrop_support.is_supported();
+
     let preset_cards: Vec<AnyElement> = [
-        (BadgeTheme::FluentCapsule, "圆角系统材质 · 自适应深浅"),
+        (
+            BadgeTheme::FluentCapsule,
+            if system_supported {
+                "圆角系统材质 · 自适应深浅"
+            } else {
+                "圆角纯色卡片 · 经典蓝"
+            },
+        ),
         (BadgeTheme::MacOsPill, "1.3:1 彩色胶囊 · 全圆角"),
-        (BadgeTheme::Win8Classic, "直角系统材质 · 经典内边框"),
+        (
+            BadgeTheme::Win8Classic,
+            if system_supported {
+                "直角系统材质 · 经典内边框"
+            } else {
+                "直角纯色卡片 · 经典内边框"
+            },
+        ),
     ]
     .into_iter()
     .map(|(preset, desc)| {
         let selected = computed(move || cfg_sig.with(|c| c.theme == preset));
         let (tw, th, tr, bg, fg, bdr, has_inner) = match preset {
-            BadgeTheme::FluentCapsule => (
+            BadgeTheme::FluentCapsule if system_supported => (
                 26.0,
                 26.0,
                 6.0,
                 rgba_col([236, 240, 247], 0.92),
                 rgb_col([28, 32, 40]),
                 rgba_col([0, 0, 0], 0.14),
+                false,
+            ),
+            BadgeTheme::FluentCapsule => (
+                26.0,
+                26.0,
+                7.5,
+                rgb_col([0, 120, 212]),
+                rgb_col([255, 255, 255]),
+                rgba_col([255, 255, 255], 0.22),
                 false,
             ),
             BadgeTheme::MacOsPill => (
@@ -64,13 +92,22 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
                 rgba_col([255, 255, 255], 0.12),
                 false,
             ),
-            BadgeTheme::Win8Classic => (
+            BadgeTheme::Win8Classic if system_supported => (
                 26.0,
                 26.0,
                 0.0,
                 rgba_col([236, 240, 247], 0.92),
                 rgb_col([28, 32, 40]),
                 rgba_col([0, 0, 0], 0.18),
+                true,
+            ),
+            BadgeTheme::Win8Classic => (
+                26.0,
+                26.0,
+                0.0,
+                rgb_col([0, 120, 212]),
+                rgb_col([255, 255, 255]),
+                rgba_col([255, 255, 255], 0.28),
                 true,
             ),
         };
@@ -87,12 +124,17 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
             .justify_center()
             .app_class(cls("shadow-sm"));
         if has_inner {
+            let inner_bdr = if system_supported {
+                rgba_col([0, 0, 0], 0.24)
+            } else {
+                rgba_col([255, 255, 255], 0.36)
+            };
             thumb = thumb.child(
                 view()
                     .absolute()
                     .inset(px(2.5))
                     .border_1()
-                    .border_color(rgba_col([0, 0, 0], 0.24))
+                    .border_color(inner_bdr)
                     .pointer_events(PointerEvents::None),
             );
         }
@@ -117,7 +159,14 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
                     cls("border border-border bg-card hover:bg-accent/50 outline-none focus-visible:ring-2 focus-visible:ring-ring")
                 }
             })
-            .on_press(move || store.commit(|c| c.apply_theme_preset(preset)))
+            .on_press(move || {
+                store.commit(|c| {
+                    c.apply_theme_preset(preset);
+                    if !system_supported {
+                        c.backdrop = BackdropMaterial::Solid;
+                    }
+                });
+            })
             .child(
                 view()
                     .w_full()
@@ -156,21 +205,44 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
     })
     .collect();
 
-    let mat_buttons: Vec<AnyElement> = [
-        (
-            BackdropMaterial::System,
-            "Win11 原生云母 / Win10 亚克力，自动跟随系统深浅色",
+    let system_card = match backdrop_support {
+        SystemBackdropSupport::MicaAlt => {
+            let selected = computed(move || {
+                cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::System)
+            });
+            selectable_option_card(
+                BackdropMaterial::System.label(),
+                Some("Win11 原生 Mica Alt 材质，自动跟随系统深浅色"),
+                selected,
+                move || store.commit(|c| c.backdrop = BackdropMaterial::System),
+            )
+        }
+        SystemBackdropSupport::MicaOnly => {
+            let selected = computed(move || {
+                cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::System)
+            });
+            selectable_option_card(
+                BackdropMaterial::System.label(),
+                Some("Win11 原生 Mica 材质（当前系统版本不支持 Mica Alt），跟随系统深浅色"),
+                selected,
+                move || store.commit(|c| c.backdrop = BackdropMaterial::System),
+            )
+        }
+        SystemBackdropSupport::Unsupported => disabled_option_card(
+            BackdropMaterial::System.label(),
+            "仅 Win11",
+            Some("需要 Windows 11 及以上系统，当前系统不支持系统材质"),
         ),
-        (BackdropMaterial::Solid, "纯色卡片，支持任意圆角与柔和投影"),
-    ]
-    .into_iter()
-    .map(|(mat, desc)| {
-        let selected = computed(move || cfg_sig.with(|c| c.backdrop == mat));
-        selectable_option_card(mat.label(), Some(desc), selected, move || {
-            store.commit(|c| c.backdrop = mat);
-        })
-    })
-    .collect();
+    };
+    let solid_selected =
+        computed(move || cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::Solid));
+    let solid_card = selectable_option_card(
+        BackdropMaterial::Solid.label(),
+        Some("纯色卡片，支持任意圆角、透明度与柔和投影"),
+        solid_selected,
+        move || store.commit(|c| c.backdrop = BackdropMaterial::Solid),
+    );
+    let mat_buttons = vec![system_card, solid_card];
 
     section_card(
         "预设与材质",
@@ -201,7 +273,8 @@ fn build_presets_and_material_card(store: ConfigStore) -> AnyElement {
 
 fn build_geometry_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
-    let is_sys = computed(move || cfg_sig.with(|c| c.backdrop.is_system_material()));
+    let system_supported = system_backdrop_support().is_supported();
+    let is_sys = computed(move || cfg_sig.with(|c| c.effective_backdrop().is_system_material()));
 
     let ratio_block = view()
         .flex_col()
@@ -239,7 +312,11 @@ fn build_geometry_card(store: ConfigStore) -> AnyElement {
         .gap_2()
         .child(slider_setting_row(
             "圆角",
-            Some("系统材质下 0% 为 Win8 直角，大于 5% 启用 Windows 原生小圆角"),
+            Some(if system_supported {
+                "系统材质下 0% 为 Win8 直角，大于 5% 启用 Windows 原生小圆角"
+            } else {
+                "控制浮窗圆角弧度，0% 为直角，100% 为胶囊圆角"
+            }),
             move || format!("{}%", (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as i32),
             move || (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as f64,
             0.0,
@@ -267,32 +344,12 @@ fn build_geometry_card(store: ConfigStore) -> AnyElement {
 
     let material_tail = dynamic(move || {
         if is_sys.get() {
-            view()
-                .flex_col()
-                .gap_4()
-                .child(slider_setting_row(
-                    "材质染色",
-                    Some("将当前输入法状态颜色以半透明色调混入系统材质表面"),
-                    move || {
-                        format!(
-                            "{}%",
-                            (cfg_sig.with(|c| c.material_tint) * 100.0).round() as i32
-                        )
-                    },
-                    move || (cfg_sig.with(|c| c.material_tint) * 100.0).round() as f64,
-                    0.0,
-                    60.0,
-                    1.0,
-                    move |v| store.preview(|c| c.material_tint = (v as f32) / 100.0),
-                    move |v| store.commit(|c| c.material_tint = (v as f32) / 100.0),
-                ))
-                .child(switch_setting_row(
-                    "文字自动适配深浅色",
-                    Some("系统材质下自动选择高对比度文字颜色，关闭后固定使用下方文字配色"),
-                    move || cfg_sig.with(|c| c.auto_text_color),
-                    move |v| store.commit(|c| c.auto_text_color = v),
-                ))
-                .into_element()
+            switch_setting_row(
+                "文字自动适配深浅色",
+                Some("系统材质下自动选择高对比度文字颜色，关闭后固定使用下方文字配色"),
+                move || cfg_sig.with(|c| c.auto_text_color),
+                move |v| store.commit(|c| c.auto_text_color = v),
+            )
         } else {
             slider_setting_row(
                 "不透明度",

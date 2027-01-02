@@ -78,9 +78,8 @@ pub(crate) const COLOR_SWATCHES: [[u8; 3]; 12] = [
 /// Floating popover color picker using NSH's built-in `ui::popover()` + `nsh_base::color_picker()`.
 pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
-    let tint_inactive_hint = computed(move || {
-        cfg_sig.with(|c| c.backdrop.is_system_material() && c.material_tint < 0.01)
-    });
+    let system_material_hint =
+        computed(move || cfg_sig.with(|c| c.effective_backdrop().is_system_material()));
 
     let chips: Vec<AnyElement> = ColorSlot::ALL
         .into_iter()
@@ -232,14 +231,14 @@ pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
             .flex_col()
             .gap_3()
             .child(dynamic(move || {
-                tint_inactive_hint.get().then(|| {
+                system_material_hint.get().then(|| {
                     view()
                         .px_3()
                         .py_2()
                         .rounded_md()
                         .app_class(cls("border border-border bg-muted/40"))
                         .child(
-                            text("当前使用「系统材质」且材质染色为 0%，状态背景色暂不显现；调高上方「材质染色」或切换为「纯色卡片」后即可看到配色变化。")
+                            text("当前使用「系统材质」，状态背景色仅在「纯色卡片」模式下生效；文字配色可在关闭「文字自动适配深浅色」后生效。")
                                 .app_class(cls("text-xs text-muted-foreground")),
                         )
                         .into_element()

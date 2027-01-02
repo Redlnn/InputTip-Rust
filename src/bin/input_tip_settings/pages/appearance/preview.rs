@@ -222,7 +222,7 @@ pub(crate) fn build_live_badge_preview(
             spec.is_caps_arrow,
             spec.rgb,
             &cfg,
-            cfg.backdrop.is_system_material(),
+            cfg.effective_backdrop().is_system_material(),
             is_dark,
             1.0,
         );

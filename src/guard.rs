@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::null_mut;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -13,7 +11,6 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
@@ -28,23 +25,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-/// Cached flag set once if `EnumDeviceDrivers` returns all-NULL image bases
-/// (Win11 24H2+ non-admin restriction) so subsequent scans short-circuit in O(1).
-static PSAPI_DRIVERS_BLOCKED: AtomicBool = AtomicBool::new(false);
-
 /// Precompiled zero-allocation anti-cheat lookup table rebuilt only on config load/reload.
 #[derive(Debug, Default, Clone)]
 pub struct CompiledAnticheatList {
     processes: HashSet<String>,
     scm_services: Vec<(String, Vec<u16>)>,
-    drivers: HashSet<String>,
 }
 
 impl CompiledAnticheatList {
     pub fn from_list(anticheat_list: &[String]) -> Self {
         let mut processes = HashSet::new();
         let mut scm_services = Vec::new();
-        let mut drivers = HashSet::new();
+        let mut seen_drivers = HashSet::new();
 
         for item in anticheat_list {
             let trimmed = item.trim();
@@ -53,7 +45,7 @@ impl CompiledAnticheatList {
             }
             let lower = trimmed.to_ascii_lowercase();
             if let Some(stem) = lower.strip_suffix(".sys") {
-                if !stem.is_empty() && drivers.insert(lower.clone()) {
+                if !stem.is_empty() && seen_drivers.insert(lower.clone()) {
                     let wide: Vec<u16> = stem.encode_utf16().chain(std::iter::once(0)).collect();
                     scm_services.push((lower, wide));
                 }
@@ -65,17 +57,16 @@ impl CompiledAnticheatList {
         Self {
             processes,
             scm_services,
-            drivers,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.processes.is_empty() && self.drivers.is_empty()
+        self.processes.is_empty() && self.scm_services.is_empty()
     }
 
-    /// Scans running anti-cheat processes and game-loaded kernel drivers (`.sys`) using only
-    /// read-only, zero-intrusion APIs (`TH32CS_SNAPPROCESS`, `SC_MANAGER_CONNECT` +
-    /// `SERVICE_QUERY_STATUS`, and opportunistic `EnumDeviceDrivers`).
+    /// Scans running anti-cheat processes and game-loaded kernel driver services (`.sys`) using
+    /// only read-only, zero-intrusion APIs (`TH32CS_SNAPPROCESS` and `SC_MANAGER_CONNECT` +
+    /// `SERVICE_QUERY_STATUS`).
     ///
     /// Never calls `OpenProcess` or `CreateFileW` on any game or anti-cheat handle.
     pub fn detect_running(&self) -> Option<String> {
@@ -87,8 +78,8 @@ impl CompiledAnticheatList {
         {
             return Some(hit);
         }
-        if !self.drivers.is_empty()
-            && let Some(hit) = detect_running_kernel_driver(&self.scm_services, &self.drivers)
+        if !self.scm_services.is_empty()
+            && let Some(hit) = detect_running_driver_via_scm(&self.scm_services)
         {
             return Some(hit);
         }
@@ -166,18 +157,6 @@ fn detect_running_process(process_set: &HashSet<String>) -> Option<String> {
     }
 }
 
-fn detect_running_kernel_driver(
-    scm_services: &[(String, Vec<u16>)],
-    driver_set: &HashSet<String>,
-) -> Option<String> {
-    // Layer 1: Read-only Service Control Manager check (works non-admin on Win10 & Win11 24H2+)
-    if let Some(hit) = detect_running_driver_via_scm(scm_services) {
-        return Some(hit);
-    }
-    // Layer 2: Opportunistic EnumDeviceDrivers fallback (catches renamed service names where allowed)
-    detect_running_driver_via_psapi(driver_set)
-}
-
 fn detect_running_driver_via_scm(scm_services: &[(String, Vec<u16>)]) -> Option<String> {
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
@@ -207,65 +186,6 @@ fn detect_running_driver_via_scm(scm_services: &[(String, Vec<u16>)]) -> Option<
 
         let _ = CloseServiceHandle(scm);
         matched
-    }
-}
-
-fn detect_running_driver_via_psapi(driver_set: &HashSet<String>) -> Option<String> {
-    if PSAPI_DRIVERS_BLOCKED.load(Ordering::Relaxed) {
-        return None;
-    }
-    unsafe {
-        let mut stack_drivers = [null_mut::<c_void>(); 512];
-        let mut heap_drivers: Vec<*mut c_void> = Vec::new();
-        let mut needed: u32 = 0;
-        let cb = (stack_drivers.len() * size_of::<*mut c_void>()) as u32;
-        if EnumDeviceDrivers(stack_drivers.as_mut_ptr(), cb, &mut needed).is_err() {
-            return None;
-        }
-
-        let total = (needed as usize) / size_of::<*mut c_void>();
-        let slice: &[*mut c_void] = if total > stack_drivers.len() && total <= 8192 {
-            heap_drivers.resize(total, null_mut());
-            let cb2 = (heap_drivers.len() * size_of::<*mut c_void>()) as u32;
-            if EnumDeviceDrivers(heap_drivers.as_mut_ptr(), cb2, &mut needed).is_err() {
-                return None;
-            }
-            let count = ((needed as usize) / size_of::<*mut c_void>()).min(heap_drivers.len());
-            &heap_drivers[..count]
-        } else {
-            let count = total.min(stack_drivers.len());
-            &stack_drivers[..count]
-        };
-
-        let mut saw_non_null = false;
-        let mut name_buf = [0u16; 260];
-        let mut ascii_buf = [0u8; 260];
-        for &addr in slice {
-            if addr.is_null() {
-                continue;
-            }
-            saw_non_null = true;
-            let len = GetDeviceDriverBaseNameW(addr, &mut name_buf);
-            if len > 0 {
-                let wide = &name_buf[..len as usize];
-                if let Some(lower) = utf16_ascii_lower_stack(wide, &mut ascii_buf) {
-                    if driver_set.contains(lower) {
-                        return Some(lower.to_string());
-                    }
-                } else {
-                    let lower = String::from_utf16_lossy(wide).to_ascii_lowercase();
-                    if driver_set.contains(&lower) {
-                        return Some(lower);
-                    }
-                }
-            }
-        }
-
-        if !slice.is_empty() && !saw_non_null {
-            // Win11 24H2+ zeroes all driver addresses for non-admin callers; skip future retries.
-            PSAPI_DRIVERS_BLOCKED.store(true, Ordering::Relaxed);
-        }
-        None
     }
 }
 
@@ -575,9 +495,19 @@ mod tests {
         assert!(compiled.processes.contains("alphaguard.exe"));
         assert!(compiled.processes.contains("demo_ac.exe"));
         assert_eq!(compiled.processes.len(), 2);
-        assert!(compiled.drivers.contains("sampledrv.sys"));
-        assert!(compiled.drivers.contains("betadrv.sys"));
         assert_eq!(compiled.scm_services.len(), 2);
+        assert!(
+            compiled
+                .scm_services
+                .iter()
+                .any(|(name, _)| name == "sampledrv.sys")
+        );
+        assert!(
+            compiled
+                .scm_services
+                .iter()
+                .any(|(name, _)| name == "betadrv.sys")
+        );
 
         let mut buf = [0u8; 260];
         let wide: Vec<u16> = "SampleDrv.SYS".encode_utf16().collect();

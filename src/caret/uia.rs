@@ -14,7 +14,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
@@ -76,45 +76,6 @@ pub(super) fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCa
     }
 }
 
-/// Minimal cache request used strictly during `CaretFollow` on UIA-only controls: omits
-/// `ValuePattern`, `TextEditPattern`, and string properties to avoid redundant cross-process
-/// `GetPatternProvider` RPCs while tracking caret geometry.
-pub(super) fn build_follow_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
-    unsafe {
-        let req = uia.CreateCacheRequest().ok()?;
-        let _ = req.AddProperty(UIA_ControlTypePropertyId);
-        let _ = req.AddProperty(UIA_RuntimeIdPropertyId);
-        let _ = req.AddProperty(UIA_IsPasswordPropertyId);
-        let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
-        let _ = req.AddPattern(UIA_TextPattern2Id);
-        let _ = req.AddPattern(UIA_TextPatternId);
-        Some(req)
-    }
-}
-
-/// Pre-built COM condition & cache request for WPF `WpfCaret` descendant lookup so we never
-/// allocate 3 fresh COM objects on every 85ms `CaretFollow` tick.
-pub(super) struct WpfCaretQueryCache {
-    cache: IUIAutomationCacheRequest,
-    cond: IUIAutomationCondition,
-}
-
-impl WpfCaretQueryCache {
-    pub(super) fn new(uia: &IUIAutomation) -> Option<Self> {
-        unsafe {
-            let cache = uia.CreateCacheRequest().ok()?;
-            let raw_cond = uia.RawViewCondition().ok()?;
-            let _ = cache.SetTreeFilter(&raw_cond);
-            let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
-            let val = VARIANT::from(BSTR::from("WpfCaret"));
-            let cond = uia
-                .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
-                .ok()?;
-            Some(Self { cache, cond })
-        }
-    }
-}
-
 #[inline]
 fn should_skip_uia_caret(prefer_uia: bool, valid_gui_in_el: Option<ScreenRect>) -> bool {
     !prefer_uia && valid_gui_in_el.is_some()
@@ -123,106 +84,6 @@ fn should_skip_uia_caret(prefer_uia: bool, valid_gui_in_el: Option<ScreenRect>) 
 #[inline]
 fn scaled_margin(dpi_scale: f32, base_px: f32) -> i32 {
     (base_px * dpi_scale.max(1.0)).round() as i32
-}
-
-#[derive(Default)]
-pub(super) struct UiaFollowOutcome {
-    pub succeeded: bool,
-    pub runtime_id_hash: Option<u64>,
-    pub caret: Option<ScreenRect>,
-    pub element_bounds: Option<ScreenRect>,
-    pub is_password: bool,
-}
-
-pub(super) fn probe_uia_caret_follow(
-    uia: &IUIAutomation,
-    follow_cache_req: &IUIAutomationCacheRequest,
-    wpf_cache: Option<&WpfCaretQueryCache>,
-    win32_class: &str,
-    prefer_uia: bool,
-    dpi_scale: f32,
-    raw_gui_caret: Option<ScreenRect>,
-) -> UiaFollowOutcome {
-    let mut out = UiaFollowOutcome::default();
-    let Ok(el) = (unsafe { uia.GetFocusedElementBuildCache(follow_cache_req) }) else {
-        return out;
-    };
-
-    out.succeeded = true;
-    let ctrl_type = unsafe { el.CachedControlType() }.unwrap_or_default();
-    out.runtime_id_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
-        .ok()
-        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v));
-
-    out.is_password = unsafe { el.CachedIsPassword() }
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
-    if out.is_password {
-        return out;
-    }
-
-    let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
-    let sr = ScreenRect {
-        left: br_raw.left,
-        top: br_raw.top,
-        right: br_raw.right,
-        bottom: br_raw.bottom,
-    };
-    if sr.is_valid()
-        && br_raw.right.saturating_sub(br_raw.left) > 4
-        && br_raw.bottom.saturating_sub(br_raw.top) > 4
-    {
-        out.element_bounds = Some(sr);
-    }
-
-    let margin = scaled_margin(dpi_scale, 16.0);
-    let valid_gui_in_el = raw_gui_caret.filter(|gc| {
-        out.element_bounds
-            .map(|eb| rect_within_bounds(*gc, eb, margin))
-            .unwrap_or(true)
-    });
-    let skip_uia_caret = should_skip_uia_caret(prefer_uia, valid_gui_in_el);
-
-    if !skip_uia_caret
-        && let Ok(tp2) =
-            unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
-    {
-        let mut is_active = BOOL(0);
-        if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) }
-            && is_active.as_bool()
-        {
-            out.caret = extract_range_rect(&range, out.element_bounds, dpi_scale);
-        }
-    }
-
-    if !skip_uia_caret
-        && out.caret.is_none()
-        && let Ok(tp) =
-            unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-        && let Ok(sel) = unsafe { tp.GetSelection() }
-        && let Ok(len) = unsafe { sel.Length() }
-        && len > 0
-        && let Ok(range) = unsafe { sel.GetElement(len - 1) }
-    {
-        let _ = unsafe {
-            range.MoveEndpointByRange(
-                TextPatternRangeEndpoint_Start,
-                &range,
-                TextPatternRangeEndpoint_End,
-            )
-        };
-        out.caret = extract_range_rect(&range, out.element_bounds, dpi_scale);
-    }
-
-    if !skip_uia_caret
-        && out.caret.is_none()
-        && win32_class.starts_with("HwndWrapper[")
-        && let Some(wc) = wpf_cache
-    {
-        out.caret = find_wpf_caret(wc, &el);
-    }
-
-    out
 }
 
 pub(super) struct UiaProbeInput<'a> {
@@ -260,7 +121,6 @@ pub(super) struct UiaProbeOutcome {
     pub password: bool,
     pub readonly: bool,
     pub element_hash: u64,
-    pub runtime_id_hash: Option<u64>,
     pub caret: Option<ScreenRect>,
     pub msaa_caret: Option<ScreenRect>,
     pub synthesized_edit_caret: Option<ScreenRect>,
@@ -366,7 +226,6 @@ fn classify_uia_editable_and_terminal(
 pub(super) fn probe_uia_focused_element(
     uia: &IUIAutomation,
     cache_req: &IUIAutomationCacheRequest,
-    wpf_cache: Option<&WpfCaretQueryCache>,
     input: &UiaProbeInput<'_>,
 ) -> UiaProbeOutcome {
     let mut out = UiaProbeOutcome::default();
@@ -397,20 +256,20 @@ pub(super) fn probe_uia_focused_element(
     }
 
     let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
-    out.runtime_id_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
+    out.element_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
         .ok()
-        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v));
-    out.element_hash = out.runtime_id_hash.unwrap_or_else(|| {
-        hash_cached_element_identity(
-            ctrl_type.0,
-            &uia_cls,
-            &auto_id,
-            br_raw.left,
-            br_raw.top,
-            br_raw.right,
-            br_raw.bottom,
-        )
-    });
+        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v))
+        .unwrap_or_else(|| {
+            hash_cached_element_identity(
+                ctrl_type.0,
+                &uia_cls,
+                &auto_id,
+                br_raw.left,
+                br_raw.top,
+                br_raw.right,
+                br_raw.bottom,
+            )
+        });
 
     let sr = ScreenRect {
         left: br_raw.left,
@@ -570,9 +429,8 @@ pub(super) fn probe_uia_focused_element(
         && out.msaa_caret.is_none()
         && input.win32_class.starts_with("HwndWrapper[")
         && (ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_DocumentControlTypeId)
-        && let Some(wc) = wpf_cache
     {
-        wpf_caret = find_wpf_caret(wc, &el);
+        wpf_caret = find_wpf_caret(uia, &el);
     }
     if wpf_caret.is_some() {
         out.caret = wpf_caret;
@@ -946,26 +804,32 @@ fn synthesize_edit_box_caret(
     rect.is_valid().then_some(rect)
 }
 
-fn find_wpf_caret(
-    wpf_cache: &WpfCaretQueryCache,
-    focused_el: &IUIAutomationElement,
-) -> Option<ScreenRect> {
-    let caret_el = unsafe {
-        focused_el.FindFirstBuildCache(TreeScope_Descendants, &wpf_cache.cond, &wpf_cache.cache)
-    }
-    .ok()?;
-    let rc = unsafe { caret_el.CachedBoundingRectangle() }.ok()?;
-    let h = rc.bottom.saturating_sub(rc.top);
-    if h > 1 {
-        let sr = ScreenRect {
-            left: rc.left,
-            top: rc.top,
-            right: rc.right.max(rc.left.saturating_add(1)),
-            bottom: rc.bottom,
-        };
-        sr.is_valid().then_some(sr)
-    } else {
-        None
+fn find_wpf_caret(uia: &IUIAutomation, focused_el: &IUIAutomationElement) -> Option<ScreenRect> {
+    unsafe {
+        let cache = uia.CreateCacheRequest().ok()?;
+        let raw_cond = uia.RawViewCondition().ok()?;
+        let _ = cache.SetTreeFilter(&raw_cond);
+        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+        let val = VARIANT::from(BSTR::from("WpfCaret"));
+        let cond = uia
+            .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
+            .ok()?;
+        let caret_el = focused_el
+            .FindFirstBuildCache(TreeScope_Descendants, &cond, &cache)
+            .ok()?;
+        let rc = caret_el.CachedBoundingRectangle().ok()?;
+        let h = rc.bottom.saturating_sub(rc.top);
+        if h > 1 {
+            let sr = ScreenRect {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right.max(rc.left.saturating_add(1)),
+                bottom: rc.bottom,
+            };
+            sr.is_valid().then_some(sr)
+        } else {
+            None
+        }
     }
 }
 

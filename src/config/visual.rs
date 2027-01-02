@@ -92,16 +92,15 @@ impl BadgeVisualStyle {
             dpi_scale,
         );
 
-        let effective_fg =
-            if system_material_active && cfg.auto_text_color && cfg.material_tint < 0.45 {
-                if is_dark {
-                    [246, 248, 252]
-                } else {
-                    [24, 28, 36]
-                }
+        let effective_fg = if system_material_active && cfg.auto_text_color {
+            if is_dark {
+                [246, 248, 252]
             } else {
-                cfg.color_text
-            };
+                [24, 28, 36]
+            }
+        } else {
+            cfg.color_text
+        };
 
         let max_r = (card_w.min(card_h) as f32) * 0.5;
         let outer_radius = if system_material_active {
@@ -152,17 +151,7 @@ impl BadgeVisualStyle {
         };
 
         let (preview_bg_rgb, preview_bg_alpha) = if system_material_active {
-            let base = if is_dark { [38, 41, 49] } else { [244, 246, 250] };
-            let t = cfg.material_tint.clamp(0.0, 0.65);
-            let mix = |a: u8, b: u8| ((a as f32) * (1.0 - t) + (b as f32) * t).round() as u8;
-            (
-                [
-                    mix(base[0], bg_rgb[0]),
-                    mix(base[1], bg_rgb[1]),
-                    mix(base[2], bg_rgb[2]),
-                ],
-                0.88,
-            )
+            (if is_dark { [38, 41, 49] } else { [244, 246, 250] }, 0.88)
         } else {
             (bg_rgb, cfg.opacity)
         };

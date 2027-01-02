@@ -121,7 +121,7 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'InputTipRs');
-    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\InputTipRs');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'InputTipRs');
 
     UserDataDir := ExpandConstant('{userappdata}\InputTipRs');
     if (not UninstallSilent) and DirExists(UserDataDir) then

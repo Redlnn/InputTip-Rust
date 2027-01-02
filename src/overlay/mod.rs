@@ -2,8 +2,8 @@ mod sdf;
 mod text;
 
 use input_tip::config::{
-    AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, BadgeVisualStyle,
-    detect_system_dark_mode,
+    AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, BadgeVisualStyle, SystemBackdropSupport,
+    detect_system_dark_mode, system_backdrop_support,
 };
 use input_tip::state_machine::{InputStatus, ScreenRect};
 use sdf::{
@@ -13,7 +13,6 @@ use sdf::{
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
 use std::time::Instant;
 use text::{CachedTextFormat, TextDrawStyle, create_cpu_text_renderer, draw_badge_text};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -28,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW,
     HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,60 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, s, w};
+use windows::core::{PCWSTR, w};
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("InputTipRsOverlayWnd");
 pub const TIMER_ID_ANIM: usize = 0x2001;
 pub const TIMER_ID_HOLD: usize = 0x2002;
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: i32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: i32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: i32,
-    pv_data: *mut c_void,
-    cb_data: usize,
-}
-
-type SetWinCompAttrFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
-
-pub(crate) fn set_window_composition_accent(
-    hwnd: HWND,
-    state: i32,
-    flags: u32,
-    abgr_color: u32,
-) -> bool {
-    static FN_CACHE: OnceLock<Option<SetWinCompAttrFn>> = OnceLock::new();
-    let func_opt = FN_CACHE.get_or_init(|| unsafe {
-        let hmod = GetModuleHandleW(w!("user32.dll")).ok()?;
-        let proc = GetProcAddress(hmod, s!("SetWindowCompositionAttribute"))?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            SetWinCompAttrFn,
-        >(proc))
-    });
-    let Some(func) = func_opt else {
-        return false;
-    };
-    let mut policy = AccentPolicy {
-        accent_state: state,
-        accent_flags: flags,
-        gradient_color: abgr_color,
-        animation_id: 0,
-    };
-    let mut data = WindowCompositionAttribData {
-        attrib: 19, // WCA_ACCENT_POLICY
-        pv_data: &mut policy as *mut _ as *mut c_void,
-        cb_data: size_of::<AccentPolicy>(),
-    };
-    unsafe { func(hwnd, &mut data) != 0 }
-}
 
 /// RAII 32-bit top-down premultiplied BGRA DIB surface backed by a GDI memory DC.
 struct DibSurface {
@@ -225,7 +175,6 @@ struct RenderKey {
     dwm_native_border: bool,
     inner_border: bool,
     is_dark: bool,
-    tint_milli: u32,
     dpi: u32,
     badge_height_deci: u32,
     font_size_deci: u32,
@@ -324,12 +273,18 @@ fn create_overlay_hwnd() -> Result<HWND, String> {
 
 fn reset_dwm_to_solid(hwnd: HWND) {
     unsafe {
-        let _ = set_window_composition_accent(hwnd, 0, 0, 0);
         let sbt_none: i32 = 1; // DWMSBT_NONE
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(38),
             &sbt_none as *const _ as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        let mica_off: i32 = 0; // DWMWA_MICA_EFFECT (Win11 21H2)
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(1029),
+            &mica_off as *const _ as *const c_void,
             size_of::<i32>() as u32,
         );
         let corner_none: i32 = 1; // DWMWCP_DONOTROUND (CPU SDF draws shadow pad)
@@ -426,7 +381,7 @@ impl BadgeOverlay {
     }
 
     /// Renders a soft outer-only SDF drop shadow for sharp (non-rounded) system-material badges
-    /// (Win8 preset), leaving the inner card pixels at exact 0x00000000 so Mica/Acrylic interior
+    /// (Win8 preset), leaving the inner card pixels at exact 0x00000000 so Win11 Mica interior
     /// transparency is completely untouched.
     fn render_external_shadow(
         &mut self,
@@ -481,6 +436,9 @@ impl BadgeOverlay {
         }
         self.applied_backdrop = Some(state_tuple);
 
+        let support = system_backdrop_support();
+        let effective = desired.effective_for(support);
+
         unsafe {
             let dark_val: i32 = if is_dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
@@ -490,7 +448,7 @@ impl BadgeOverlay {
                 size_of::<i32>() as u32,
             );
 
-            if desired == BackdropMaterial::Solid {
+            if effective == BackdropMaterial::Solid {
                 reset_dwm_to_solid(self.hwnd);
                 self.system_material_active = false;
                 self.dwm_native_border = false;
@@ -506,25 +464,6 @@ impl BadgeOverlay {
             )
             .is_ok();
 
-            let apply_wca_acrylic = |hwnd: HWND, dark: bool| -> bool {
-                let zero_margins = MARGINS::default();
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
-                let sbt_auto: i32 = 0;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWINDOWATTRIBUTE(38),
-                    &sbt_auto as *const _ as *const c_void,
-                    size_of::<i32>() as u32,
-                );
-                // ACCENT_POLICY::GradientColor is 0xAABBGGRR (ABGR):
-                // dark `#20232A` -> 0xAD2A2320, light `#FAFCFF` -> 0xA8FFFCFA.
-                // Flag `2` = ACCENT_FLAG_ENABLE_GRADIENT.
-                let abgr = if dark { 0xAD2A2320 } else { 0xA8FFFCFA };
-                set_window_composition_accent(hwnd, 4, 2, abgr)
-                    || set_window_composition_accent(hwnd, 3, 0, 0)
-            };
-
-            let _ = set_window_composition_accent(self.hwnd, 0, 0, 0);
             let full_sheet = MARGINS {
                 cxLeftWidth: -1,
                 cxRightWidth: -1,
@@ -532,22 +471,49 @@ impl BadgeOverlay {
                 cyBottomHeight: -1,
             };
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &full_sheet);
-            let sbt_mica: i32 = 2; // DWMSBT_MAINWINDOW
-            self.system_material_active = if DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWINDOWATTRIBUTE(38),
-                &sbt_mica as *const _ as *const c_void,
-                size_of::<i32>() as u32,
-            )
-            .is_ok()
-            {
-                true
-            } else {
-                apply_wca_acrylic(self.hwnd, is_dark)
+
+            let sbt_mica_alt: i32 = 4; // DWMSBT_TABBEDWINDOW (Mica Alt, Win11 22H2+)
+            let sbt_mica: i32 = 2; // DWMSBT_MAINWINDOW (Mica)
+            let mica_21h2_on: i32 = 1; // DWMWA_MICA_EFFECT (Win11 21H2)
+
+            self.system_material_active = match support {
+                SystemBackdropSupport::MicaAlt => {
+                    DwmSetWindowAttribute(
+                        self.hwnd,
+                        DWMWINDOWATTRIBUTE(38),
+                        &sbt_mica_alt as *const _ as *const c_void,
+                        size_of::<i32>() as u32,
+                    )
+                    .is_ok()
+                        || DwmSetWindowAttribute(
+                            self.hwnd,
+                            DWMWINDOWATTRIBUTE(38),
+                            &sbt_mica as *const _ as *const c_void,
+                            size_of::<i32>() as u32,
+                        )
+                        .is_ok()
+                }
+                SystemBackdropSupport::MicaOnly => {
+                    DwmSetWindowAttribute(
+                        self.hwnd,
+                        DWMWINDOWATTRIBUTE(38),
+                        &sbt_mica as *const _ as *const c_void,
+                        size_of::<i32>() as u32,
+                    )
+                    .is_ok()
+                        || DwmSetWindowAttribute(
+                            self.hwnd,
+                            DWMWINDOWATTRIBUTE(1029),
+                            &mica_21h2_on as *const _ as *const c_void,
+                            size_of::<i32>() as u32,
+                        )
+                        .is_ok()
+                }
+                SystemBackdropSupport::Unsupported => false,
             };
 
-            // If both Mica and WCA Acrylic failed, reset DWM corner/frame attributes so our
-            // CPU solid shadow padding never picks up a ghost Win11 DWM border!
+            // If DWM backdrop activation failed, fall back cleanly to Solid CPU rendering
+            // + soft Gaussian shadow without leaving a ghost DWM border or corner clip.
             if !self.system_material_active {
                 reset_dwm_to_solid(self.hwnd);
                 self.dwm_native_border = false;
@@ -590,12 +556,7 @@ impl BadgeOverlay {
             );
 
             if key.system_material_active {
-                let tint_alpha = (key.tint_milli as f32 / 1000.0).clamp(0.0, 0.85);
-                if tint_alpha > 0.002 {
-                    draw_filled_rrect(&mut surf, card, 0.0, key.bg, tint_alpha);
-                }
-
-                // Draw crisp 1px outer rim for sharp Win8 badges and Win10 fallbacks without native DWM border.
+                // Draw crisp 1px outer rim for sharp Win8 badges or surfaces without a native DWM border.
                 if !key.dwm_native_border || corner_ratio <= 0.05 {
                     let stroke = (1.0 * dpi_scale).max(1.0);
                     draw_stroked_rrect(
@@ -700,8 +661,8 @@ impl BadgeOverlay {
             }
         }
 
-        // Sharp system-material badges (Win8 preset) or Win10 WCA Acrylic (no native DWM shadow)
-        // use our companion outer shadow window.
+        // Sharp system-material badges (Win8 preset) lack native rounded DWM drop shadows
+        // and use our companion outer shadow window.
         let needs_ext_shadow =
             key.system_material_active && (corner_ratio <= 0.05 || !key.dwm_native_border);
         if needs_ext_shadow {
@@ -810,7 +771,7 @@ impl BadgeOverlay {
         cfg: &AppConfig,
     ) -> Result<(), String> {
         let is_dark = self.system_dark_mode();
-        self.sync_dwm_backdrop(cfg.backdrop, cfg.corner_radius > 0.05, is_dark);
+        self.sync_dwm_backdrop(cfg.effective_backdrop(), cfg.corner_radius > 0.05, is_dark);
 
         let dpi_scale = dpi as f32 / 96.0;
         let text = status.display_text(cfg);
@@ -836,7 +797,6 @@ impl BadgeOverlay {
             dwm_native_border: self.dwm_native_border,
             inner_border: cfg.inner_border,
             is_dark,
-            tint_milli: (cfg.material_tint * 1000.0).round() as u32,
             dpi,
             badge_height_deci: (cfg.badge_height * 10.0).round() as u32,
             font_size_deci: (cfg.font_size * 10.0).round() as u32,
@@ -1265,7 +1225,6 @@ mod tests {
             dwm_native_border: true,
             inner_border: true,
             is_dark: false,
-            tint_milli: 0,
             dpi: 96,
             badge_height_deci: 260,
             font_size_deci: 120,
@@ -1331,7 +1290,6 @@ mod tests {
             dwm_native_border: false,
             inner_border: false,
             is_dark: false,
-            tint_milli: 0,
             dpi: 144, // 150% DPI
             badge_height_deci: 260,
             font_size_deci: 120,

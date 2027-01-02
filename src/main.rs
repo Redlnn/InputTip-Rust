@@ -16,10 +16,10 @@ use hooks::{
 use input_tip::config::{
     ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
     DAEMON_WINDOW_CLASS, SETTINGS_MUTEX_NAME, SingleInstanceLock, WM_APP_ANTICHEAT_RESULT,
-    acquire_single_instance_mutex, clear_daemon_session_token, close_settings_window,
-    format_daemon_window_title, init_process_app_user_model_id, is_single_instance_running,
-    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config, notify_daemon_exit,
-    notify_daemon_open_settings, publish_daemon_session_token, sync_autostart, verify_ipc_token,
+    acquire_single_instance_mutex, close_settings_window, format_daemon_window_title,
+    init_process_app_user_model_id, is_single_instance_running, msg_exit_daemon, msg_open_settings,
+    msg_preview_badge, msg_reload_config, notify_daemon_exit, notify_daemon_open_settings,
+    sync_autostart,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::ime::query_keyboard_layout_hkl;
@@ -32,8 +32,7 @@ use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,10 +45,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,7 +56,6 @@ const TIMER_ID_FOCUS_DEBOUNCE: usize = 0x3001;
 const TIMER_ID_MODE_PROBE_FAST: usize = 0x3002;
 const TIMER_ID_MODE_PROBE_LATE: usize = 0x3003;
 const TIMER_ID_MOUSE_CHECK: usize = 0x3004;
-const TIMER_ID_MODE_PROBE_FINAL: usize = 0x3005;
 const TIMER_ID_ANTICHEAT_CHECK: usize = 0x3006;
 const TIMER_ID_KVM_MODE_SYNC: usize = 0x3007;
 const TIMER_ID_CARET_FOLLOW: usize = 0x3008;
@@ -90,104 +88,6 @@ struct DeferredWndEffects {
     tray_menu: Option<(AppConfig, Option<String>)>,
 }
 
-enum AnticheatWorkMsg {
-    Scan(CompiledAnticheatList),
-    Shutdown,
-}
-
-/// Dedicated background scanner so ToolHelp/SCM/PSAPI anti-cheat checks never stall the Win32
-/// daemon message loop. Sleeps at 0% CPU between scan triggers and coalesces bursts.
-struct AnticheatWorkerHandle {
-    req_tx: Sender<AnticheatWorkMsg>,
-    res_rx: Receiver<Option<String>>,
-    daemon_hwnd_shared: Arc<AtomicIsize>,
-    exited: Arc<AtomicBool>,
-    join_handle: Option<thread::JoinHandle<()>>,
-}
-
-impl AnticheatWorkerHandle {
-    fn spawn(daemon_hwnd: HWND) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<AnticheatWorkMsg>();
-        let (res_tx, res_rx) = mpsc::channel::<Option<String>>();
-        let daemon_hwnd_shared = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
-        let exited = Arc::new(AtomicBool::new(false));
-        let hwnd_ref = daemon_hwnd_shared.clone();
-        let exited_ref = exited.clone();
-
-        let join_handle = thread::Builder::new()
-            .name("input-tip-ac-scan".into())
-            .spawn(move || {
-                struct ExitGuard(Arc<AtomicBool>);
-                impl Drop for ExitGuard {
-                    fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
-                    }
-                }
-                let _guard = ExitGuard(exited_ref);
-
-                while let Ok(first) = req_rx.recv() {
-                    let mut latest = match first {
-                        AnticheatWorkMsg::Scan(list) => Some(list),
-                        AnticheatWorkMsg::Shutdown => break,
-                    };
-                    while let Ok(next) = req_rx.try_recv() {
-                        match next {
-                            AnticheatWorkMsg::Scan(list) => latest = Some(list),
-                            AnticheatWorkMsg::Shutdown => return,
-                        }
-                    }
-                    if let Some(list) = latest {
-                        let hit = list.detect_running();
-                        let raw = hwnd_ref.load(Ordering::Acquire);
-                        if raw != 0 && res_tx.send(hit).is_ok() {
-                            let dst = HWND(raw as *mut c_void);
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(dst),
-                                    WM_APP_ANTICHEAT_RESULT,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                )
-                            };
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        Self {
-            req_tx,
-            res_rx,
-            daemon_hwnd_shared,
-            exited,
-            join_handle,
-        }
-    }
-
-    fn request_scan(&self, compiled: &CompiledAnticheatList) {
-        let _ = self.req_tx.send(AnticheatWorkMsg::Scan(compiled.clone()));
-    }
-
-    fn detach_hwnd(&self) {
-        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
-    }
-
-    fn shutdown_and_join(mut self) {
-        self.daemon_hwnd_shared.store(0, Ordering::SeqCst);
-        let _ = self.req_tx.send(AnticheatWorkMsg::Shutdown);
-        drop(self.req_tx);
-        if let Some(h) = self.join_handle.take() {
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if self.exited.load(Ordering::Acquire) {
-                let _ = h.join();
-            }
-        }
-    }
-}
-
 struct DaemonContext {
     hwnd: HWND,
     cfg: AppConfig,
@@ -198,8 +98,8 @@ struct DaemonContext {
     active_badge_fg_hwnd: isize,
     raw_input_registered: bool,
     raw_tracker: RawInputTracker,
-    last_raw_input_tick: Arc<AtomicU32>,
-    last_key_activity_tick: Arc<AtomicU32>,
+    last_raw_input_tick: u32,
+    last_key_activity_tick: u32,
     caps_dirty: Arc<AtomicBool>,
     anticheat_stopped_by: Option<String>,
     anticheat_scan_in_flight: bool,
@@ -214,7 +114,6 @@ struct DaemonContext {
     state_machine: Win8StateMachine,
     overlay: BadgeOverlay,
     worker: CaretWorkerHandle,
-    ac_worker: AnticheatWorkerHandle,
     tray: tray::TrayIcon,
     last_mouse_click: Option<(i32, i32, Instant)>,
     mouse_follow_active: bool,
@@ -222,7 +121,6 @@ struct DaemonContext {
     last_follow_cursor: Option<(i32, i32)>,
     caret_follow_started_at: Option<Instant>,
     caret_follow_last_input_tick: Option<u32>,
-    ipc_session_token: Option<u64>,
     msg_reload: u32,
     msg_preview: u32,
     msg_exit: u32,
@@ -286,7 +184,6 @@ impl DaemonContext {
                 TIMER_ID_FOCUS_DEBOUNCE,
                 TIMER_ID_MODE_PROBE_FAST,
                 TIMER_ID_MODE_PROBE_LATE,
-                TIMER_ID_MODE_PROBE_FINAL,
                 TIMER_ID_MOUSE_CHECK,
                 TIMER_ID_CARET_FOLLOW,
                 TIMER_ID_A11Y_RETRY,
@@ -298,16 +195,16 @@ impl DaemonContext {
     }
 
     fn sync_anticheat_timer(&mut self) {
+        // Zero idle background polling during normal desktop use: foreground switches, startup,
+        // and config reload already trigger on-demand scans. Only poll every 2.5s while auto-paused
+        // so InputTip resumes promptly after the game / anti-cheat exits.
         let want_ms = if !self.system_suspended
             && self.cfg.enabled
             && self.cfg.is_anticheat_guard_enabled()
             && !self.compiled_anticheat.is_empty()
+            && self.anticheat_stopped_by.is_some()
         {
-            if self.anticheat_stopped_by.is_some() {
-                2500
-            } else {
-                6000
-            }
+            2500
         } else {
             0
         };
@@ -333,7 +230,7 @@ impl DaemonContext {
         }
         unsafe {
             if want {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_KVM_MODE_SYNC, 500, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_KVM_MODE_SYNC, 1000, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_KVM_MODE_SYNC);
             }
@@ -367,7 +264,10 @@ impl DaemonContext {
         }
         self.last_ac_scan = Instant::now();
         self.anticheat_scan_in_flight = true;
-        self.ac_worker.request_scan(&self.compiled_anticheat);
+        let _ = self
+            .worker
+            .req_tx
+            .send(ProbeRequest::ScanAnticheat(self.compiled_anticheat.clone()));
     }
 
     /// Cleanly terminates the daemon AND closes any open settings window, uninstalling hooks,
@@ -392,10 +292,7 @@ impl DaemonContext {
         }
         self.overlay.hide_immediate(self.hwnd);
         self.worker.detach_hwnd();
-        self.ac_worker.detach_hwnd();
         let _ = self.worker.req_tx.send(ProbeRequest::Shutdown);
-        let _ = self.ac_worker.req_tx.send(AnticheatWorkMsg::Shutdown);
-        clear_daemon_session_token();
         close_settings_window();
         unsafe {
             PostQuitMessage(0);
@@ -403,7 +300,7 @@ impl DaemonContext {
     }
 
     /// Synchronizes WinEvent hooks, RawInput, worker suspension, timers, title, and tray state.
-    /// Anti-cheat scans run asynchronously on `ac_worker` so the Win32 message loop never stalls.
+    /// Anti-cheat scans run asynchronously on the MTA worker so the Win32 message loop never stalls.
     fn sync_runtime_state(
         &mut self,
         request_ac_scan: bool,
@@ -456,7 +353,7 @@ impl DaemonContext {
 
     fn handle_anticheat_results(&mut self, effects: &mut DeferredWndEffects) {
         let mut latest_hit: Option<Option<String>> = None;
-        while let Ok(hit) = self.ac_worker.res_rx.try_recv() {
+        while let Ok(hit) = self.worker.ac_res_rx.try_recv() {
             latest_hit = Some(hit);
         }
         self.anticheat_scan_in_flight = false;
@@ -565,9 +462,9 @@ impl DaemonContext {
             .decode_raw_input(lparam, &self.caps_dirty);
         if decoded.is_input {
             let tick = unsafe { GetTickCount() };
-            self.last_raw_input_tick.store(tick, Ordering::Relaxed);
+            self.last_raw_input_tick = tick;
             if decoded.is_keyboard {
-                self.last_key_activity_tick.store(tick, Ordering::Relaxed);
+                self.last_key_activity_tick = tick;
             }
         }
         match decoded.action {
@@ -602,9 +499,8 @@ impl DaemonContext {
                 self.schedule_visible_nav_verify(35);
             }
             RawInputAction::ModeSwitchTrigger => unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FAST, 24, None);
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE, 95, None);
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FINAL, 190, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FAST, 28, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE, 130, None);
             },
             RawInputAction::FocusFollowUp => unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 35, None);
@@ -657,8 +553,8 @@ impl DaemonContext {
                 {
                     match evaluate_kvm_or_hkl_precheck(
                         self.last_observed_focus_hkl,
-                        &self.last_raw_input_tick,
-                        &self.last_key_activity_tick,
+                        self.last_raw_input_tick,
+                        self.last_key_activity_tick,
                         self.last_kvm_precheck_tick,
                     ) {
                         KvmPrecheckOutcome::Idle => {}
@@ -669,11 +565,17 @@ impl DaemonContext {
                             if let Some((hwnd_raw, _)) = self.last_observed_focus_hkl {
                                 self.last_observed_focus_hkl = Some((hwnd_raw, new_hkl));
                             }
-                            let _ = self.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                            let _ = self
+                                .worker
+                                .req_tx
+                                .send(ProbeRequest::ModeSync { hkl_changed: true });
                         }
                         KvmPrecheckOutcome::KvmInputSettled(tick) => {
                             self.last_kvm_precheck_tick = tick;
-                            let _ = self.worker.req_tx.send(ProbeRequest::LightweightModeSync);
+                            let _ = self
+                                .worker
+                                .req_tx
+                                .send(ProbeRequest::ModeSync { hkl_changed: false });
                         }
                     }
                 } else {
@@ -742,7 +644,7 @@ impl DaemonContext {
                     let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
                 }
             }
-            TIMER_ID_MODE_PROBE_FAST | TIMER_ID_MODE_PROBE_LATE | TIMER_ID_MODE_PROBE_FINAL => {
+            TIMER_ID_MODE_PROBE_FAST | TIMER_ID_MODE_PROBE_LATE => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), timer_id);
                 }
@@ -818,7 +720,6 @@ impl DaemonContext {
                     if trigger == TriggerKind::ModeProbe {
                         unsafe {
                             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE);
-                            let _ = KillTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FINAL);
                         }
                     }
                     self.overlay
@@ -1105,19 +1006,14 @@ fn run_daemon(args: &[String]) {
     };
     let worker_guard_cfg = Arc::new(RwLock::new(WorkerGuardConfig::from_app_config(&cfg)));
     let now_tick = unsafe { GetTickCount() };
-    let last_raw_input_tick = Arc::new(AtomicU32::new(now_tick));
-    let last_key_activity_tick = Arc::new(AtomicU32::new(0));
     let caps_dirty = Arc::new(AtomicBool::new(true));
     let start_suspended = !cfg.enabled || initial_ac.is_some();
     let worker = spawn_caret_worker(
         hwnd,
         worker_guard_cfg.clone(),
-        last_raw_input_tick.clone(),
-        last_key_activity_tick.clone(),
         caps_dirty.clone(),
         start_suspended,
     );
-    let ac_worker = AnticheatWorkerHandle::spawn(hwnd);
     let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
     if !tray.is_added() {
         unsafe {
@@ -1134,7 +1030,6 @@ fn run_daemon(args: &[String]) {
         (None, false)
     };
 
-    let ipc_session_token = publish_daemon_session_token();
     let initial_title = format_daemon_window_title(cfg.enabled, initial_ac.as_deref());
     let mut ctx = DaemonContext {
         hwnd,
@@ -1146,8 +1041,8 @@ fn run_daemon(args: &[String]) {
         active_badge_fg_hwnd: 0,
         raw_input_registered,
         raw_tracker: RawInputTracker::new(),
-        last_raw_input_tick,
-        last_key_activity_tick,
+        last_raw_input_tick: now_tick,
+        last_key_activity_tick: 0,
         caps_dirty,
         anticheat_stopped_by: initial_ac,
         anticheat_scan_in_flight: false,
@@ -1162,7 +1057,6 @@ fn run_daemon(args: &[String]) {
         state_machine: Win8StateMachine::new(),
         overlay,
         worker,
-        ac_worker,
         tray,
         last_mouse_click: None,
         mouse_follow_active: false,
@@ -1170,14 +1064,12 @@ fn run_daemon(args: &[String]) {
         last_follow_cursor: None,
         caret_follow_started_at: None,
         caret_follow_last_input_tick: None,
-        ipc_session_token,
         msg_reload: msg_reload_config(),
         msg_preview: msg_preview_badge(),
         msg_exit: msg_exit_daemon(),
         msg_open_settings: msg_open_settings(),
     };
-    // Allow settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1);
-    // `msg_exit` is protected by the per-session HKCU token (`ipc_session_token`).
+    // Allow settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1).
     for ipc_msg in [
         ctx.msg_reload,
         ctx.msg_preview,
@@ -1208,7 +1100,6 @@ fn run_daemon(args: &[String]) {
         }
     }
 
-    clear_daemon_session_token();
     DAEMON_CTX.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().take() {
             let DaemonContext {
@@ -1218,7 +1109,6 @@ fn run_daemon(args: &[String]) {
                 raw_input_registered,
                 overlay,
                 worker,
-                ac_worker,
                 tray,
                 ..
             } = ctx;
@@ -1229,7 +1119,6 @@ fn run_daemon(args: &[String]) {
             }
             drop(overlay);
             drop(tray);
-            ac_worker.shutdown_and_join();
             worker.shutdown_and_join();
             unsafe {
                 let _ = DestroyWindow(daemon_hwnd);
@@ -1290,9 +1179,7 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
 
         if msg == ctx.msg_exit {
-            if verify_ipc_token(ctx.ipc_session_token, wparam, lparam) {
-                ctx.shutdown_all();
-            }
+            ctx.shutdown_all();
             return Some(LRESULT(0));
         }
 

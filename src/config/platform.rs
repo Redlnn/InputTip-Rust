@@ -2,12 +2,14 @@ use super::ipc::{APP_USER_MODEL_ID_W, ARG_AUTOSTART, DAEMON_EXE_NAME, SETTINGS_E
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -152,6 +154,66 @@ pub fn spawn_daemon_subprocess() {
     }
 }
 
+/// Native Windows 11 system backdrop capability inferred from the OS build number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemBackdropSupport {
+    /// Windows 11 22H2+ (Build >= 22621): supports Mica Alt (`DWMSBT_TABBEDWINDOW = 4`),
+    /// with runtime fallback to standard Mica (`DWMSBT_MAINWINDOW = 2`).
+    MicaAlt,
+    /// Windows 11 21H2 (Build 22000..22621): supports standard Mica only.
+    MicaOnly,
+    /// Windows 10 or earlier (Build < 22000): system material is unavailable.
+    Unsupported,
+}
+
+impl SystemBackdropSupport {
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+fn parse_windows_build_number(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok()
+}
+
+pub fn classify_system_backdrop_support(build: Option<u32>) -> SystemBackdropSupport {
+    match build {
+        Some(b) if b >= 22621 => SystemBackdropSupport::MicaAlt,
+        Some(b) if b >= 22000 => SystemBackdropSupport::MicaOnly,
+        _ => SystemBackdropSupport::Unsupported,
+    }
+}
+
+/// Returns the true Windows OS build number from the registry (unaffected by manifest shims).
+pub fn windows_build_number() -> Option<u32> {
+    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let mut buf = [0u16; 32];
+        let mut size = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let ok = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+        .is_ok();
+        if !ok || size < 2 {
+            return None;
+        }
+        let u16_len = (size as usize / 2).min(buf.len());
+        let nul_pos = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+        let text = String::from_utf16_lossy(&buf[..nul_pos]);
+        parse_windows_build_number(&text)
+    })
+}
+
+pub fn system_backdrop_support() -> SystemBackdropSupport {
+    classify_system_backdrop_support(windows_build_number())
+}
+
 pub fn detect_system_dark_mode() -> bool {
     unsafe {
         let mut val: u32 = 1;
@@ -229,5 +291,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn system_backdrop_support_tiers_match_windows_builds() {
+        assert_eq!(
+            classify_system_backdrop_support(None),
+            SystemBackdropSupport::Unsupported
+        );
+        assert_eq!(
+            classify_system_backdrop_support(Some(19045)),
+            SystemBackdropSupport::Unsupported
+        );
+        assert!(!SystemBackdropSupport::Unsupported.is_supported());
+
+        assert_eq!(
+            classify_system_backdrop_support(Some(22000)),
+            SystemBackdropSupport::MicaOnly
+        );
+        assert_eq!(
+            classify_system_backdrop_support(Some(22620)),
+            SystemBackdropSupport::MicaOnly
+        );
+        assert!(SystemBackdropSupport::MicaOnly.is_supported());
+
+        assert_eq!(
+            classify_system_backdrop_support(Some(22621)),
+            SystemBackdropSupport::MicaAlt
+        );
+        assert_eq!(
+            classify_system_backdrop_support(Some(26100)),
+            SystemBackdropSupport::MicaAlt
+        );
+        assert!(SystemBackdropSupport::MicaAlt.is_supported());
+
+        assert_eq!(parse_windows_build_number(" 26100\0"), None);
+        assert_eq!(parse_windows_build_number(" 26100 "), Some(26100));
+        assert!(windows_build_number().is_some_and(|b| b >= 17763));
     }
 }

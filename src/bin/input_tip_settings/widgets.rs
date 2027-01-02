@@ -184,6 +184,40 @@ pub(crate) fn selectable_option_card(
     card.into_element()
 }
 
+pub(crate) fn disabled_option_card(
+    title: &'static str,
+    badge_label: &'static str,
+    description: Option<&'static str>,
+) -> AnyElement {
+    let mut card = view()
+        .flex_1()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .app_class(cls(
+            "border border-border bg-muted/40 opacity-55 cursor-not-allowed select-none",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .app_class(cls("text-sm text-muted-foreground")),
+                )
+                .child(ui::badge(badge_label).outline()),
+        );
+    if let Some(desc) = description {
+        card = card.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
+    }
+    card.into_element()
+}
+
 pub(crate) fn native_switch(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,

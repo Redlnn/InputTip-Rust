@@ -1,11 +1,6 @@
 use super::platform::query_pid_exe_basename;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_QWORD, RRF_RT_REG_QWORD,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
-};
-use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
@@ -38,9 +33,6 @@ pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
 const DAEMON_TITLE_RUNNING: &str = "InputTipRsDaemon";
 const DAEMON_TITLE_PAUSED: &str = "InputTipRsDaemon|PAUSED";
 const DAEMON_TITLE_AC_PREFIX: &str = "InputTipRsDaemon|AC:";
-
-const IPC_TOKEN_SUBKEY: PCWSTR = w!("Software\\InputTipRs");
-const IPC_TOKEN_VALUE: PCWSTR = w!("SessionIpcToken");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRuntimeState {
@@ -105,101 +97,6 @@ pub fn msg_open_settings() -> u32 {
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_OPEN_SETTINGS_V1")) })
 }
 
-/// Generates and publishes a per-session 64-bit token under `HKCU\Software\InputTipRs` so
-/// privileged control messages (`msg_exit_daemon`) across UIPI cannot be forged by untrusted
-/// lower-integrity/AppContainer processes. Returns `Some(token)` when published successfully.
-pub fn publish_daemon_session_token() -> Option<u64> {
-    let tick = unsafe { GetTickCount64() };
-    let pid = std::process::id() as u64;
-    let stack_entropy = (&tick as *const u64 as usize) as u64;
-    // SplitMix64 mixing so token is non-zero and unpredictable across runs.
-    let mut z = tick
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ pid.rotate_left(17)
-        ^ stack_entropy.rotate_right(11);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let token = (z ^ (z >> 31)).max(1);
-
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            IPC_TOKEN_SUBKEY,
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let bytes = token.to_le_bytes();
-        let ok = RegSetValueExW(hkey, IPC_TOKEN_VALUE, None, REG_QWORD, Some(&bytes)).is_ok();
-        let _ = RegCloseKey(hkey);
-        ok.then_some(token)
-    }
-}
-
-pub fn clear_daemon_session_token() {
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            IPC_TOKEN_SUBKEY,
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_ok()
-        {
-            let _ = RegDeleteValueW(hkey, IPC_TOKEN_VALUE);
-            let _ = RegCloseKey(hkey);
-        }
-    }
-}
-
-fn read_daemon_session_token() -> u64 {
-    unsafe {
-        let mut val: u64 = 0;
-        let mut size = std::mem::size_of::<u64>() as u32;
-        let ok = RegGetValueW(
-            HKEY_CURRENT_USER,
-            IPC_TOKEN_SUBKEY,
-            IPC_TOKEN_VALUE,
-            RRF_RT_REG_QWORD,
-            None,
-            Some(&mut val as *mut _ as *mut _),
-            Some(&mut size),
-        )
-        .is_ok();
-        if ok { val } else { 0 }
-    }
-}
-
-pub fn pack_ipc_token(token: u64) -> (WPARAM, LPARAM) {
-    let lo = (token & 0xFFFF_FFFF) as usize;
-    let hi = ((token >> 32) & 0xFFFF_FFFF) as isize;
-    (WPARAM(lo), LPARAM(hi))
-}
-
-pub fn verify_ipc_token(expected: Option<u64>, wparam: WPARAM, lparam: LPARAM) -> bool {
-    let Some(token) = expected else {
-        return true;
-    };
-    let got_lo = (wparam.0 as u64) & 0xFFFF_FFFF;
-    let got_hi = (lparam.0 as u64) & 0xFFFF_FFFF;
-    ((got_hi << 32) | got_lo) == token
-}
-
 pub fn notify_daemon_reload() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
@@ -211,12 +108,11 @@ pub fn notify_daemon_reload() {
 }
 
 pub fn notify_daemon_exit() {
-    let (wp, lp) = pack_ipc_token(read_daemon_session_token());
     unsafe {
         if let Ok(hwnd) = FindWindowW(DAEMON_WINDOW_CLASS, PCWSTR::null())
             && !hwnd.is_invalid()
         {
-            let _ = PostMessageW(Some(hwnd), msg_exit_daemon(), wp, lp);
+            let _ = PostMessageW(Some(hwnd), msg_exit_daemon(), WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -369,20 +265,5 @@ pub fn find_daemon_window() -> Option<HWND> {
             return Some(hwnd);
         }
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ipc_token_roundtrip_and_verification_reject_forged_values() {
-        let token = 0xDEAD_BEEF_CAFE_BABEu64;
-        let (wp, lp) = pack_ipc_token(token);
-        assert!(verify_ipc_token(Some(token), wp, lp));
-        assert!(!verify_ipc_token(Some(token), WPARAM(0), LPARAM(0)));
-        assert!(!verify_ipc_token(Some(token), WPARAM(wp.0 ^ 1), lp));
-        assert!(verify_ipc_token(None, WPARAM(0), LPARAM(0)));
     }
 }

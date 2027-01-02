@@ -707,13 +707,13 @@ mod tests {
             .child(dynamic(move || {
                 if is_sys.get() {
                     native_slider(
-                        0.0,
-                        60.0,
+                        18.0,
+                        56.0,
                         1.0,
-                        move || (cfg.with(|c| c.material_tint) * 100.0).round() as f64,
+                        move || cfg.with(|c| c.badge_height) as f64,
                         move |v| {
                             DRAG_EVENTS.lock().unwrap().push(v);
-                            store.preview(|c| c.material_tint = (v as f32) / 100.0);
+                            store.preview(|c| c.badge_height = v as f32);
                         },
                         move |v| {
                             COMMIT_EVENTS.lock().unwrap().push(v);

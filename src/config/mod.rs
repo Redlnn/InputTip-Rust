@@ -64,6 +64,14 @@ impl BackdropMaterial {
     pub fn is_system_material(self) -> bool {
         matches!(self, Self::System)
     }
+
+    pub fn effective_for(self, support: SystemBackdropSupport) -> Self {
+        if self.is_system_material() && !support.is_supported() {
+            Self::Solid
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +183,6 @@ pub struct AppConfig {
     pub corner_radius: f32,
     pub inner_border: bool,
     pub opacity: f32,
-    pub material_tint: f32,
     pub auto_text_color: bool,
     pub duration_ms: u32,
 
@@ -226,7 +233,6 @@ impl Default for AppConfig {
             corner_radius: 0.58,
             inner_border: false,
             opacity: 0.96,
-            material_tint: 0.0,
             auto_text_color: true,
             duration_ms: 1200,
 
@@ -396,6 +402,10 @@ fn is_transient_win_io_error(err: &std::io::Error) -> bool {
 }
 
 impl AppConfig {
+    pub fn effective_backdrop(&self) -> BackdropMaterial {
+        self.backdrop.effective_for(system_backdrop_support())
+    }
+
     pub fn anticheat_action(&self) -> AnticheatAction {
         if self.exit_on_anticheat {
             AnticheatAction::Exit
@@ -438,7 +448,6 @@ impl AppConfig {
                 self.corner_radius = 0.58;
                 self.inner_border = false;
                 self.opacity = 0.96;
-                self.material_tint = 0.0;
                 self.auto_text_color = true;
                 self.color_cn = [0, 120, 212];
                 self.color_en = [42, 46, 54];
@@ -453,7 +462,6 @@ impl AppConfig {
                 self.corner_radius = 1.0;
                 self.inner_border = false;
                 self.opacity = 0.98;
-                self.material_tint = 0.0;
                 self.auto_text_color = false;
                 self.color_cn = [0, 122, 255]; // macOS Vibrant Blue (#007AFF)
                 self.color_en = [58, 58, 60]; // macOS Dark Gray (#3A3A3C)
@@ -468,7 +476,6 @@ impl AppConfig {
                 self.corner_radius = 0.0;
                 self.inner_border = true;
                 self.opacity = 0.96;
-                self.material_tint = 0.0;
                 self.auto_text_color = true;
                 self.color_cn = [0, 120, 212];
                 self.color_en = [42, 46, 54];
@@ -486,7 +493,6 @@ impl AppConfig {
         self.aspect_ratio = sanitize_f32(self.aspect_ratio, 1.0, 0.75, 2.20);
         self.corner_radius = sanitize_f32(self.corner_radius, 0.58, 0.0, 1.0);
         self.opacity = sanitize_f32(self.opacity, 0.96, 0.35, 1.00);
-        self.material_tint = sanitize_f32(self.material_tint, 0.0, 0.00, 0.65);
         self.duration_ms = self.duration_ms.clamp(350, 4000);
         self.offset_x = self.offset_x.clamp(-120, 120);
         self.offset_y = self.offset_y.clamp(-120, 120);
@@ -685,11 +691,28 @@ mod tests {
 
     #[test]
     fn backdrop_materials_parse_cleanly() {
-        let sys: AppConfig = toml::from_str("backdrop = \"system\"").expect("parse system");
+        let sys: AppConfig =
+            toml::from_str("backdrop = \"system\"\nmaterial_tint = 0.25").expect("parse system");
         assert_eq!(sys.backdrop, BackdropMaterial::System);
+        assert_eq!(
+            sys.backdrop.effective_for(SystemBackdropSupport::MicaAlt),
+            BackdropMaterial::System
+        );
+        assert_eq!(
+            sys.backdrop.effective_for(SystemBackdropSupport::MicaOnly),
+            BackdropMaterial::System
+        );
+        assert_eq!(
+            sys.backdrop.effective_for(SystemBackdropSupport::Unsupported),
+            BackdropMaterial::Solid
+        );
 
         let solid: AppConfig = toml::from_str("backdrop = \"solid\"").expect("parse solid");
         assert_eq!(solid.backdrop, BackdropMaterial::Solid);
+        assert_eq!(
+            solid.backdrop.effective_for(SystemBackdropSupport::MicaAlt),
+            BackdropMaterial::Solid
+        );
     }
 
     #[test]
@@ -752,14 +775,12 @@ mod tests {
         mac.corner_radius = f32::INFINITY;
         mac.badge_height = f32::NEG_INFINITY;
         mac.opacity = f32::NAN;
-        mac.material_tint = f32::NAN;
         mac.font_size = f32::NAN;
         mac.sanitize();
         assert!(mac.aspect_ratio.is_finite() && (mac.aspect_ratio - 1.0).abs() < 0.001);
         assert!(mac.corner_radius.is_finite() && (mac.corner_radius - 0.58).abs() < 0.001);
         assert!(mac.badge_height.is_finite() && (mac.badge_height - 26.0).abs() < 0.001);
         assert!(mac.opacity.is_finite() && (mac.opacity - 0.96).abs() < 0.001);
-        assert!(mac.material_tint.is_finite() && mac.material_tint == 0.0);
         assert!(mac.font_size.is_finite() && (mac.font_size - 12.0).abs() < 0.001);
     }
 
