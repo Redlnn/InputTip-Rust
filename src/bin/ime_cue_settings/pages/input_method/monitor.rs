@@ -1,5 +1,8 @@
 use super::rule_editor::RuleEditorSignals;
-use crate::widgets::{CAPS_ARROW_SVG, cls, rgb_col, section_card};
+use crate::widgets::{
+    CAPS_ARROW_SVG, FluentButtonStyle, RADIUS_SUBCARD, cls, fluent_button, fluent_card,
+    fluent_dynamic_mono_tag, fluent_lucide_icon, fluent_section, fluent_text_input, rgb_col,
+};
 use ime_cue::config::{AppConfig, ImeRuleTarget, find_current_process_settings_window};
 use ime_cue::ime::{
     ImeDetector, ImeIdentityKey, ImeMatchSource, ImeRuleConfig, ProcessNameCache,
@@ -8,7 +11,7 @@ use ime_cue::ime::{
 };
 use ime_cue::state_machine::InputStatus;
 use nsh_core::{element::ImageSrc, prelude::*};
-use nsh_shadcn::{self as ui, IconName};
+use nsh_shadcn::IconName;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -220,10 +223,6 @@ pub(crate) fn build_live_ime_monitor_card(
     ime_test_text: Signal<String>,
     editor: RuleEditorSignals,
 ) -> AnyElement {
-    let test_input_class = SharedString::from(format!(
-        "{} bg-background text-foreground h-9 px-3 text-xs",
-        ui::input_classes()
-    ));
     let live_badge_bg = computed(move || {
         cfg_sig.with(|cfg| {
             live_ime.with(|s| rgb_col(s.status.map_or([148, 163, 184], |st| st.badge_color(cfg))))
@@ -255,260 +254,222 @@ pub(crate) fn build_live_ime_monitor_card(
         .flex_row()
         .items_center()
         .gap_1p5()
+        .child(fluent_button(
+            "置顶",
+            Some(fluent_lucide_icon(IconName::Bookmark, "size-3.5")),
+            move || {
+                if monitor_pinned.get() {
+                    FluentButtonStyle::Toggled
+                } else {
+                    FluentButtonStyle::Standard
+                }
+            },
+            || false,
+            true,
+            move || monitor_pinned.set(!monitor_pinned.get_untracked()),
+        ))
         .child(
-            ui::button("置顶")
-                .xs()
-                .icon(IconName::Bookmark)
-                .variant(move || {
-                    if monitor_pinned.get() {
-                        ui::ButtonVariant::Default
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .h(px(28.0))
+                .px_2p5()
+                .rounded_md()
+                .cursor_pointer()
+                .app_class(move || {
+                    if monitor_paused.get() {
+                        cls("border border-primary/45 bg-primary/10 text-primary text-xs \
+                             font-medium hover:bg-primary/15 transition-colors")
                     } else {
-                        ui::ButtonVariant::Outline
+                        cls("border border-input border-b-foreground/20 bg-secondary \
+                             text-foreground text-xs hover:bg-popover/95 active:bg-accent \
+                             transition-colors")
                     }
                 })
-                .on_press(move || {
-                    let next = !monitor_pinned.get_untracked();
-                    monitor_pinned.set(next);
-                }),
-        )
-        .child(
-            ui::button("冻结")
-                .xs()
-                .outline()
-                .icon(move || {
-                    if monitor_paused.get() {
+                .on_press(move || monitor_paused.set(!monitor_paused.get_untracked()))
+                .child(dynamic(move || {
+                    let icon = if monitor_paused.get() {
                         IconName::Eye
                     } else {
                         IconName::EyeOff
-                    }
-                })
-                .label(move || {
-                    Some(SharedString::from(if monitor_paused.get() {
-                        "继续"
-                    } else {
-                        "冻结"
-                    }))
-                })
-                .on_press(move || monitor_paused.set(!monitor_paused.get_untracked())),
+                    };
+                    fluent_lucide_icon(icon, "size-3.5")
+                }))
+                .child(text(move || if monitor_paused.get() { "已冻结" } else { "冻结" })),
         )
         .into_element();
 
     let status_badge = view()
         .w(px(36.0))
-        .h(px(30.0))
-        .rounded_md()
+        .h(px(36.0))
+        .rounded(px(RADIUS_SUBCARD))
         .items_center()
         .justify_center()
-        .app_class(cls("shrink-0 shadow-xs"))
+        .app_class(cls("shrink-0"))
         .bg(move || live_badge_bg.get())
         .child(dynamic(move || {
             if live_is_caps_arrow.get() {
                 svg(ImageSrc::svg_markup(CAPS_ARROW_SVG))
-                    .size(px(14.0))
+                    .size(px(15.0))
                     .text_color(rgb_col([255, 255, 255]))
                     .into_element()
             } else {
                 text(move || live_badge_glyph.get())
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb_col([255, 255, 255]))
-                    .app_class(cls("text-xs"))
+                    .app_class(cls("text-sm"))
                     .into_element()
             }
         }));
 
-    let summary_panel = view()
-        .flex_col()
+    let active_header = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
         .gap_3()
-        .p_4()
-        .rounded_lg()
-        .app_class(cls("border border-border bg-muted/40"))
+        .pb_3p5()
+        .app_class(cls("border-b border-border"))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap_3()
+                .flex_1()
+                .min_w_0()
+                .child(status_badge)
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
+                        .flex_col()
+                        .gap_0p5()
                         .flex_1()
                         .min_w_0()
-                        .child(status_badge)
                         .child(
                             view()
-                                .flex_col()
-                                .gap_0p5()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .flex_wrap()
-                                        .child(
-                                            text(move || {
-                                                live_ime.with(|s| s.identity.display_name.clone())
-                                            })
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .app_class(cls("text-sm text-foreground truncate")),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .app_class(cls(
-                                                    "bg-secondary text-secondary-foreground",
-                                                ))
-                                                .child(
-                                                    text(move || {
-                                                        live_ime.with(|s| {
-                                                            if s.identity.is_tsf {
-                                                                "TSF"
-                                                            } else {
-                                                                "HKL"
-                                                            }
-                                                        })
-                                                    })
-                                                    .app_class(cls("text-xs font-mono")),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .app_class(cls("border border-border bg-background"))
-                                                .child(
-                                                    text(move || {
-                                                        live_ime.with(|s| {
-                                                            if s.identity.lang_id == 0 {
-                                                                "--"
-                                                            } else {
-                                                                lang_id_short_tag(
-                                                                    s.identity.lang_id,
-                                                                )
-                                                            }
-                                                        })
-                                                    })
-                                                    .app_class(cls(
-                                                        "text-xs font-mono text-muted-foreground",
-                                                    )),
-                                                ),
-                                        ),
-                                )
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_wrap()
                                 .child(
                                     text(move || {
-                                        live_ime
-                                            .with(|s| format!("判定来源：{}", s.match_source_label))
+                                        live_ime.with(|s| s.identity.display_name.clone())
                                     })
-                                    .app_class(cls("text-xs text-muted-foreground truncate")),
-                                ),
-                        ),
-                )
-                .child(
-                    view()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .app_class(cls("border border-border bg-background/80 shrink-0"))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .app_class(cls("text-sm text-foreground truncate")),
+                                )
+                                .child(fluent_dynamic_mono_tag(move || {
+                                    live_ime.with(|s| {
+                                        if s.identity.is_tsf { "TSF" } else { "HKL" }.to_string()
+                                    })
+                                }))
+                                .child(fluent_dynamic_mono_tag(move || {
+                                    live_ime.with(|s| {
+                                        if s.identity.lang_id == 0 {
+                                            "--".to_string()
+                                        } else {
+                                            lang_id_short_tag(s.identity.lang_id).to_string()
+                                        }
+                                    })
+                                })),
+                        )
                         .child(
                             text(move || {
-                                live_ime.with(|s| {
-                                    if s.process_name.is_empty() {
-                                        "进程: --".to_string()
-                                    } else {
-                                        format!("进程: {}", s.process_name)
-                                    }
-                                })
+                                live_ime.with(|s| format!("判定来源：{}", s.match_source_label))
                             })
-                            .app_class(cls("text-xs font-mono text-muted-foreground")),
+                            .app_class(cls("text-xs text-muted-foreground truncate")),
                         ),
                 ),
         )
-        .child(
-            // Allow wrapping into 2x2 tiles at narrow window widths (e.g. 740px) instead of clipping HKL/GUID.
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap_2()
-                .child(live_metric_tile(
-                    "状态码 (open)",
-                    move || live_ime.with(|s| s.open.map_or("--".into(), |v| v.to_string())),
-                    move || {
-                        live_ime.with(|s| {
-                            s.open.map_or("非 CJK 或受限".into(), |v| {
-                                format!(
-                                    "0x{v:X} · {}",
-                                    if (v & 1) == 1 { "奇数" } else { "偶数" }
-                                )
-                            })
-                        })
-                    },
-                ))
-                .child(live_metric_tile(
-                    "转换码 (conv)",
-                    move || live_ime.with(|s| s.conv.map_or("--".into(), |v| v.to_string())),
-                    move || {
-                        live_ime.with(|s| s.conv.map_or("非 CJK 或受限".into(), format_conv_flags))
-                    },
-                ))
-                .child(live_metric_tile(
-                    "键盘布局 (HKL)",
-                    move || {
-                        live_ime.with(|s| {
-                            if s.identity.hkl == 0 {
-                                "--".into()
-                            } else {
-                                format_hkl_u32(s.identity.hkl)
-                            }
-                        })
-                    },
-                    move || {
-                        live_ime.with(|s| {
-                            if s.caps_lock {
-                                "CapsLock: 开启"
-                            } else {
-                                "CapsLock: 关闭"
-                            }
-                            .into()
-                        })
-                    },
-                ))
-                .child(live_metric_tile(
-                    "TSF CLSID / 模块",
-                    move || {
-                        live_ime.with(|s| {
-                            if s.identity.clsid.is_empty() {
-                                "无 TSF".into()
-                            } else {
-                                short_guid(&s.identity.clsid)
-                            }
-                        })
-                    },
-                    move || {
-                        live_ime.with(|s| {
-                            if !s.identity.dll_name.is_empty() {
-                                s.identity.dll_name.clone()
-                            } else if s.identity.is_tsf {
-                                "系统内置 TSF".into()
-                            } else {
-                                "传统键盘布局".into()
-                            }
-                        })
-                    },
-                )),
-        );
+        .child(fluent_dynamic_mono_tag(move || {
+            live_ime.with(|s| {
+                if s.process_name.is_empty() {
+                    "进程: --".to_string()
+                } else {
+                    format!("进程: {}", s.process_name)
+                }
+            })
+        }));
+
+    let telemetry_tiles = view()
+        .flex_row()
+        .flex_wrap()
+        .gap_2()
+        .child(live_metric_tile(
+            "状态码 (open)",
+            move || live_ime.with(|s| s.open.map_or("--".into(), |v| v.to_string())),
+            move || {
+                live_ime.with(|s| {
+                    s.open.map_or("非 CJK 或受限".into(), |v| {
+                        format!(
+                            "0x{v:X} · {}",
+                            if (v & 1) == 1 { "奇数" } else { "偶数" }
+                        )
+                    })
+                })
+            },
+        ))
+        .child(live_metric_tile(
+            "转换码 (conv)",
+            move || live_ime.with(|s| s.conv.map_or("--".into(), |v| v.to_string())),
+            move || {
+                live_ime.with(|s| s.conv.map_or("非 CJK 或受限".into(), format_conv_flags))
+            },
+        ))
+        .child(live_metric_tile(
+            "键盘布局 (HKL)",
+            move || {
+                live_ime.with(|s| {
+                    if s.identity.hkl == 0 {
+                        "--".into()
+                    } else {
+                        format_hkl_u32(s.identity.hkl)
+                    }
+                })
+            },
+            move || {
+                live_ime.with(|s| {
+                    if s.caps_lock {
+                        "CapsLock: 开启"
+                    } else {
+                        "CapsLock: 关闭"
+                    }
+                    .into()
+                })
+            },
+        ))
+        .child(live_metric_tile(
+            "TSF CLSID / 模块",
+            move || {
+                live_ime.with(|s| {
+                    if s.identity.clsid.is_empty() {
+                        "无 TSF".into()
+                    } else {
+                        short_guid(&s.identity.clsid)
+                    }
+                })
+            },
+            move || {
+                live_ime.with(|s| {
+                    if !s.identity.dll_name.is_empty() {
+                        s.identity.dll_name.clone()
+                    } else if s.identity.is_tsf {
+                        "系统内置 TSF".into()
+                    } else {
+                        "传统键盘布局".into()
+                    }
+                })
+            },
+        ));
 
     let capture_btn = |label: &'static str, target: ImeRuleTarget| {
-        ui::button(label)
-            .outline()
-            .xs()
-            .icon(IconName::Plus)
-            .on_press(move || {
+        fluent_button(
+            label,
+            Some(fluent_lucide_icon(IconName::Plus, "size-3.5")),
+            || FluentButtonStyle::Standard,
+            || false,
+            true,
+            move || {
                 live_ime.with_untracked(|snap| {
                     editor.open_new(
                         snap.preferred_filter.clone(),
@@ -517,46 +478,46 @@ pub(crate) fn build_live_ime_monitor_card(
                         target,
                     );
                 });
-            })
+            },
+        )
     };
 
-    section_card(
+    fluent_section(
         "实时码值查看",
         Some("实时探测焦点窗口的 TSF 输入法、状态码 (open) 与转换码 (conv)。可在下方测试框切换中英文，或点击“置顶”后切到任意其他程序观察。"),
         Some(header_actions),
-        view()
-            .flex_col()
-            .gap_3()
-            .child(summary_panel)
-            .child(
-                view()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        nsh_core::element::input()
-                            .app_class(Some(test_input_class))
-                            .value(move || ime_test_text.get())
-                            .placeholder("点击这里按 Shift / Ctrl+Space / Win+Space 测试切换，上方码值将实时刷新...")
-                            .on_change(move |val: &str| ime_test_text.set(val.to_string())),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(capture_btn("捕获当前码值为「中文」规则", ImeRuleTarget::Cn))
-                            .child(capture_btn("捕获当前码值为「英文」规则", ImeRuleTarget::En)),
-                    )
-                    .child(dynamic(move || {
-                        capture_hint.get().map(|msg| {
-                            text(msg)
-                                .app_class(cls("text-xs text-muted-foreground"))
-                                .into_element()
-                        })
-                    })),
-            )
-            .into_element(),
+        fluent_card(
+            "p-4",
+            view()
+                .flex_col()
+                .gap_3p5()
+                .child(active_header)
+                .child(telemetry_tiles)
+                .child(fluent_text_input(
+                    move || ime_test_text.get(),
+                    "点击这里按 Shift / Ctrl+Space / Win+Space 测试切换，上方码值将实时刷新...",
+                    "h-9 px-3 text-[13px]",
+                    || false,
+                    move |val| ime_test_text.set(val.to_string()),
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(capture_btn("捕获当前码值为「中文」规则", ImeRuleTarget::Cn))
+                        .child(capture_btn("捕获当前码值为「英文」规则", ImeRuleTarget::En)),
+                )
+                .child(dynamic(move || {
+                    capture_hint.get().map(|msg| {
+                        text(msg)
+                            .app_class(cls("text-xs text-muted-foreground"))
+                            .into_element()
+                    })
+                }))
+                .into_element(),
+        ),
     )
 }
 
@@ -578,11 +539,10 @@ fn live_metric_tile_inner(
         .min_w(px(120.0))
         .flex_col()
         .gap_0p5()
-        .px_2p5()
-        .py_2()
-        .rounded_md()
-        .app_class(cls("border border-border/80 bg-background/85"))
-        .child(text(label).app_class(cls("text-xs text-muted-foreground truncate")))
+        .p_2p5()
+        .rounded(px(RADIUS_SUBCARD))
+        .app_class(cls("border border-border bg-muted"))
+        .child(text(label).app_class(cls("text-[11px] text-muted-foreground truncate")))
         .child(
             text(primary)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -590,7 +550,7 @@ fn live_metric_tile_inner(
         )
         .child(
             text(secondary)
-                .app_class(cls("text-xs font-mono text-muted-foreground truncate")),
+                .app_class(cls("text-[11px] font-mono text-muted-foreground truncate")),
         )
         .into_element()
 }
@@ -606,7 +566,6 @@ mod tests {
             short_guid("{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}"),
             "{81D4E9C9…E35E}"
         );
-        // Multi-byte Chinese characters > 14 chars must slice on char boundaries safely.
         let cjk = "微软拼音输入法测试标识符扩展名称超长字符串";
         let shortened = short_guid(cjk);
         assert_eq!(shortened.chars().count(), 9 + 1 + 5);

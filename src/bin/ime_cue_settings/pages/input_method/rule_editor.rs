@@ -1,6 +1,10 @@
 use super::monitor::LiveImeSnapshot;
 use super::target_toggle_pair;
-use crate::widgets::{ConfigStore, cls, native_switch, rgb_col, section_card};
+use crate::widgets::{
+    ConfigStore, FLUENT_RADIO_SELECTED_CLASS, FluentButtonStyle, RADIUS_SUBCARD, cls,
+    fluent_accent_tag, fluent_button, fluent_card, fluent_chip, fluent_icon_btn,
+    fluent_lucide_icon, fluent_section, fluent_text_input, native_switch, rgb_col,
+};
 use ime_cue::config::{ImeCustomRule, ImeRuleTarget};
 use ime_cue::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
 use nsh_core::prelude::*;
@@ -103,18 +107,21 @@ pub(crate) fn build_custom_ime_rules_card(
     let cfg_sig = store.cfg;
     let rules_memo = computed(move || cfg_sig.with(|c| c.ime_custom_rules.clone()));
 
-    let add_btn = ui::button("添加规则")
-        .sm()
-        .icon(IconName::Plus)
-        .on_press(move || {
+    let add_btn = fluent_button(
+        "添加规则",
+        Some(fluent_lucide_icon(IconName::Plus, "size-3.5")),
+        || FluentButtonStyle::Accent,
+        || false,
+        false,
+        move || {
             editor.open_new(
                 String::new(),
                 String::new(),
                 String::new(),
                 ImeRuleTarget::Cn,
             );
-        })
-        .into_element();
+        },
+    );
 
     let body = view()
         .flex_col()
@@ -133,14 +140,12 @@ pub(crate) fn build_custom_ime_rules_card(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .py_6()
+                    .py_5()
                     .px_4()
-                    .rounded_lg()
-                    .app_class(cls("border border-dashed border-border bg-muted/20"))
                     .child(
                         text("暂无自定义覆盖规则")
                             .font_weight(FontWeight::MEDIUM)
-                            .app_class(cls("text-sm text-foreground")),
+                            .app_class(cls("text-[13.5px] text-foreground")),
                     )
                     .child(
                         text("常见主流输入法已由下方内置特征表自动适配；若遇到特殊输入法，可点击上方“捕获当前码值”或“添加规则”快速覆盖。")
@@ -155,15 +160,15 @@ pub(crate) fn build_custom_ime_rules_card(
                 .enumerate()
                 .map(|(idx, rule)| build_custom_rule_row(store, live_ime, editor, idx, total, rule))
                 .collect();
-            view().flex_col().gap_2().children(rows).into_element()
+            view().flex_col().gap_1p5().children(rows).into_element()
         }))
         .into_element();
 
-    section_card(
+    fluent_section(
         "自定义规则覆盖",
         Some("按从上到下顺序匹配，命中的第一条生效。支持单值 (1)、多值 (1/1025)、odd (奇数)、even (偶数)、位掩码 (&1) 或留空表示不限制。"),
         Some(add_btn),
-        body,
+        fluent_card("p-4", body),
     )
 }
 
@@ -201,17 +206,11 @@ fn code_rule_field_inner(
     let chips: Vec<AnyElement> = presets
         .iter()
         .map(|&(lbl, val)| {
-            ui::button(lbl)
-                .xs()
-                .variant(move || {
-                    if rule_sig.with(|cur| cur.trim() == val) {
-                        ui::ButtonVariant::Secondary
-                    } else {
-                        ui::ButtonVariant::Outline
-                    }
-                })
-                .on_press(move || rule_sig.set(val.to_string()))
-                .into_element()
+            fluent_chip(
+                lbl,
+                move || rule_sig.with(|cur| cur.trim() == val),
+                move || rule_sig.set(val.to_string()),
+            )
         })
         .collect();
 
@@ -228,16 +227,22 @@ fn code_rule_field_inner(
                         .font_weight(FontWeight::MEDIUM)
                         .app_class(cls("text-xs text-foreground")),
                 )
-                .child(ui::button(fill_label).outline().xs().on_press(on_fill)),
+                .child(fluent_button(
+                    fill_label,
+                    None,
+                    || FluentButtonStyle::Standard,
+                    || false,
+                    true,
+                    on_fill,
+                )),
         )
-        .child(
-            ui::input()
-                .app_class(cls("h-8 text-xs font-mono"))
-                .invalid(move || err_memo.get().is_some())
-                .placeholder(Some(SharedString::from(placeholder)))
-                .value(move || Some(SharedString::from(rule_sig.get())))
-                .on_change(move |v: &SharedString| rule_sig.set(v.to_string())),
-        )
+        .child(fluent_text_input(
+            move || rule_sig.get(),
+            placeholder,
+            "h-8 px-2.5 text-xs font-mono",
+            move || err_memo.get().is_some(),
+            move |v| rule_sig.set(v.to_string()),
+        ))
         .child(dynamic(move || {
             err_memo.get().map(|err| {
                 text(err)
@@ -332,8 +337,8 @@ fn build_inline_rule_editor(
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded_lg()
-        .app_class(cls("border-2 border-primary/40 bg-muted/35"))
+        .rounded(px(RADIUS_SUBCARD))
+        .app_class(cls("border border-primary/45 bg-muted"))
         .child(
             view()
                 .flex_row()
@@ -347,12 +352,12 @@ fn build_inline_rule_editor(
                     .font_weight(FontWeight::SEMIBOLD)
                     .app_class(cls("text-sm text-foreground")),
                 )
-                .child(
-                    ui::icon_button(IconName::X, "关闭编辑器")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .on_press(move || editor.close()),
-                ),
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::X, "size-3.5"),
+                    false,
+                    true,
+                    move || editor.close(),
+                )),
         )
         .child(
             view()
@@ -372,30 +377,35 @@ fn build_inline_rule_editor(
                             view()
                                 .flex_row()
                                 .gap_1p5()
-                                .child(ui::button("填入当前输入法").outline().xs().on_press(
+                                .child(fluent_button(
+                                    "填入当前输入法",
+                                    None,
+                                    || FluentButtonStyle::Standard,
+                                    || false,
+                                    true,
                                     move || {
                                         let f =
                                             live_ime.with_untracked(|s| s.preferred_filter.clone());
                                         editor.ime_filter.set(f);
                                     },
                                 ))
-                                .child(
-                                    ui::button("全部中文输入法")
-                                        .outline()
-                                        .xs()
-                                        .on_press(move || editor.ime_filter.set(String::new())),
-                                ),
+                                .child(fluent_button(
+                                    "全部中文输入法",
+                                    None,
+                                    || FluentButtonStyle::Standard,
+                                    || false,
+                                    true,
+                                    move || editor.ime_filter.set(String::new()),
+                                )),
                         ),
                 )
-                .child(
-                    ui::input()
-                        .app_class(cls("h-8 text-xs font-mono"))
-                        .placeholder(Some(SharedString::from(
-                            "留空匹配全部中文输入法，或填输入法名称 / CLSID / DLL（如 小狼毫）",
-                        )))
-                        .value(move || Some(SharedString::from(editor.ime_filter.get())))
-                        .on_change(move |v: &SharedString| editor.ime_filter.set(v.to_string())),
-                ),
+                .child(fluent_text_input(
+                    move || editor.ime_filter.get(),
+                    "留空匹配全部中文输入法，或填输入法名称 / CLSID / DLL（如 小狼毫）",
+                    "h-8 px-2.5 text-xs font-mono",
+                    || false,
+                    move |v| editor.ime_filter.set(v.to_string()),
+                )),
         )
         .child(
             view()
@@ -461,37 +471,40 @@ fn build_inline_rule_editor(
                     view()
                         .flex_row()
                         .gap_2()
-                        .child(
-                            ui::button("取消")
-                                .outline()
-                                .xs()
-                                .on_press(move || editor.close()),
-                        )
-                        .child(
-                            ui::button("保存规则")
-                                .xs()
-                                .icon(IconName::Check)
-                                .disabled(move || has_err.get())
-                                .on_press(move || {
-                                    let new_rule = ImeCustomRule {
-                                        enabled: true,
-                                        ime_filter: editor.ime_filter.get_untracked(),
-                                        open_rule: editor.open_rule.get_untracked(),
-                                        conv_rule: editor.conv_rule.get_untracked(),
-                                        target: editor.target.get_untracked(),
-                                    };
-                                    let edit_idx = editor.editing_index.get_untracked();
-                                    store.commit(|c| match edit_idx {
-                                        Some(i) if i < c.ime_custom_rules.len() => {
-                                            let mut r = new_rule;
-                                            r.enabled = c.ime_custom_rules[i].enabled;
-                                            c.ime_custom_rules[i] = r;
-                                        }
-                                        _ => c.ime_custom_rules.push(new_rule),
-                                    });
-                                    editor.close();
-                                }),
-                        ),
+                        .child(fluent_button(
+                            "取消",
+                            None,
+                            || FluentButtonStyle::Standard,
+                            || false,
+                            true,
+                            move || editor.close(),
+                        ))
+                        .child(fluent_button(
+                            "保存规则",
+                            Some(fluent_lucide_icon(IconName::Check, "size-3.5")),
+                            || FluentButtonStyle::Accent,
+                            move || has_err.get(),
+                            true,
+                            move || {
+                                let new_rule = ImeCustomRule {
+                                    enabled: true,
+                                    ime_filter: editor.ime_filter.get_untracked(),
+                                    open_rule: editor.open_rule.get_untracked(),
+                                    conv_rule: editor.conv_rule.get_untracked(),
+                                    target: editor.target.get_untracked(),
+                                };
+                                let edit_idx = editor.editing_index.get_untracked();
+                                store.commit(|c| match edit_idx {
+                                    Some(i) if i < c.ime_custom_rules.len() => {
+                                        let mut r = new_rule;
+                                        r.enabled = c.ime_custom_rules[i].enabled;
+                                        c.ime_custom_rules[i] = r;
+                                    }
+                                    _ => c.ime_custom_rules.push(new_rule),
+                                });
+                                editor.close();
+                            },
+                        )),
                 ),
         )
         .into_element()
@@ -530,14 +543,14 @@ fn build_custom_rule_row(
         .gap_3()
         .px_3()
         .py_2p5()
-        .rounded_lg()
+        .rounded(px(RADIUS_SUBCARD))
         .app_class(move || {
             if is_live_hit.get() {
-                cls("border-2 border-primary bg-primary/5")
+                cls(FLUENT_RADIO_SELECTED_CLASS)
             } else if !is_enabled {
-                cls("border border-border bg-card opacity-55")
+                cls("border border-border bg-muted opacity-55")
             } else {
-                cls("border border-border bg-card")
+                cls("border border-border bg-muted")
             }
         })
         .child(
@@ -566,7 +579,7 @@ fn build_custom_rule_row(
                     view()
                         .w(px(26.0))
                         .h(px(22.0))
-                        .rounded_sm()
+                        .rounded_md()
                         .items_center()
                         .justify_center()
                         .app_class(cls("shrink-0"))
@@ -592,12 +605,10 @@ fn build_custom_rule_row(
                                 .child(
                                     text(scope_label)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .app_class(cls("text-xs text-foreground truncate")),
+                                        .app_class(cls("text-[13px] text-foreground truncate")),
                                 )
                                 .child(dynamic(move || {
-                                    is_live_hit
-                                        .get()
-                                        .then(|| ui::badge("当前命中").into_element())
+                                    is_live_hit.get().then(|| fluent_accent_tag("当前命中"))
                                 })),
                         )
                         .child(
@@ -610,61 +621,59 @@ fn build_custom_rule_row(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
                 .app_class(cls("shrink-0"))
-                .child(
-                    ui::icon_button(IconName::ArrowUp, "上移规则")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .disabled(idx == 0)
-                        .on_press(move || {
-                            if idx > 0 {
-                                store.commit(|c| {
-                                    if idx < c.ime_custom_rules.len() {
-                                        c.ime_custom_rules.swap(idx, idx - 1);
-                                    }
-                                });
-                                editor.on_rules_swapped(idx, idx - 1);
-                            }
-                        }),
-                )
-                .child(
-                    ui::icon_button(IconName::ArrowDown, "下移规则")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .disabled(idx + 1 >= total)
-                        .on_press(move || {
-                            let mut swapped = false;
-                            store.commit(|c| {
-                                if idx + 1 < c.ime_custom_rules.len() {
-                                    c.ime_custom_rules.swap(idx, idx + 1);
-                                    swapped = true;
-                                }
-                            });
-                            if swapped {
-                                editor.on_rules_swapped(idx, idx + 1);
-                            }
-                        }),
-                )
-                .child(
-                    ui::icon_button(IconName::SquarePen, "编辑规则")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .on_press(move || editor.open_edit(idx, &rule_for_edit)),
-                )
-                .child(
-                    ui::icon_button(IconName::Trash2, "删除规则")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .on_press(move || {
-                            editor.on_rule_removed(idx);
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::ArrowUp, "size-3.5"),
+                    idx == 0,
+                    true,
+                    move || {
+                        if idx > 0 {
                             store.commit(|c| {
                                 if idx < c.ime_custom_rules.len() {
-                                    c.ime_custom_rules.remove(idx);
+                                    c.ime_custom_rules.swap(idx, idx - 1);
                                 }
                             });
-                        }),
-                ),
+                            editor.on_rules_swapped(idx, idx - 1);
+                        }
+                    },
+                ))
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::ArrowDown, "size-3.5"),
+                    idx + 1 >= total,
+                    true,
+                    move || {
+                        let mut swapped = false;
+                        store.commit(|c| {
+                            if idx + 1 < c.ime_custom_rules.len() {
+                                c.ime_custom_rules.swap(idx, idx + 1);
+                                swapped = true;
+                            }
+                        });
+                        if swapped {
+                            editor.on_rules_swapped(idx, idx + 1);
+                        }
+                    },
+                ))
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::SquarePen, "size-3.5"),
+                    false,
+                    true,
+                    move || editor.open_edit(idx, &rule_for_edit),
+                ))
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::Trash2, "size-3.5 text-destructive"),
+                    false,
+                    true,
+                    move || {
+                        editor.on_rule_removed(idx);
+                        store.commit(|c| {
+                            if idx < c.ime_custom_rules.len() {
+                                c.ime_custom_rules.remove(idx);
+                            }
+                        });
+                    },
+                )),
         )
         .into_element()
 }
@@ -676,15 +685,11 @@ mod tests {
 
     #[test]
     fn editing_index_remaps_correctly_on_remove_and_swap() {
-        // Removing an earlier rule shifts the edited index down by 1.
         assert_eq!(remap_index_on_remove(Some(2), 0), Some(1));
-        // Removing the edited rule itself clears the index.
         assert_eq!(remap_index_on_remove(Some(1), 1), None);
-        // Removing a later rule leaves the edited index unchanged.
         assert_eq!(remap_index_on_remove(Some(1), 2), Some(1));
         assert_eq!(remap_index_on_remove(None, 0), None);
 
-        // Swapping involving the edited index follows the moved row.
         assert_eq!(remap_index_on_swap(Some(2), 1, 2), Some(1));
         assert_eq!(remap_index_on_swap(Some(1), 1, 2), Some(2));
         assert_eq!(remap_index_on_swap(Some(0), 1, 2), Some(0));
@@ -696,7 +701,7 @@ mod tests {
             identity: ResolvedImeIdentity {
                 key: ImeIdentityKey::Hkl(0x04110411),
                 is_tsf: true,
-                lang_id: 0x0411, // Japanese
+                lang_id: 0x0411,
                 hkl: 0x04110411,
                 clsid: String::new(),
                 profile_guid: String::new(),

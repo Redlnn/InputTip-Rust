@@ -1,8 +1,10 @@
 use super::ColorSlot;
-use crate::widgets::{CAPS_ARROW_SVG, cls, rgb_col, rgba_col, section_card};
+use crate::widgets::{
+    CAPS_ARROW_SVG, FLUENT_INPUT_BASE, RADIUS_SUBCARD, cls, fluent_card, fluent_section, rgb_col,
+    rgba_col,
+};
 use ime_cue::config::{AppConfig, BadgeAnchor, BadgeVisualStyle, compute_badge_card_size};
 use nsh_core::{element::ImageSrc, prelude::*};
-use nsh_shadcn as ui;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreviewStateSpec {
@@ -52,19 +54,16 @@ pub(crate) fn build_live_preview_card(
     preview_idx: Signal<usize>,
     preview_text: Signal<String>,
 ) -> AnyElement {
-    let stage_size = signal(Size::<Points>::new(px(520.0), px(152.0)));
+    let stage_size = signal(Size::<Points>::new(px(520.0), px(136.0)));
     let input_box = signal(Bounds::<Points>::new(
-        Point::new(px(20.0), px(56.0)),
-        Size::new(px(480.0), px(38.0)),
+        Point::new(px(20.0), px(48.0)),
+        Size::new(px(480.0), px(36.0)),
     ));
     let caret_local = signal(Bounds::<Points>::new(
-        Point::new(px(164.0), px(9.0)),
+        Point::new(px(164.0), px(8.0)),
         Size::new(px(2.0), px(20.0)),
     ));
-    let preview_input_class = SharedString::from(format!(
-        "{} bg-background text-foreground h-10 px-3.5 text-sm",
-        ui::input_classes()
-    ));
+    let preview_input_class = SharedString::from(format!("{FLUENT_INPUT_BASE} h-9 px-3 text-[13px]"));
 
     let badge_pos = computed(move || {
         let idx = preview_idx.get();
@@ -92,7 +91,7 @@ pub(crate) fn build_live_preview_card(
         (raw_x.clamp(8.0, max_x), raw_y.clamp(8.0, max_y))
     });
 
-    let state_pills: Vec<AnyElement> = PREVIEW_STATES
+    let state_chips: Vec<AnyElement> = PREVIEW_STATES
         .iter()
         .enumerate()
         .map(|(idx, &(glyph, title, is_caps_arrow, _))| {
@@ -101,21 +100,24 @@ pub(crate) fn build_live_preview_card(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .h(px(26.0))
                 .px_2p5()
-                .py_1()
                 .rounded_md()
                 .cursor_pointer()
                 .app_class(move || {
                     if selected.get() {
-                        cls("bg-primary text-primary-foreground shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring")
+                        cls("border border-primary bg-primary text-primary-foreground font-medium \
+                             outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors")
                     } else {
-                        cls("border border-border bg-card text-foreground hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring")
+                        cls("border border-input bg-secondary text-muted-foreground \
+                             hover:bg-popover/95 hover:text-foreground outline-none \
+                             focus-visible:ring-2 focus-visible:ring-ring transition-colors")
                     }
                 })
                 .on_press(move || preview_idx.set(idx))
                 .child(if is_caps_arrow {
                     svg(ImageSrc::svg_markup(CAPS_ARROW_SVG))
-                        .size(px(12.0))
+                        .size(px(11.0))
                         .into_element()
                 } else {
                     text(glyph)
@@ -123,33 +125,20 @@ pub(crate) fn build_live_preview_card(
                         .app_class(cls("text-xs"))
                         .into_element()
                 })
-                .child(text(title).app_class(move || {
-                    if selected.get() {
-                        cls("text-xs text-primary-foreground/90")
-                    } else {
-                        cls("text-xs text-muted-foreground")
-                    }
-                }))
+                .child(text(title).app_class(cls("text-xs")))
                 .into_element()
         })
         .collect();
 
     let stage = view()
         .w_full()
-        .h(px(152.0))
-        .rounded_lg()
+        .h(px(136.0))
+        .rounded(px(RADIUS_SUBCARD))
         .relative()
         .px_5()
         .items_center()
         .justify_center()
-        .app_class(cls("border border-border overflow-hidden"))
-        .bg(move || {
-            rgb_col(if dark() {
-                [24, 26, 33]
-            } else {
-                [244, 246, 250]
-            })
-        })
+        .app_class(cls("border border-border bg-muted overflow-hidden"))
         .on_layout(move |b: &Bounds<Points>| stage_size.set(b.size))
         .child(
             view()
@@ -177,16 +166,19 @@ pub(crate) fn build_live_preview_card(
                 .child(build_live_badge_preview(cfg_sig, preview_idx)),
         );
 
-    section_card(
+    fluent_section(
         "交互预览",
         Some("在下方真实输入框内点击、输入或按方向键移动光标，浮窗将常驻并实时跟随；点击下方状态标签切换语言样式。"),
         None,
-        view()
-            .flex_col()
-            .gap_3()
-            .child(stage)
-            .child(view().flex_row().flex_wrap().gap_1p5().children(state_pills))
-            .into_element(),
+        fluent_card(
+            "p-4",
+            view()
+                .flex_col()
+                .gap_3()
+                .child(stage)
+                .child(view().flex_row().flex_wrap().gap_1p5().children(state_chips))
+                .into_element(),
+        ),
     )
 }
 

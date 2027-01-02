@@ -90,8 +90,8 @@ impl AnchorTarget {
     pub fn label(self) -> &'static str {
         match self {
             Self::CaretOnly => "仅跟随光标",
-            Self::CaretOrMouse => "优先光标，缺失回退鼠标",
-            Self::AlwaysMouse => "始终跟随鼠标",
+            Self::CaretOrMouse => "优先光标",
+            Self::AlwaysMouse => "仅跟随鼠标",
         }
     }
 

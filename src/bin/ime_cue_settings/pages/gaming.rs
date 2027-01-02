@@ -1,10 +1,11 @@
 use crate::widgets::{
-    ConfigStore, cls, divided_stack, parse_process_lines, section_card, selectable_option_card,
-    switch_setting_row,
+    ConfigStore, FluentButtonStyle, cls, fluent_button, fluent_card, fluent_lucide_icon,
+    fluent_section, fluent_stack, fluent_textarea, page_title, parse_process_lines,
+    selectable_option_card, switch_setting_card,
 };
 use ime_cue::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
 use nsh_core::prelude::*;
-use nsh_shadcn::{self as ui, IconName};
+use nsh_shadcn::IconName;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -107,44 +108,46 @@ pub(crate) fn build_gaming_page(
     })
     .collect();
 
-    let anticheat_strategy_block = view()
-        .flex_col()
-        .gap_2()
-        .child(
-            view()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    text("反作弊检测响应策略")
-                        .font_weight(FontWeight::MEDIUM)
-                        .app_class(cls("text-sm text-foreground")),
-                )
-                .child(
-                    text("统一选择命中反作弊时的动作，避免独立开关组合产生冲突")
-                        .app_class(cls("text-xs text-muted-foreground")),
-                ),
-        )
-        .child(view().flex_row().gap_2p5().children(ac_action_cards))
-        .into_element();
-
-    let protection_body = divided_stack(
-        "gap-3",
-        vec![
-            anticheat_strategy_block,
-            switch_setting_row(
-                "全屏窗口自动静默",
-                Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示；关闭后若启用“在鼠标旁显示”，全屏下将改为跟随鼠标弹出"),
-                move || cfg_sig.with(|c| c.pause_on_fullscreen),
-                move |v| store.commit(|c| c.pause_on_fullscreen = v),
-            ),
-            switch_setting_row(
-                "鼠标锁定时自动静默",
-                Some("窗口化 3D/FPS 游戏锁定视角或隐藏指针时暂停弹出提示"),
-                move || cfg_sig.with(|c| c.pause_on_mouse_lock),
-                move |v| store.commit(|c| c.pause_on_mouse_lock = v),
-            ),
-        ],
+    let strategy_card = fluent_card(
+        "p-4",
+        view()
+            .flex_col()
+            .gap_3()
+            .child(
+                view()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        text("反作弊检测响应策略")
+                            .font_weight(FontWeight::MEDIUM)
+                            .app_class(cls("text-sm text-foreground")),
+                    )
+                    .child(
+                        text("统一选择命中反作弊时的动作，避免独立开关组合产生冲突")
+                            .app_class(cls("text-xs text-muted-foreground")),
+                    ),
+            )
+            .child(view().flex_row().items_stretch().gap_2p5().children(ac_action_cards))
+            .into_element(),
     );
+
+    let protection_cards = fluent_stack(vec![
+        strategy_card,
+        switch_setting_card(
+            None,
+            "全屏窗口自动静默",
+            Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示；关闭后若启用“在鼠标旁显示”，全屏下将改为跟随鼠标弹出"),
+            move || cfg_sig.with(|c| c.pause_on_fullscreen),
+            move |v| store.commit(|c| c.pause_on_fullscreen = v),
+        ),
+        switch_setting_card(
+            None,
+            "鼠标锁定时自动静默",
+            Some("窗口化 3D/FPS 游戏锁定视角或隐藏指针时暂停弹出提示"),
+            move || cfg_sig.with(|c| c.pause_on_mouse_lock),
+            move |v| store.commit(|c| c.pause_on_mouse_lock = v),
+        ),
+    ]);
 
     let ac_dirty_reset = Rc::clone(&ac_dirty);
     let ac_dirty_edit = Rc::clone(&ac_dirty);
@@ -153,73 +156,71 @@ pub(crate) fn build_gaming_page(
     let schedule_ac = schedule_debounced_save.clone();
     let schedule_bl = schedule_debounced_save;
 
-    let lists_body = divided_stack(
-        "gap-4",
-        vec![
-            process_list_block(
-                "反作弊进程与驱动",
-                "每行一个 .exe 或 .sys（如 mhyprot2.sys），输入停止 0.5 秒后自动保存",
-                "每行一个进程名或驱动名，例如 sguard64.exe 或 bedaisy.sys",
-                "重置",
-                IconName::RotateCcw,
-                anticheat_text,
-                move || {
-                    ac_dirty_reset.set(false);
-                    let defaults = default_anticheat_processes();
-                    anticheat_text.set(defaults.join("\n"));
-                    store.commit(|c| c.anticheat_processes = defaults);
-                },
-                move || {
-                    ac_dirty_edit.set(true);
-                    schedule_ac();
-                },
-            ),
-            process_list_block(
-                "排除黑名单",
-                "前台窗口命中时仅隐藏浮窗（设置进程已内置静默，无需手动填写），停止输入 0.5 秒后自动保存",
-                "每行一个进程名，例如 cs2.exe",
-                "补充常见游戏",
-                IconName::Plus,
-                blacklist_text,
-                move || {
-                    bl_dirty_reset.set(false);
-                    let mut cur = parse_process_lines(&blacklist_text.get_untracked());
-                    for g in default_game_blacklist() {
-                        if !cur.contains(&g) {
-                            cur.push(g);
-                        }
+    let lists_cards = fluent_stack(vec![
+        process_list_card(
+            "反作弊进程与驱动",
+            "每行一个 .exe 或 .sys（如 mhyprot2.sys），输入停止 0.5 秒后自动保存",
+            "每行一个进程名或驱动名，例如 sguard64.exe 或 bedaisy.sys",
+            "重置",
+            IconName::RotateCcw,
+            anticheat_text,
+            move || {
+                ac_dirty_reset.set(false);
+                let defaults = default_anticheat_processes();
+                anticheat_text.set(defaults.join("\n"));
+                store.commit(|c| c.anticheat_processes = defaults);
+            },
+            move || {
+                ac_dirty_edit.set(true);
+                schedule_ac();
+            },
+        ),
+        process_list_card(
+            "排除黑名单",
+            "前台窗口命中时仅隐藏浮窗（设置进程已内置静默，无需手动填写），停止输入 0.5 秒后自动保存",
+            "每行一个进程名，例如 cs2.exe",
+            "补充常见游戏",
+            IconName::Plus,
+            blacklist_text,
+            move || {
+                bl_dirty_reset.set(false);
+                let mut cur = parse_process_lines(&blacklist_text.get_untracked());
+                for g in default_game_blacklist() {
+                    if !cur.contains(&g) {
+                        cur.push(g);
                     }
-                    blacklist_text.set(cur.join("\n"));
-                    store.commit(|c| c.blacklist_processes = cur);
-                },
-                move || {
-                    bl_dirty_edit.set(true);
-                    schedule_bl();
-                },
-            ),
-        ],
-    );
+                }
+                blacklist_text.set(cur.join("\n"));
+                store.commit(|c| c.blacklist_processes = cur);
+            },
+            move || {
+                bl_dirty_edit.set(true);
+                schedule_bl();
+            },
+        ),
+    ]);
 
     view()
         .flex_col()
-        .gap_5()
-        .child(section_card(
+        .gap_6()
+        .child(page_title("游戏与安全"))
+        .child(fluent_section(
             "游戏保护",
             Some("全程仅使用只读查询，不打开游戏进程句柄，不触发反作弊保护回调。"),
             None,
-            protection_body,
+            protection_cards,
         ))
-        .child(section_card(
+        .child(fluent_section(
             "反作弊与排除名单",
             Some("支持同时填写用户态进程名（.exe）与游戏加载的内核驱动名（.sys）。"),
             None,
-            lists_body,
+            lists_cards,
         ))
         .into_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_list_block(
+fn process_list_card(
     title: &'static str,
     description: &'static str,
     placeholder: &'static str,
@@ -229,7 +230,7 @@ fn process_list_block(
     on_action: impl Fn() + 'static,
     on_dirty: impl Fn() + 'static,
 ) -> AnyElement {
-    process_list_block_inner(
+    process_list_card_inner(
         title,
         description,
         placeholder,
@@ -242,7 +243,7 @@ fn process_list_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_list_block_inner(
+fn process_list_card_inner(
     title: &'static str,
     description: &'static str,
     placeholder: &'static str,
@@ -252,46 +253,51 @@ fn process_list_block_inner(
     on_action: Box<dyn Fn()>,
     on_dirty: Box<dyn Fn()>,
 ) -> AnyElement {
-    view()
-        .flex_col()
-        .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            text(title)
-                                .font_weight(FontWeight::MEDIUM)
-                                .app_class(cls("text-sm text-foreground")),
-                        )
-                        .child(text(description).app_class(cls("text-xs text-muted-foreground"))),
-                )
-                .child(
-                    ui::button(action_label)
-                        .outline()
-                        .xs()
-                        .icon(action_icon)
-                        .on_press(on_action),
-                ),
-        )
-        .child(
-            ui::scroll_area()
-                .app_class(cls("h-36 w-full rounded-md border border-input bg-transparent"))
-                .child(
-                    ui::textarea()
-                        .app_class(cls("font-mono text-xs min-h-32 border-0 shadow-none"))
-                        .placeholder(Some(SharedString::from(placeholder)))
-                        .value(move || Some(SharedString::from(text_sig.get())))
-                        .on_change(move |val: &SharedString| {
-                            text_sig.set(val.to_string());
-                            on_dirty();
-                        }),
-                ),
-        )
-        .into_element()
+    fluent_card(
+        "p-4",
+        view()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(title)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .app_class(cls("text-sm text-foreground")),
+                            )
+                            .child(
+                                text(description).app_class(cls("text-xs text-muted-foreground")),
+                            ),
+                    )
+                    .child(fluent_button(
+                        action_label,
+                        Some(fluent_lucide_icon(action_icon, "size-3.5")),
+                        || FluentButtonStyle::Standard,
+                        || false,
+                        true,
+                        on_action,
+                    )),
+            )
+            .child(fluent_textarea(
+                move || text_sig.get(),
+                placeholder,
+                "h-36",
+                move |val| {
+                    text_sig.set(val.to_string());
+                    on_dirty();
+                },
+            ))
+            .into_element(),
+    )
 }

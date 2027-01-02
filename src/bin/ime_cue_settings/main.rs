@@ -1,25 +1,27 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod pages;
+mod theme;
 mod widgets;
 
 use ime_cue::config::{
     APP_USER_MODEL_ID, ARG_FROM_DAEMON, AppConfig, DaemonRuntimeState, SETTINGS_MUTEX_NAME,
-    SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex, find_daemon_window,
-    focus_existing_settings_window, focus_existing_settings_window_with_retry,
-    init_process_app_user_model_id, notify_daemon_open_settings,
+    SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex,
+    find_current_process_settings_window, find_daemon_window, focus_existing_settings_window,
+    focus_existing_settings_window_with_retry, init_process_app_user_model_id, notify_daemon_exit,
+    notify_daemon_open_settings,
 };
 use ime_cue::ime::ImeRuleConfig;
 use nsh_core::{
-    desktop::{Backdrop, WindowAttributes, WindowPosition},
+    desktop::{
+        Backdrop, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
+        WindowPosition,
+    },
     element::{ImageSrc, desktop},
     prelude::*,
 };
 use nsh_platform_windows::{AppOptions, AppSource, Limits, Root, run_app};
-use nsh_shadcn::{
-    self as ui, IconName,
-    theme::{BaseColor, Radius, ThemeColor, ThemeConfig},
-};
+use nsh_shadcn::{self as ui, IconName};
 use pages::about::build_about_page;
 use pages::appearance::{build_appearance_page, build_live_badge_preview, preview_state_title};
 use pages::behavior::build_behavior_page;
@@ -32,7 +34,10 @@ use pages::status::{DaemonStatusInfo, build_status_page, query_daemon_status};
 use std::env;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use widgets::{CAPS_ARROW_SVG, ConfigStore, cls, rgb_col};
+use widgets::{
+    CAPS_ARROW_SVG, ConfirmDialogKind, ConfigStore, RADIUS_SUBCARD, app_icon,
+    build_confirm_dialog_overlay, cls, fluent_card, fluent_icon_btn, fluent_lucide_icon, rgb_col,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -86,7 +91,7 @@ fn run_settings_window() {
             // Keep the framework's internal hidden root host title distinct from `SETTINGS_WINDOW_TITLE`
             // so `FindWindow`/window enumeration only ever targets the real `desktop::window()`.
             title: "ImeCueSettingsHost".to_owned(),
-            size: (880, 640),
+            size: (960, 680),
             appearance: Appearance::System,
             limits: Limits::standalone(),
             data_dir,
@@ -126,17 +131,6 @@ impl NavSection {
         }
     }
 
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Status => "控制后台输入法提示服务的启停、退出与开机自启",
-            Self::Appearance => "调整提示浮窗的视觉预设、尺寸边框与各语言配色",
-            Self::Behavior => "配置浮窗触发时机、隐藏规则以及相对光标的停靠位置",
-            Self::InputMethod => "基于 Windows TSF 识别输入法，实时查看码值并配置自定义覆盖规则",
-            Self::Gaming => "在全屏、鼠标锁定与游戏反作弊场景下自动避让",
-            Self::About => "查看版本信息、管理配置文件或恢复默认设置",
-        }
-    }
-
     fn icon(self) -> IconName {
         match self {
             Self::Status => IconName::CircleCheck,
@@ -151,26 +145,54 @@ impl NavSection {
 
 #[component]
 fn SettingsRoot() -> impl IntoElement {
-    ThemeConfig::new(BaseColor::Zinc)
-        .color(ThemeColor::Blue)
-        .radius(Radius::Medium)
-        .apply();
+    theme::apply_fluent_theme();
+
+    // Hot-sync Windows accent color changes while the settings window is open.
+    let last_accent = stored(accent_color());
+    effect(move || {
+        let cur = accent_color();
+        if cur != last_accent.get() {
+            last_accent.replace(cur);
+            theme::apply_fluent_theme();
+        }
+    });
+
+    let initial_backdrop = theme::initial_settings_backdrop();
+    let active_backdrop = signal(initial_backdrop);
+
+    let fixed_size = size(px(960.0), px(680.0));
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.height = Some(px(38.0));
+    title_bar.controls = TitleBarControls::System;
 
     let mut attrs = WindowAttributes::default();
-    attrs.min_size = Some(Some(size(px(740.0), px(560.0))));
-    attrs.backdrop = Some(Backdrop::Window);
+    attrs.resizable = Some(false);
+    attrs.maximizable = Some(false);
+    attrs.min_size = Some(Some(fixed_size));
+    attrs.max_size = Some(Some(fixed_size));
+    attrs.title_bar = Some(title_bar);
+    attrs.backdrop = Some(initial_backdrop);
 
     desktop::window()
         .id("settings")
         .title(SETTINGS_WINDOW_TITLE)
-        .default_size(size(px(880.0), px(640.0)))
+        .default_size(fixed_size)
         .default_position(WindowPosition::Center)
-        .restore_bounds(true)
+        .restore_bounds(false)
         .attributes(attrs)
-        .content(settings_shell)
+        .attributes(move || {
+            let mut a = WindowAttributes::default();
+            let cur = active_backdrop.get();
+            if cur != initial_backdrop {
+                a.backdrop = Some(cur);
+            }
+            a
+        })
+        .content(move || settings_shell(active_backdrop))
 }
 
-fn settings_shell() -> impl IntoElement {
+fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
     let initial_cfg = AppConfig::load();
     let cfg_sig = signal(initial_cfg.clone());
     let last_mtime = signal(AppConfig::config_mtime());
@@ -183,6 +205,7 @@ fn settings_shell() -> impl IntoElement {
         save_error,
     };
     let active_nav = signal(NavSection::Status);
+    let confirm_dialog = signal(None::<ConfirmDialogKind>);
     let preview_idx = signal(0usize);
     let preview_text = signal("点击这里输入文字或移动光标，测试浮窗跟随效果".to_string());
     let anticheat_text = signal(initial_cfg.anticheat_processes.join("\n"));
@@ -242,11 +265,8 @@ fn settings_shell() -> impl IntoElement {
         Option::<AnyElement>::None
     });
 
-    // Detect daemon exit, sync tray toggle/preset edits & auto-pause state live
-    // (system light/dark theme is tracked natively by NSH via `Appearance::System` + `dark()`).
+    // Detect daemon exit, sync tray toggle/preset edits & auto-pause state live.
     set_interval(Duration::from_millis(1500), move || {
-        // Reload config if modified externally (e.g. tray pause/enable or tray theme switch).
-        // Use try_load() so transient sharing/parse errors never overwrite live config with defaults.
         let cur_mtime = AppConfig::config_mtime();
         if cur_mtime.is_some()
             && cur_mtime != last_mtime.get_untracked()
@@ -280,9 +300,6 @@ fn settings_shell() -> impl IntoElement {
             if !saw_daemon_running.get_untracked() {
                 saw_daemon_running.set(true);
             }
-            // Skip overwriting local toggle state for 300ms right after a local commit while
-            // the daemon asynchronously processes msg_reload (prevents one-tick status flicker),
-            // while still allowing `daemon_status` badge updates below to run normally.
             if !store.recently_committed() {
                 let runtime_enabled = match &status.state {
                     DaemonRuntimeState::Paused => Some(false),
@@ -296,7 +313,6 @@ fn settings_shell() -> impl IntoElement {
                 }
             }
         } else if saw_daemon_running.get_untracked() {
-            // Daemon exited (e.g. from tray "退出 ImeCue" or exit_on_anticheat): exit settings too
             desktop::quit();
             return;
         }
@@ -305,6 +321,26 @@ fn settings_shell() -> impl IntoElement {
             daemon_status.set(status);
         }
     });
+
+    // Event-driven Mica verification: reacts to NSH's `WindowEvent::State` when the HWND
+    // becomes visible (zero timers / zero polling), falling back to solid if DWM rejects Mica.
+    if active_backdrop.get_untracked() != Backdrop::None {
+        let verified = stored(false);
+        let win = desktop::current_window();
+        effect(move || {
+            let _state = win.state();
+            if verified.get() {
+                return;
+            }
+            if let Some(hwnd) = find_current_process_settings_window() {
+                verified.replace(true);
+                let resolved = theme::verify_or_fallback_backdrop(hwnd);
+                if resolved != active_backdrop.get_untracked() {
+                    active_backdrop.set(resolved);
+                }
+            }
+        });
+    }
 
     let save_error_banner = dynamic(move || {
         save_error.get().map(|err| {
@@ -323,68 +359,124 @@ fn settings_shell() -> impl IntoElement {
                         .font_weight(FontWeight::MEDIUM)
                         .app_class(cls("text-xs flex-1 min-w-0")),
                 )
-                .child(
-                    ui::icon_button(IconName::X, "关闭错误提示")
-                        .ghost()
-                        .size(ui::ButtonSize::IconXs)
-                        .on_press(move || save_error.set(None)),
-                )
+                .child(fluent_icon_btn(
+                    fluent_lucide_icon(IconName::X, "size-3.5"),
+                    false,
+                    true,
+                    move || save_error.set(None),
+                ))
                 .into_element()
         })
     });
 
+    let dialog_overlay = build_confirm_dialog_overlay(
+        confirm_dialog,
+        || {
+            notify_daemon_exit();
+            desktop::quit();
+        },
+        move || {
+            rule_editor.close();
+            let def = AppConfig::default();
+            anticheat_text.set(def.anticheat_processes.join("\n"));
+            blacklist_text.set(def.blacklist_processes.join("\n"));
+            store.commit_with_autostart(|c| *c = def);
+        },
+    );
+
     view()
+        .relative()
         .flex_1()
-        .flex_row()
+        .flex_col()
         .size_full()
-        .app_class(cls("bg-background/90 text-foreground"))
+        .app_class(move || {
+            if active_backdrop.get() == Backdrop::None {
+                cls("bg-background text-foreground")
+            } else {
+                cls("bg-transparent text-foreground")
+            }
+        })
         .child(live_poll_hook)
-        .child(build_sidebar(
-            active_nav,
-            cfg_sig,
-            preview_idx,
-            daemon_status,
-        ))
+        .child(build_title_bar())
+        .child(save_error_banner)
         .child(
             view()
                 .flex_1()
-                .flex_col()
-                .min_w_0()
-                .h_full()
-                .child(build_content_header(active_nav))
-                .child(ui::separator())
-                .child(save_error_banner)
+                .flex_row()
+                .min_h_0()
+                .w_full()
+                .child(build_sidebar(
+                    active_nav,
+                    cfg_sig,
+                    preview_idx,
+                    daemon_status,
+                ))
                 .child(dynamic(move || {
                     let nav = active_nav.get();
                     ui::scroll_area()
-                        .app_class(cls("flex-1 w-full"))
-                        .child(view().flex_col().gap_5().p_6().child(match nav {
-                            NavSection::Status => build_status_page(store, daemon_status),
-                            NavSection::Appearance => {
-                                build_appearance_page(store, preview_idx, preview_text)
-                            }
-                            NavSection::Behavior => build_behavior_page(store),
-                            NavSection::InputMethod => build_input_method_page(
-                                store,
-                                live_ime,
-                                monitor_paused,
-                                monitor_pinned,
-                                ime_test_text,
-                                rule_editor,
-                            ),
-                            NavSection::Gaming => {
-                                build_gaming_page(store, anticheat_text, blacklist_text)
-                            }
-                            NavSection::About => build_about_page(
-                                store,
-                                anticheat_text,
-                                blacklist_text,
-                                rule_editor,
-                            ),
-                        }))
+                        .app_class(cls("flex-1 min-w-0 h-full"))
+                        .child(
+                            view()
+                                .w_full()
+                                .px_8()
+                                .pt_3()
+                                .pb_10()
+                                .child(view().w_full().max_w(px(840.0)).flex_col().child(
+                                    match nav {
+                                        NavSection::Status => build_status_page(
+                                            store,
+                                            daemon_status,
+                                            confirm_dialog,
+                                        ),
+                                        NavSection::Appearance => {
+                                            build_appearance_page(store, preview_idx, preview_text)
+                                        }
+                                        NavSection::Behavior => build_behavior_page(store),
+                                        NavSection::InputMethod => build_input_method_page(
+                                            store,
+                                            live_ime,
+                                            monitor_paused,
+                                            monitor_pinned,
+                                            ime_test_text,
+                                            rule_editor,
+                                        ),
+                                        NavSection::Gaming => build_gaming_page(
+                                            store,
+                                            anticheat_text,
+                                            blacklist_text,
+                                        ),
+                                        NavSection::About => build_about_page(confirm_dialog),
+                                    },
+                                )),
+                        )
                         .into_element()
                 })),
         )
+        .child(dialog_overlay)
+}
+
+/// Custom 38px Windows 11 seamless Mica title bar.
+/// Leaves `desktop::title_bar().right` clear for NSH's native Minimize & Close caption buttons.
+fn build_title_bar() -> AnyElement {
+    view()
+        .w_full()
+        .h(move || px(desktop::title_bar().top.0.max(38.0)))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pl_3p5()
+        .pr(move || px(desktop::title_bar().right.0.max(92.0)))
+        .window_drag(true)
+        .app_class(cls("shrink-0 select-none"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(app_icon(16.0))
+                .child(text(SETTINGS_WINDOW_TITLE).app_class(cls("text-xs text-foreground"))),
+        )
+        .into_element()
 }
 
 fn build_sidebar(
@@ -398,43 +490,70 @@ fn build_sidebar(
         .map(|sec| {
             let active = computed(move || active_nav.get() == sec);
             view()
+                .relative()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .h(px(36.0))
                 .px_3()
-                .py_2()
-                .rounded_lg()
+                .rounded_md()
                 .cursor_pointer()
                 .app_class(move || {
                     if active.get() {
-                        cls("bg-primary/12 text-primary font-medium")
+                        cls("bg-accent text-foreground font-medium transition-colors")
                     } else {
-                        cls("text-muted-foreground hover:bg-accent hover:text-accent-foreground")
+                        cls("text-foreground hover:bg-accent/70 transition-colors")
                     }
                 })
                 .on_press(move || active_nav.set(sec))
-                .child(ui::icon(sec.icon()).app_class(cls("size-4")))
-                .child(text(sec.title()).app_class(cls("text-sm")))
+                .child(dynamic(move || {
+                    active.get().then(|| {
+                        view()
+                            .absolute()
+                            .left_0()
+                            .top(px(10.0))
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .pointer_events(PointerEvents::None)
+                            .app_class(cls("bg-primary"))
+                            .into_element()
+                    })
+                }))
+                .child(ui::icon(sec.icon()).app_class(move || {
+                    if active.get() {
+                        cls("size-4 text-primary shrink-0")
+                    } else {
+                        cls("size-4 text-muted-foreground shrink-0")
+                    }
+                }))
+                .child(text(sec.title()).app_class(cls("text-[13.5px]")))
                 .into_element()
         })
         .collect();
 
-    let mini_chips: Vec<AnyElement> = [0usize, 1, 2, 3, 4]
+    // WinUI 3 5-state Segmented Control with exact DPI-invariant concentric corners:
+    // borderless recessed track (RADIUS_SUBCARD = 6pt) - uniform 2pt padding (p-0.5) = 4pt inner
+    // button radius. Both 6pt, 2pt, and 4pt land on whole physical pixels at 100%/150%/200% DPI,
+    // avoiding 1pt border snap asymmetry (4px vs 5px at 150% DPI) and shadow-xs bottom muddying.
+    let seg_buttons: Vec<AnyElement> = [0usize, 1, 2, 3, 4]
         .into_iter()
         .map(|idx| {
             let selected = computed(move || preview_idx.get() == idx);
             view()
+                .relative()
                 .flex_1()
-                .h(px(24.0))
-                .rounded_md()
+                .h(px(26.0))
+                .rounded(px(4.0))
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .app_class(move || {
                     if selected.get() {
-                        cls("bg-primary text-primary-foreground")
+                        cls("bg-popover text-foreground font-medium transition-colors")
                     } else {
-                        cls("bg-muted/70 text-muted-foreground hover:bg-accent hover:text-accent-foreground")
+                        cls("bg-transparent text-muted-foreground hover:bg-popover/55 \
+                             hover:text-foreground transition-colors")
                     }
                 })
                 .on_press(move || preview_idx.set(idx))
@@ -454,141 +573,119 @@ fn build_sidebar(
                         .app_class(cls("text-xs"))
                         .into_element()
                 })
+                .child(dynamic(move || {
+                    selected.get().then(|| {
+                        view()
+                            .absolute()
+                            .bottom(px(2.0))
+                            .w(px(12.0))
+                            .h(px(2.0))
+                            .rounded_full()
+                            .app_class(cls("bg-primary"))
+                            .into_element()
+                    })
+                }))
                 .into_element()
         })
         .collect();
 
+    let status_strip = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(RADIUS_SUBCARD))
+        .cursor_pointer()
+        .app_class(cls("border border-border bg-muted hover:bg-accent transition-colors"))
+        .on_press(move || active_nav.set(NavSection::Status))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .app_class(cls("shrink-0"))
+                        .bg(move || rgb_col(daemon_status.with(|s| s.dot_rgb))),
+                )
+                .child(
+                    text(move || daemon_status.with(|s| s.label.clone()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .app_class(cls("text-[12.5px] text-foreground truncate")),
+                ),
+        )
+        .child(
+            text(concat!("v", env!("CARGO_PKG_VERSION")))
+                .app_class(cls("text-[11px] font-mono text-muted-foreground shrink-0")),
+        );
+
+    let preview_footer = fluent_card(
+        "p-3",
+        view()
+            .flex_col()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("实时预览")
+                            .font_weight(FontWeight::MEDIUM)
+                            .app_class(cls("text-xs text-foreground")),
+                    )
+                    .child(
+                        text(move || preview_state_title(preview_idx.get()))
+                            .app_class(cls("text-[11.5px] text-muted-foreground")),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(72.0))
+                    .rounded(px(RADIUS_SUBCARD))
+                    .items_center()
+                    .justify_center()
+                    .app_class(cls("border border-border bg-muted overflow-hidden"))
+                    .child(build_live_badge_preview(cfg_sig, preview_idx)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded(px(RADIUS_SUBCARD))
+                    .app_class(cls("bg-sidebar-accent"))
+                    .children(seg_buttons),
+            )
+            .into_element(),
+    );
+
     view()
-        .w(px(220.0))
+        .w(px(252.0))
         .h_full()
         .flex_col()
         .justify_between()
-        .p_4()
-        .app_class(cls("border-r border-border bg-sidebar/80 shrink-0"))
-        .child(
-            view()
-                .flex_col()
-                .gap_3()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .px_1()
-                        .child(
-                            view()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded_lg()
-                                .items_center()
-                                .justify_center()
-                                .bg(rgb_col([0, 122, 255]))
-                                .child(
-                                    text("中")
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb_col([255, 255, 255]))
-                                        .app_class(cls("text-xs")),
-                                ),
-                        )
-                        .child(
-                            text("ImeCue")
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .app_class(cls("text-base text-foreground")),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .app_class(cls("border border-border bg-card/85 hover:bg-accent/50"))
-                        .on_press(move || active_nav.set(NavSection::Status))
-                        .child(
-                            view()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(move || rgb_col(daemon_status.with(|s| s.dot_rgb))),
-                        )
-                        .child(
-                            text(move || daemon_status.with(|s| s.label.clone()))
-                                .app_class(cls("text-xs font-medium text-foreground truncate")),
-                        ),
-                )
-                .child(ui::separator())
-                .child(view().flex_col().gap_1().children(nav_items)),
-        )
+        .px_3()
+        .pt_1()
+        .pb_3()
+        .app_class(cls("bg-transparent shrink-0"))
         .child(
             view()
                 .flex_col()
                 .gap_2()
-                .child(ui::separator())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .app_class(cls("border border-border bg-card/90"))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    text("实时预览")
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .app_class(cls("text-xs text-foreground")),
-                                )
-                                .child(
-                                    text(move || preview_state_title(preview_idx.get()))
-                                        .app_class(cls("text-xs text-muted-foreground")),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(64.0))
-                                .rounded_md()
-                                .items_center()
-                                .justify_center()
-                                .app_class(cls("border border-border/70"))
-                                .bg(move || {
-                                    if dark() {
-                                        rgb_col([24, 26, 33])
-                                    } else {
-                                        rgb_col([244, 246, 250])
-                                    }
-                                })
-                                .child(build_live_badge_preview(cfg_sig, preview_idx)),
-                        )
-                        .child(view().flex_row().gap_1().children(mini_chips)),
-                ),
+                .flex_1()
+                .min_h_0()
+                .child(status_strip)
+                .child(view().flex_col().gap_0p5().children(nav_items)),
         )
-        .into_element()
-}
-
-fn build_content_header(active_nav: Signal<NavSection>) -> AnyElement {
-    view()
-        .flex_col()
-        .gap_1()
-        .px_6()
-        .py_4()
-        .child(
-            text(move || active_nav.get().title())
-                .font_weight(FontWeight::SEMIBOLD)
-                .app_class(cls("text-lg leading-none text-foreground")),
-        )
-        .child(
-            text(move || active_nav.get().subtitle())
-                .app_class(cls("text-xs text-muted-foreground")),
-        )
+        .child(preview_footer)
         .into_element()
 }
 
@@ -596,7 +693,9 @@ fn build_content_header(active_nav: Signal<NavSection>) -> AnyElement {
 mod tests {
     use super::*;
     use crate::pages::appearance::COLOR_SWATCHES;
-    use crate::widgets::{format_px, format_ratio, hsla_to_rgb, native_slider, native_switch, rgb_to_hsla};
+    use crate::widgets::{
+        format_px, format_ratio, hsla_to_rgb, native_slider, native_switch, rgb_to_hsla,
+    };
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -638,6 +737,8 @@ mod tests {
         std::sync::LazyLock::new(|| Arc::new(Mutex::new(Vec::new())));
     static SWITCH_GEOM: std::sync::LazyLock<SwitchGeomSlot> =
         std::sync::LazyLock::new(|| Arc::new(Mutex::new(None)));
+    static SEG_GEOM: std::sync::LazyLock<SwitchGeomSlot> =
+        std::sync::LazyLock::new(|| Arc::new(Mutex::new(None)));
 
     #[component]
     fn SliderAndSwitchHarness() -> impl IntoElement {
@@ -650,10 +751,11 @@ mod tests {
         let cfg = store.cfg;
         let is_sys = computed(move || cfg.with(|c| c.backdrop.is_system_material()));
         let root_b = stored(Bounds::<Points>::default());
+        let seg_root_b = stored(Bounds::<Points>::default());
 
         view()
             .w(px(420.0))
-            .h(px(200.0))
+            .h(px(240.0))
             .p_4()
             .flex_col()
             .gap_4()
@@ -679,11 +781,8 @@ mod tests {
             }))
             .child(
                 view()
-                    .w(px(36.0))
+                    .w(px(40.0))
                     .h(px(20.0))
-                    .on_layout(move |b: &Bounds<Points>| {
-                        root_b.replace(*b);
-                    })
                     .child(native_switch(
                         move || cfg.with(|c| c.enabled),
                         move |v| store.preview(|c| c.enabled = v),
@@ -691,20 +790,41 @@ mod tests {
             )
             .child(
                 view()
-                    .w(px(36.0))
+                    .w(px(40.0))
                     .h(px(20.0))
                     .rounded_full()
-                    .p_0p5()
+                    .border_1()
+                    .p(px(3.0))
                     .items_center()
                     .on_layout(move |rb: &Bounds<Points>| {
                         root_b.replace(*rb);
                     })
                     .child(
                         view()
-                            .w(px(16.0))
-                            .h(px(16.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
                             .on_layout(move |tb: &Bounds<Points>| {
                                 *SWITCH_GEOM.lock().unwrap() = Some((root_b.get(), *tb));
+                            }),
+                    ),
+            )
+            .child(
+                view()
+                    .w(px(204.0))
+                    .flex_row()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded(px(RADIUS_SUBCARD))
+                    .on_layout(move |rb: &Bounds<Points>| {
+                        seg_root_b.replace(*rb);
+                    })
+                    .child(
+                        view()
+                            .flex_1()
+                            .h(px(26.0))
+                            .rounded(px(4.0))
+                            .on_layout(move |tb: &Bounds<Points>| {
+                                *SEG_GEOM.lock().unwrap() = Some((seg_root_b.get(), *tb));
                             }),
                     ),
             )
@@ -729,11 +849,12 @@ mod tests {
         DRAG_EVENTS.lock().unwrap().clear();
         COMMIT_EVENTS.lock().unwrap().clear();
         *SWITCH_GEOM.lock().unwrap() = None;
+        *SEG_GEOM.lock().unwrap() = None;
 
         let view = nsh_platform_windows::AppView::new(
             None,
             AppOptions {
-                size: (420, 200),
+                size: (420, 240),
                 headless: true,
                 background: true,
                 ..Default::default()
@@ -750,7 +871,7 @@ mod tests {
             unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
         let pack = |x: i32, y: i32| LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
 
-        let y = (28.0 * dpi).round() as i32;
+        let y = (26.0 * dpi).round() as i32;
         unsafe {
             SendMessageW(
                 hwnd,
@@ -784,6 +905,7 @@ mod tests {
         let drags = DRAG_EVENTS.lock().unwrap().clone();
         let commits = COMMIT_EVENTS.lock().unwrap().clone();
         let geom = *SWITCH_GEOM.lock().unwrap();
+        let seg_geom = *SEG_GEOM.lock().unwrap();
         view.stop();
 
         assert!(
@@ -793,12 +915,22 @@ mod tests {
         assert_eq!(commits.len(), 1, "expected 1 commit on release: {commits:?}");
 
         let (outer, inner) = geom.expect("switch layout recorded");
+        assert_eq!(outer.size.width.0, 40.0);
         assert_eq!(outer.size.height.0, 20.0);
-        assert_eq!(inner.size.height.0, 16.0);
-        assert_eq!(inner.origin.y.0, 2.0);
+        assert_eq!(inner.size.height.0, 12.0);
+        assert_eq!(inner.origin.y.0, 4.0);
         assert_eq!(
             outer.size.height.0 - (inner.origin.y.0 + inner.size.height.0),
+            4.0
+        );
+
+        let (seg_outer, seg_inner) = seg_geom.expect("segmented control layout recorded");
+        assert_eq!(seg_inner.origin.x.0, 2.0);
+        assert_eq!(seg_inner.origin.y.0, 2.0);
+        assert_eq!(
+            seg_outer.size.height.0 - (seg_inner.origin.y.0 + seg_inner.size.height.0),
             2.0
         );
+        assert_eq!(RADIUS_SUBCARD - seg_inner.origin.y.0, 4.0);
     }
 }
