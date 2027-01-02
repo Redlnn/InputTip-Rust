@@ -2,8 +2,6 @@ mod color_palette;
 mod font_picker;
 mod preview;
 
-#[cfg(test)]
-pub(crate) use color_palette::COLOR_SWATCHES;
 pub(crate) use color_palette::{ColorSlot, build_color_palette_card};
 use font_picker::build_font_picker_card;
 pub(crate) use preview::{

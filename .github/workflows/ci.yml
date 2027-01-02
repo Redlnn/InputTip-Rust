@@ -70,7 +70,7 @@ jobs:
         run: cargo test --locked --lib --bin ime-cue
 
       - name: Run settings UI unit tests
-        run: cargo test --locked --bin ime-cue-settings -- --test-threads=1
+        run: cargo test --locked --bin ime-cue-settings
 
       - name: Build release binaries
         run: cargo build --locked --release

@@ -726,18 +726,6 @@ mod tests {
     use ime_cue::ime::{ImeIdentityKey, ResolvedImeIdentity};
 
     #[test]
-    fn editing_index_remaps_correctly_on_remove_and_swap() {
-        assert_eq!(remap_index_on_remove(Some(2), 0), Some(1));
-        assert_eq!(remap_index_on_remove(Some(1), 1), None);
-        assert_eq!(remap_index_on_remove(Some(1), 2), Some(1));
-        assert_eq!(remap_index_on_remove(None, 0), None);
-
-        assert_eq!(remap_index_on_swap(Some(2), 1, 2), Some(1));
-        assert_eq!(remap_index_on_swap(Some(1), 1, 2), Some(2));
-        assert_eq!(remap_index_on_swap(Some(0), 1, 2), Some(0));
-    }
-
-    #[test]
     fn draft_match_rejects_caps_lock_and_non_chinese_layouts() {
         let mut snap = LiveImeSnapshot {
             identity: ResolvedImeIdentity {

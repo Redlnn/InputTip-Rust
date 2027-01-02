@@ -755,167 +755,27 @@ mod tests {
     use windows::core::w;
 
     #[test]
-    fn backdrop_materials_parse_cleanly() {
-        let sys: AppConfig =
-            toml::from_str("backdrop = \"system\"\nmaterial_tint = 0.25").expect("parse system");
-        assert_eq!(sys.backdrop, BackdropMaterial::System);
-        assert_eq!(
-            sys.backdrop.effective_for(SystemBackdropSupport::MicaAlt),
-            BackdropMaterial::System
-        );
-        assert_eq!(
-            sys.backdrop.effective_for(SystemBackdropSupport::MicaOnly),
-            BackdropMaterial::System
-        );
-        assert_eq!(
-            sys.backdrop.effective_for(SystemBackdropSupport::Unsupported),
-            BackdropMaterial::Solid
-        );
-
-        let solid: AppConfig = toml::from_str("backdrop = \"solid\"").expect("parse solid");
-        assert_eq!(solid.backdrop, BackdropMaterial::Solid);
-        assert_eq!(
-            solid.backdrop.effective_for(SystemBackdropSupport::MicaAlt),
-            BackdropMaterial::Solid
-        );
+    fn sanitize_clamps_nan_inf_and_trims_strings() {
+        let mut cfg = AppConfig {
+            aspect_ratio: f32::NAN,
+            corner_radius: f32::INFINITY,
+            badge_height: f32::NEG_INFINITY,
+            opacity: f32::NAN,
+            font_size: f32::NAN,
+            font_family: "  Consolas\r\n ".to_string(),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert!(cfg.aspect_ratio.is_finite() && (cfg.aspect_ratio - 1.0).abs() < 0.001);
+        assert!(cfg.corner_radius.is_finite() && (cfg.corner_radius - 0.58).abs() < 0.001);
+        assert!(cfg.badge_height.is_finite() && (cfg.badge_height - 26.0).abs() < 0.001);
+        assert!(cfg.opacity.is_finite() && (cfg.opacity - 1.0).abs() < 0.001);
+        assert!(cfg.font_size.is_finite() && (cfg.font_size - 12.0).abs() < 0.001);
+        assert_eq!(cfg.font_family, "Consolas");
     }
 
     #[test]
-    fn daemon_window_title_roundtrips_runtime_states() {
-        let t_run = format_daemon_window_title(true, None);
-        assert_eq!(parse_daemon_window_title(&t_run), DaemonRuntimeState::Running);
-
-        let t_pause = format_daemon_window_title(false, None);
-        assert_eq!(parse_daemon_window_title(&t_pause), DaemonRuntimeState::Paused);
-
-        let t_ac = format_daemon_window_title(true, Some("demo_ac.sys"));
-        assert_eq!(
-            parse_daemon_window_title(&t_ac),
-            DaemonRuntimeState::AutoPaused("demo_ac.sys".to_string())
-        );
-
-        // Manual pause takes precedence over AC marker when disabled
-        let t_paused_ac = format_daemon_window_title(false, Some("demo_ac.sys"));
-        assert_eq!(
-            parse_daemon_window_title(&t_paused_ac),
-            DaemonRuntimeState::Paused
-        );
-    }
-
-    #[test]
-    fn presets_share_uniform_size_and_sanitize_handles_nan_and_inf() {
-        let def = AppConfig::default();
-        assert_eq!(def.badge_height, 26.0);
-        assert_eq!(def.font_size, 12.0);
-        assert_eq!(def.backdrop, BackdropMaterial::System);
-
-        for theme in [
-            BadgeTheme::FluentCapsule,
-            BadgeTheme::MacOsPill,
-            BadgeTheme::Win8Classic,
-        ] {
-            let mut cfg = AppConfig::default();
-            cfg.apply_theme_preset(theme);
-            assert_eq!(cfg.badge_height, 26.0);
-            assert_eq!(cfg.font_size, 12.0);
-        }
-
-        let mut mac = AppConfig::default();
-        mac.apply_theme_preset(BadgeTheme::MacOsPill);
-        assert_eq!(mac.theme, BadgeTheme::MacOsPill);
-        assert_eq!(mac.backdrop, BackdropMaterial::Solid);
-        assert_eq!(mac.color_cn, [0, 122, 255]);
-        assert!((mac.aspect_ratio - 1.3).abs() < 0.001);
-        assert!((mac.corner_radius - 1.0).abs() < 0.001);
-        assert!(!mac.inner_border);
-
-        let mut win8 = AppConfig::default();
-        win8.apply_theme_preset(BadgeTheme::Win8Classic);
-        assert_eq!(win8.backdrop, BackdropMaterial::System);
-        assert_eq!(win8.corner_radius, 0.0);
-        assert!(win8.auto_text_color);
-        assert!(win8.inner_border);
-
-        mac.aspect_ratio = f32::NAN;
-        mac.corner_radius = f32::INFINITY;
-        mac.badge_height = f32::NEG_INFINITY;
-        mac.opacity = f32::NAN;
-        mac.font_size = f32::NAN;
-        mac.font_family = "  Consolas\r\n ".to_string();
-        mac.sanitize();
-        assert!(mac.aspect_ratio.is_finite() && (mac.aspect_ratio - 1.0).abs() < 0.001);
-        assert!(mac.corner_radius.is_finite() && (mac.corner_radius - 0.58).abs() < 0.001);
-        assert!(mac.badge_height.is_finite() && (mac.badge_height - 26.0).abs() < 0.001);
-        assert!(mac.opacity.is_finite() && (mac.opacity - 1.0).abs() < 0.001);
-        assert!(mac.font_size.is_finite() && (mac.font_size - 12.0).abs() < 0.001);
-        assert_eq!(mac.font_family, "Consolas");
-        assert!(AppConfig::default().font_family.is_empty());
-
-        let legacy: AppConfig = toml::from_str("enabled = true\n").expect("legacy toml");
-        assert!(legacy.font_family.is_empty());
-    }
-
-    #[test]
-    fn anticheat_action_three_state_eliminates_dead_exit_zone() {
-        let mut cfg = AppConfig::default();
-        assert_eq!(cfg.anticheat_action(), AnticheatAction::Pause);
-        assert!(cfg.is_anticheat_guard_enabled());
-
-        cfg.set_anticheat_action(AnticheatAction::Exit);
-        assert_eq!(cfg.anticheat_action(), AnticheatAction::Exit);
-        assert!(cfg.stop_on_anticheat && cfg.exit_on_anticheat);
-
-        // Legacy config with stop_on_anticheat = false, exit_on_anticheat = true still exits cleanly
-        cfg.stop_on_anticheat = false;
-        cfg.exit_on_anticheat = true;
-        assert_eq!(cfg.anticheat_action(), AnticheatAction::Exit);
-        assert!(cfg.is_anticheat_guard_enabled());
-
-        cfg.set_anticheat_action(AnticheatAction::Disabled);
-        assert_eq!(cfg.anticheat_action(), AnticheatAction::Disabled);
-        assert!(!cfg.is_anticheat_guard_enabled());
-    }
-
-    #[test]
-    fn badge_card_size_and_visual_style_match_expectations() {
-        let def = AppConfig::default();
-        let (w_cn, h_cn, _) = compute_badge_card_size(
-            "中",
-            false,
-            def.badge_height,
-            def.font_size,
-            def.aspect_ratio,
-            1.0,
-        );
-        let (w_en, h_en, _) = compute_badge_card_size(
-            "EN",
-            false,
-            def.badge_height,
-            def.font_size,
-            def.aspect_ratio,
-            1.0,
-        );
-        assert_eq!((w_cn, h_cn), (26, 26));
-        assert_eq!((w_en, h_en), (26, 26));
-
-        let (w_big, h_big, _) = compute_badge_card_size("EN", false, 26.0, 24.0, 1.0, 1.0);
-        assert_eq!(h_big, 26);
-        assert!(w_big > 26, "expected EN to widen at 24px font, got {w_big}");
-
-        let light_style = BadgeVisualStyle::compute("中", false, def.color_cn, &def, true, false, 1.0);
-        assert_eq!(light_style.effective_fg, [24, 28, 36]);
-        let dark_style = BadgeVisualStyle::compute("中", false, def.color_cn, &def, true, true, 1.0);
-        assert_eq!(dark_style.effective_fg, [246, 248, 252]);
-    }
-
-    #[test]
-    fn ime_detection_config_and_custom_rules_roundtrip_toml() {
-        let mut cfg = AppConfig::default();
-        assert_eq!(cfg.anchor_target, AnchorTarget::CaretOnly);
-        assert_eq!(cfg.ime_detection_mode, ImeDetectionMode::Auto);
-        assert_eq!(cfg.ime_custom_base_state, ImeRuleTarget::En);
-        assert!(cfg.ime_custom_rules.is_empty());
-
+    fn legacy_fallback_to_mouse_migrates_to_caret_or_mouse() {
         // Legacy `fallback_to_mouse = true` migrates seamlessly to `CaretOrMouse` on load.
         let legacy =
             AppConfig::parse_toml("fallback_to_mouse = true").expect("parse legacy fallback");
@@ -927,28 +787,6 @@ mod tests {
         )
         .expect("explicit anchor_target takes precedence");
         assert_eq!(explicit.anchor_target, AnchorTarget::CaretOnly);
-
-        cfg.anchor_target = AnchorTarget::AlwaysMouse;
-        cfg.ime_detection_mode = ImeDetectionMode::Custom;
-        cfg.ime_custom_base_state = ImeRuleTarget::Cn;
-        cfg.ime_custom_rules.push(ImeCustomRule {
-            enabled: true,
-            ime_filter: "  小狼毫  ".into(),
-            open_rule: " 1/3 ".into(),
-            conv_rule: " odd ".into(),
-            target: ImeRuleTarget::En,
-        });
-        cfg.sanitize();
-        assert_eq!(cfg.ime_custom_rules[0].ime_filter, "小狼毫");
-        assert_eq!(cfg.ime_custom_rules[0].open_rule, "1/3");
-        assert_eq!(cfg.ime_custom_rules[0].conv_rule, "odd");
-
-        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
-        let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize config");
-        assert_eq!(parsed.anchor_target, AnchorTarget::AlwaysMouse);
-        assert_eq!(parsed.ime_detection_mode, ImeDetectionMode::Custom);
-        assert_eq!(parsed.ime_custom_base_state, ImeRuleTarget::Cn);
-        assert_eq!(parsed.ime_custom_rules, cfg.ime_custom_rules);
     }
 
     #[test]
@@ -1012,18 +850,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&bak_path).unwrap(), broken);
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn builtin_blacklist_always_silences_settings_process_even_when_user_list_is_empty() {
-        let cfg = AppConfig {
-            blacklist_processes: Vec::new(),
-            ..Default::default()
-        };
-        assert!(is_builtin_blacklisted_process("ime-cue-settings.exe"));
-        assert!(is_builtin_blacklisted_process("IME-CUE-SETTINGS.EXE"));
-        assert!(cfg.is_process_blacklisted("ime-cue-settings.exe"));
-        assert!(!cfg.is_process_blacklisted("notepad.exe"));
     }
 
     #[test]

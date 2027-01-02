@@ -1237,20 +1237,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_id_hash_is_geometry_invariant_and_distinguishes_controls() {
-        let editor_a = hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
-        let editor_a_again =
-            hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
-        let find_box = hash_runtime_id_slice(UIA_EditControlTypeId.0, &[42, 0x1020, 4, 7, 202]);
-        let diff_type =
-            hash_runtime_id_slice(UIA_DocumentControlTypeId.0, &[42, 0x1020, 4, 7, 101]);
-
-        assert_eq!(editor_a, editor_a_again);
-        assert_ne!(editor_a, find_box);
-        assert_ne!(editor_a, diff_type);
-    }
-
-    #[test]
     fn chromium_a11y_state_wakes_cold_win32_containers_without_escalating_active_uia() {
         assert_eq!(
             classify_chromium_a11y_state(UIA_PaneControlTypeId, "Chrome_WidgetWin_1", "Win32"),

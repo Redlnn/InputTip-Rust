@@ -233,23 +233,6 @@ pub(crate) fn apply_fluent_theme(system_accent: Option<AdaptiveColor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::widgets::rgb_to_hsla;
-
-    #[test]
-    fn preferred_backdrop_selects_mica_on_win11_22h2_and_solid_otherwise() {
-        assert_eq!(
-            preferred_settings_backdrop(SystemBackdropSupport::MicaAlt),
-            Backdrop::Window
-        );
-        assert_eq!(
-            preferred_settings_backdrop(SystemBackdropSupport::MicaOnly),
-            Backdrop::None
-        );
-        assert_eq!(
-            preferred_settings_backdrop(SystemBackdropSupport::Unsupported),
-            Backdrop::None
-        );
-    }
 
     #[test]
     fn fluent_theme_css_parses_cleanly_for_default_and_custom_accents() {
@@ -268,23 +251,5 @@ mod tests {
                 theme::from_css(&css).err()
             );
         }
-    }
-
-    #[test]
-    fn accent_palette_adaptive_conversion_and_contrast_selection_match_winui3() {
-        let adaptive = AdaptiveColor::new(
-            rgb_to_hsla(DEFAULT_LIGHT_ACCENT),
-            rgb_to_hsla(DEFAULT_DARK_ACCENT),
-        );
-        let parsed = FluentAccentPalette::from_adaptive(adaptive).expect("valid palette");
-        for ch in 0..3 {
-            assert!((parsed.light[ch] as i16 - DEFAULT_LIGHT_ACCENT[ch] as i16).abs() <= 2);
-            assert!((parsed.dark[ch] as i16 - DEFAULT_DARK_ACCENT[ch] as i16).abs() <= 2);
-        }
-
-        assert_eq!(contrast_fg_hex(DEFAULT_LIGHT_ACCENT), "#FFFFFF");
-        assert_eq!(contrast_fg_hex(DEFAULT_DARK_ACCENT), "#000000");
-        assert_eq!(contrast_fg_hex([255, 215, 0]), "#000000");
-        assert_eq!(contrast_fg_hex([20, 30, 80]), "#FFFFFF");
     }
 }

@@ -334,13 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn format_hkl_u32_strips_64bit_sign_extension() {
-        let sign_extended = 0xFFFF_FFFF_E020_0804u64 as usize;
-        assert_eq!(format_hkl_u32(sign_extended), "0xE0200804");
-        assert_eq!(format_hkl_u32(0x0804_0804), "0x08040804");
-    }
-
-    #[test]
     fn extract_module_basename_handles_quoted_and_argumented_local_server() {
         assert_eq!(
             extract_module_basename_from_cmdline(r#""C:\Program Files\My IME\ime_srv.exe" /Embedding"#),

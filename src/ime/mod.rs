@@ -1219,16 +1219,12 @@ mod tests {
 
     #[test]
     fn tsf_com_and_registry_resolve_on_mta_and_sta_threads() {
-        for (label, mode) in [
-            ("MTA", COINIT_MULTITHREADED),
-            ("STA", COINIT_APARTMENTTHREADED),
-        ] {
+        for mode in [COINIT_MULTITHREADED, COINIT_APARTMENTTHREADED] {
             let handle = std::thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, mode);
                 {
                     let mut det = ImeDetector::new();
                     let cn = det.resolve_identity(HWND::default(), 0x08040804);
-                    eprintln!("[{label} zh-CN] resolved: {cn:?}");
                     assert_eq!(cn.lang_id, 0x0804);
                     assert!(!cn.display_name.is_empty());
                     assert!(
@@ -1236,7 +1232,6 @@ mod tests {
                     );
 
                     let en = det.resolve_identity(HWND::default(), 0x04090409);
-                    eprintln!("[{label} en-US] resolved: {en:?}");
                     assert_eq!(en.lang_id, 0x0409);
                     assert!(
                         !en.display_name.contains("触控") && !en.display_name.contains("Tablet")

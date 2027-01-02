@@ -87,12 +87,6 @@ impl CompiledAnticheatList {
     }
 }
 
-/// Convenience wrapper for unit tests (daemon hot path uses `CompiledAnticheatList`).
-#[cfg(test)]
-fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
-    CompiledAnticheatList::from_list(anticheat_list).detect_running()
-}
-
 /// Lowercases an ASCII UTF-16 filename into a stack buffer with zero heap allocations.
 /// Returns `None` if the filename contains non-ASCII units or exceeds the stack buffer.
 #[inline]
@@ -477,13 +471,15 @@ mod tests {
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
             .expect("current test exe filename");
-        let hit = detect_running_anticheat(&[
+        let hit = CompiledAnticheatList::from_list(&[
             "__nonexistent_ac_12345__.exe".to_string(),
             self_exe.clone(),
-        ]);
+        ])
+        .detect_running();
         assert_eq!(hit.as_deref(), Some(self_exe.as_str()));
 
-        let miss = detect_running_anticheat(&["__nonexistent_ac_12345__.exe".to_string()]);
+        let miss = CompiledAnticheatList::from_list(&["__nonexistent_ac_12345__.exe".to_string()])
+            .detect_running();
         assert!(miss.is_none());
     }
 
@@ -520,7 +516,8 @@ mod tests {
             Some("sampledrv.sys")
         );
 
-        let hit = detect_running_anticheat(&["__nonexistent_driver_9981__.sys".to_string()]);
+        let hit = CompiledAnticheatList::from_list(&["__nonexistent_driver_9981__.sys".to_string()])
+            .detect_running();
         assert!(hit.is_none());
     }
 

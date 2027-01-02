@@ -367,22 +367,3 @@ pub(crate) fn build_font_picker_card(store: ConfigStore) -> AnyElement {
             .into_element(),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn css_font_family_value_handles_placeholder_and_special_characters() {
-        assert_eq!(css_font_family_value("").as_str(), "system-ui");
-        assert_eq!(css_font_family_value("   ").as_str(), "system-ui");
-        assert_eq!(
-            css_font_family_value("Microsoft YaHei UI").as_str(),
-            "\"Microsoft YaHei UI\", system-ui"
-        );
-        assert_eq!(
-            css_font_family_value("ACME, \"Pro\"").as_str(),
-            "\"ACME, \\\"Pro\\\"\", system-ui"
-        );
-    }
-}

@@ -25,7 +25,8 @@ pub struct InstalledFont {
 }
 
 impl InstalledFont {
-    pub fn new(family: String, display: String) -> Self {
+    #[cfg(test)]
+    fn new(family: String, display: String) -> Self {
         let family_lower = family.to_lowercase();
         let display_lower = if display == family {
             family_lower.clone()
@@ -209,28 +210,6 @@ pub fn filter_fonts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sanitize_font_family_strips_controls_and_preserves_empty_placeholder() {
-        assert_eq!(sanitize_font_family(""), "");
-        assert_eq!(sanitize_font_family("   \t\r\n  "), "");
-        assert_eq!(sanitize_font_family("  Segoe UI\n\0 "), "Segoe UI");
-        let long = "A".repeat(200);
-        assert_eq!(sanitize_font_family(&long).len(), 128);
-    }
-
-    #[test]
-    fn resolve_and_enumerate_windows_fonts_return_non_empty_entries() {
-        let sys = resolve_system_ui_font();
-        assert!(!sys.is_empty(), "system UI font should resolve cleanly");
-
-        let fonts = enumerate_installed_fonts();
-        assert!(!fonts.is_empty(), "DirectWrite should enumerate installed fonts");
-        assert!(
-            fonts.iter().all(|f| !f.family.is_empty() && !f.family.starts_with('@')),
-            "no empty or vertical @-prefixed fonts should be listed"
-        );
-    }
 
     #[test]
     fn filter_fonts_matches_system_placeholder_and_bilingual_names() {

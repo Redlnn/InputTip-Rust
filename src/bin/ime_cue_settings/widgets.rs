@@ -806,7 +806,7 @@ pub(crate) fn native_switch(
         .into_element()
 }
 
-pub(crate) fn native_slider(
+fn native_slider(
     min: f64,
     max: f64,
     step: f64,

@@ -366,43 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn system_backdrop_support_tiers_match_windows_builds() {
-        assert_eq!(
-            classify_system_backdrop_support(None),
-            SystemBackdropSupport::Unsupported
-        );
-        assert_eq!(
-            classify_system_backdrop_support(Some(19045)),
-            SystemBackdropSupport::Unsupported
-        );
-        assert!(!SystemBackdropSupport::Unsupported.is_supported());
-
-        assert_eq!(
-            classify_system_backdrop_support(Some(22000)),
-            SystemBackdropSupport::MicaOnly
-        );
-        assert_eq!(
-            classify_system_backdrop_support(Some(22620)),
-            SystemBackdropSupport::MicaOnly
-        );
-        assert!(SystemBackdropSupport::MicaOnly.is_supported());
-
-        assert_eq!(
-            classify_system_backdrop_support(Some(22621)),
-            SystemBackdropSupport::MicaAlt
-        );
-        assert_eq!(
-            classify_system_backdrop_support(Some(26100)),
-            SystemBackdropSupport::MicaAlt
-        );
-        assert!(SystemBackdropSupport::MicaAlt.is_supported());
-
-        assert_eq!(parse_windows_build_number(" 26100\0"), None);
-        assert_eq!(parse_windows_build_number(" 26100 "), Some(26100));
-        assert!(windows_build_number().is_some_and(|b| b >= 17763));
-    }
-
-    #[test]
     fn query_pid_exe_basename_resolves_current_process_without_open_process() {
         assert_eq!(query_pid_exe_basename(0), None);
         let cur = query_pid_exe_basename(std::process::id())

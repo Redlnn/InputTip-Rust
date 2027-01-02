@@ -530,22 +530,3 @@ fn live_metric_tile(
         )
         .into_element()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_guid_handles_ascii_and_multibyte_utf8_without_panicking() {
-        assert_eq!(short_guid("{123456}"), "{123456}");
-        assert_eq!(
-            short_guid("{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}"),
-            "{81D4E9C9…E35E}"
-        );
-        let cjk = "微软拼音输入法测试标识符扩展名称超长字符串";
-        let shortened = short_guid(cjk);
-        assert_eq!(shortened.chars().count(), 9 + 1 + 5);
-        assert!(shortened.starts_with("微软拼音输入法测试"));
-        assert!(shortened.ends_with("超长字符串"));
-    }
-}

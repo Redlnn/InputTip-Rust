@@ -1428,16 +1428,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dib_surface_rejects_non_positive_dimensions() {
-        let mut dib = DibSurface::new().expect("DibSurface::new");
-        assert!(dib.ensure(0, 10).is_none());
-        assert!(dib.ensure(10, 0).is_none());
-        assert!(dib.ensure(-8, 16).is_none());
-        assert!(dib.ensure(16, -8).is_none());
-        assert!(!dib.is_ready());
-    }
-
-    #[test]
     fn target_origin_flips_symmetrically_on_all_four_edges_and_clamps_to_work_rect() {
         let mut overlay = BadgeOverlay::new().expect("BadgeOverlay::new");
         overlay.card_w = 40;

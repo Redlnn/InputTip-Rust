@@ -57,7 +57,7 @@ impl ColorSlot {
     }
 }
 
-pub(crate) const COLOR_SWATCHES: [[u8; 3]; 12] = [
+const COLOR_SWATCHES: [[u8; 3]; 12] = [
     [0, 122, 255],
     [0, 120, 212],
     [58, 58, 60],
