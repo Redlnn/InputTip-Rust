@@ -1,4 +1,5 @@
 use super::ColorSlot;
+use super::font_picker::css_font_family_value;
 use crate::widgets::{
     CAPS_ARROW_SVG, FLUENT_INPUT_BASE, RADIUS_SUBCARD, cls, fluent_card, fluent_section, rgb_col,
     rgba_col,
@@ -189,6 +190,7 @@ struct BadgePreviewMetrics {
     card_w: f32,
     card_h: f32,
     radius: f32,
+    font_family: SharedString,
     font_sz: f32,
     bg_color: AdaptiveColor,
     fg_color: AdaptiveColor,
@@ -226,6 +228,7 @@ pub(crate) fn build_live_badge_preview(
                 card_w: style.card_w as f32,
                 card_h: style.card_h as f32,
                 radius: style.outer_radius,
+                font_family: css_font_family_value(&cfg.font_family),
                 font_sz: style.font_size,
                 bg_color: rgba_col(style.preview_bg_rgb, style.preview_bg_alpha),
                 fg_color: rgb_col(style.effective_fg),
@@ -275,6 +278,7 @@ pub(crate) fn build_live_badge_preview(
                     .into_element()
             } else {
                 text(move || badge_metrics.with(|m| m.glyph))
+                    .font_family(move || badge_metrics.with(|m| m.font_family.clone()))
                     .text_size(move || px(badge_metrics.with(|m| m.font_sz)))
                     .text_color(move || badge_metrics.with(|m| m.fg_color))
                     .font_weight(FontWeight::SEMIBOLD)

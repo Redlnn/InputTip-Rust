@@ -1,9 +1,11 @@
 mod color_palette;
+mod font_picker;
 mod preview;
 
 #[cfg(test)]
 pub(crate) use color_palette::COLOR_SWATCHES;
 pub(crate) use color_palette::{ColorSlot, build_color_palette_card};
+use font_picker::build_font_picker_card;
 pub(crate) use preview::{
     build_live_badge_preview, build_live_preview_card, preview_state_title,
 };
@@ -318,22 +320,11 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
     .into_element();
 
     fluent_section(
-        "尺寸与边框",
+        "字体与尺寸",
         None,
         None,
         fluent_stack(vec![
-            slider_setting_card(
-                "外框高度",
-                None,
-                move || format_px(cfg_sig.with(|c| c.badge_height)),
-                move || cfg_sig.with(|c| c.badge_height) as f64,
-                18.0,
-                56.0,
-                1.0,
-                move |v| store.preview(|c| c.badge_height = v as f32),
-                move |v| store.commit(|c| c.badge_height = v as f32),
-                None,
-            ),
+            build_font_picker_card(store),
             slider_setting_card(
                 "文字大小",
                 None,
@@ -344,6 +335,18 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
                 0.5,
                 move |v| store.preview(|c| c.font_size = v as f32),
                 move |v| store.commit(|c| c.font_size = v as f32),
+                None,
+            ),
+            slider_setting_card(
+                "外框高度",
+                None,
+                move || format_px(cfg_sig.with(|c| c.badge_height)),
+                move || cfg_sig.with(|c| c.badge_height) as f64,
+                18.0,
+                56.0,
+                1.0,
+                move |v| store.preview(|c| c.badge_height = v as f32),
+                move |v| store.commit(|c| c.badge_height = v as f32),
                 None,
             ),
             slider_setting_card(
