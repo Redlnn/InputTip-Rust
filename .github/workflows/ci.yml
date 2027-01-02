@@ -28,18 +28,20 @@ jobs:
   check-and-build:
     name: Build, Test & Clippy (Windows x64)
     runs-on: windows-latest
-    permissions:
-      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $tagVer = $env:TAG_NAME.TrimStart('v')
           $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $pkgVer = $Matches[1]
@@ -64,11 +66,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run library unit tests
-        run: cargo test --locked --lib
-
-      - name: Run daemon unit tests
-        run: cargo test --locked --bin ime-cue
+      - name: Run library & daemon unit tests
+        run: cargo test --locked --lib --bin ime-cue
 
       - name: Run settings UI unit tests
         run: cargo test --locked --bin ime-cue-settings -- --test-threads=1
@@ -91,98 +90,36 @@ jobs:
             if ($deps -match '(?i)vcruntime140|msvcp140') {
               throw "$exe unexpectedly links dynamic MSVC runtime"
             }
+            if ($exe -eq "target/release/ime-cue.exe" -and $deps -match '(?i)d2d1\.dll|d3d11\.dll|dxgi\.dll') {
+              throw "ime-cue.exe unexpectedly imports GPU DLLs"
+            }
             $hdrs = (& $dumpbin /NOLOGO /HEADERS $exe | Out-String)
             if ($hdrs -notmatch '\.rsrc') {
               throw "$exe is missing embedded .rsrc resource section"
             }
           }
 
-          $daemonDeps = (& $dumpbin /NOLOGO /DEPENDENTS target/release/ime-cue.exe | Out-String)
-          if ($daemonDeps -match '(?i)d2d1\.dll|d3d11\.dll|dxgi\.dll') {
-            throw "ime-cue.exe unexpectedly imports GPU DLLs"
-          }
-
-      - name: Package portable zip
+      - name: Package portable ZIP and Inno Setup installer
         shell: pwsh
         run: |
-          if (Test-Path dist/ImeCue) { Remove-Item -Recurse -Force dist/ImeCue }
-          New-Item -ItemType Directory -Force -Path dist/ImeCue | Out-Null
-          Copy-Item target/release/ime-cue.exe dist/ImeCue/
-          Copy-Item target/release/ime-cue-settings.exe dist/ImeCue/
-          Copy-Item README.md dist/ImeCue/
-          Copy-Item LICENSE dist/ImeCue/
-          # Explicit portable marker so config.toml stays beside the binaries regardless of extract path
-          Set-Content -Path dist/ImeCue/.portable -Value "ImeCue portable mode marker" -Encoding UTF8
-          # Keep top-level ImeCue/ directory inside the archive
-          Compress-Archive -Path dist/ImeCue -DestinationPath dist/ImeCue-portable-windows-x64.zip -Force
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path dist/ImeCue-portable-windows-x64.zip).Path)
-          try {
-            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
-            Write-Host "=== Portable ZIP entries ==="
-            $entries | ForEach-Object { Write-Host "  $_" }
-            foreach ($expected in @("ImeCue/ime-cue.exe", "ImeCue/ime-cue-settings.exe", "ImeCue/.portable")) {
-              if ($entries -notcontains $expected) {
-                throw "Portable ZIP missing expected entry: $expected"
-              }
-            }
-          } finally {
-            $zip.Dispose()
-          }
-
-      - name: Build Inno Setup installer
-        shell: pwsh
-        run: |
-          $cargoToml = Get-Content Cargo.toml -Raw
-          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $pkgVer = $Matches[1]
-          } else {
-            throw "Unable to parse version from Cargo.toml"
-          }
-
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-          if (-not $iscc) {
+          $hasIscc = [bool](Get-Command iscc -ErrorAction SilentlyContinue)
+          if (-not $hasIscc) {
             foreach ($candidate in @(
               "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
               "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
               "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
             )) {
-              if (Test-Path $candidate) { $iscc = $candidate; break }
+              if (Test-Path -Path $candidate -PathType Leaf) { $hasIscc = $true; break }
             }
           }
-          if (-not $iscc) {
+          if (-not $hasIscc) {
             choco install innosetup -y --no-progress
-            foreach ($candidate in @(
-              "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
-              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
-            )) {
-              if (Test-Path $candidate) { $iscc = $candidate; break }
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup via Chocolatey (exit code $LASTEXITCODE)"
             }
           }
-          if (-not (Test-Path $iscc)) {
-            throw "Inno Setup compiler (ISCC.exe) not found"
-          }
-
-          $icoArgs = @()
-          $builtIco = Get-ChildItem -Path target/release/build -Filter app.ico -Recurse -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if ($builtIco) {
-            Copy-Item $builtIco.FullName dist/app.ico -Force
-            $icoArgs = @("/DAppIcon=$((Resolve-Path dist/app.ico).Path)")
-          }
-
-          & $iscc "/DAppVersion=$pkgVer" @icoArgs "installer/ImeCue.iss"
-          if ($LASTEXITCODE -ne 0) {
-            throw "ISCC failed with exit code $LASTEXITCODE"
-          }
-          if (-not (Test-Path dist/ImeCue-Setup-windows-x64.exe)) {
-            throw "Expected installer output dist/ImeCue-Setup-windows-x64.exe was not created"
-          }
+          .\installer\build.ps1 -SkipBuild
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -220,7 +157,7 @@ jobs:
           CF_DEPLOY_HOOK: ${{ secrets.CF_DEPLOY_HOOK }}
         run: |
           if [ -n "$CF_DEPLOY_HOOK" ]; then
-            curl --fail --silent --show-error -X POST "$CF_DEPLOY_HOOK"
+            curl --fail --silent --show-error --max-time 30 -X POST "$CF_DEPLOY_HOOK"
             echo "Triggered Cloudflare Pages deploy hook."
           else
             echo "CF_DEPLOY_HOOK secret not configured; skipping Cloudflare Pages deploy."

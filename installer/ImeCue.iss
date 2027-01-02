@@ -1,8 +1,8 @@
 ﻿; ImeCue Inno Setup 6/7 Installer Script
-; Build locally (from repo root):
-;   iscc installer\ImeCue.iss
-; Build in CI with dynamic version & generated icon:
-;   iscc /DAppVersion=0.1.0 /DAppIcon=dist\app.ico installer\ImeCue.iss
+; Build locally or in CI (from repo root):
+;   .\installer\build.ps1
+; Or invoke ISCC directly:
+;   iscc /DAppVersion=0.1.0 installer\ImeCue.iss
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -16,18 +16,19 @@
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
+#ifndef AppIcon
+  #define AppIcon "..\assets\app.ico"
+#endif
 
 [Setup]
 AppId={{7E8C3B91-4A6D-4F2E-9C1A-5B8D2E3F4A10}}
 AppName=ImeCue
 AppVersion={#AppVersion}
-AppVerName=ImeCue {#AppVersion}
 AppPublisher=Redlnn
 AppPublisherURL=https://github.com/Redlnn/ImeCue
 AppSupportURL=https://github.com/Redlnn/ImeCue/issues
 AppUpdatesURL=https://github.com/Redlnn/ImeCue/releases
 DefaultDirName={autopf}\ImeCue
-DefaultGroupName=ImeCue
 DisableProgramGroupPage=yes
 LicenseFile={#RepoRoot}\LICENSE
 PrivilegesRequired=lowest
@@ -37,12 +38,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 OutputDir={#OutputDir}
 OutputBaseFilename=ImeCue-Setup-windows-x64
-#ifdef AppIcon
 SetupIconFile={#AppIcon}
-#endif
 UninstallDisplayIcon={app}\ime-cue.exe
-UninstallDisplayName=ImeCue
-Compression=lzma2/ultra64
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=no
@@ -90,16 +88,15 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   TempExe: String;
-  InstalledExe: String;
 begin
   Result := '';
+  // Only execute the freshly extracted trusted temp binary (never execute an untrusted
+  // pre-existing `{app}\ime-cue.exe` during an elevated install; CloseApplications=yes handles fallback).
   try
     ExtractTemporaryFile('ime-cue.exe');
     TempExe := ExpandConstant('{tmp}\ime-cue.exe');
     StopRunningImeCueSetup(TempExe);
   except
-    InstalledExe := ExpandConstant('{app}\ime-cue.exe');
-    StopRunningImeCueSetup(InstalledExe);
   end;
 end;
 

@@ -3,134 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn render_ico_dib(size: u32) -> Vec<u8> {
-    // 32-bit BGRA bottom-up BMP + accurate 1bpp AND mask (Fluent/Win8 rounded tile with caret + badge glyph)
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
-    let and_row_bytes = size.div_ceil(32) * 4;
-    let mut and_mask = vec![0u8; (and_row_bytes * size) as usize];
-    let s = size as f32;
-    let radius = s * 0.22;
-    let pad = s * 0.06;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            // BMP in ICO is bottom-up
-            let fy = (size - 1 - y) as f32 + 0.5;
-
-            // Signed distance to rounded box
-            let half = s * 0.5 - pad - radius;
-            let dx = (fx - s * 0.5).abs() - half;
-            let dy = (fy - s * 0.5).abs() - half;
-            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
-                + dx.min(0.0).max(dy.min(0.0))
-                - radius;
-            let bg_alpha = (0.5 - dist).clamp(0.0, 1.0);
-
-            if bg_alpha > 0.0 {
-                // Subtle gradient: Win8 / Fluent cyan-blue (#0078D4 -> #005A9E)
-                let t = (fy / s).clamp(0.0, 1.0);
-                let mut r = 0.0 * (1.0 - t) + 16.0 * t;
-                let mut g = 132.0 * (1.0 - t) + 98.0 * t;
-                let mut b = 224.0 * (1.0 - t) + 186.0 * t;
-
-                // Crisp white I-beam caret + indicator dot inside tile
-                let caret_x = s * 0.36;
-                let stem_w = (s * 0.055).max(0.8);
-                let serif_w = s * 0.14;
-                let top_y = s * 0.24;
-                let bot_y = s * 0.76;
-
-                let in_stem = (fx - caret_x).abs() <= stem_w && fy >= top_y && fy <= bot_y;
-                let in_top_serif =
-                    (fx - caret_x).abs() <= serif_w && (fy - top_y).abs() <= stem_w * 0.85;
-                let in_bot_serif =
-                    (fx - caret_x).abs() <= serif_w && (fy - bot_y).abs() <= stem_w * 0.85;
-
-                // Small floating square badge next to caret (symbolizing Win8 floating IME badge)
-                let badge_cx = s * 0.66;
-                let badge_cy = s * 0.44;
-                let badge_half = s * 0.14;
-                let bdx = (fx - badge_cx).abs() - (badge_half - s * 0.04);
-                let bdy = (fy - badge_cy).abs() - (badge_half - s * 0.04);
-                let bdist = (bdx.max(0.0).powi(2) + bdy.max(0.0).powi(2)).sqrt()
-                    + bdx.min(0.0).max(bdy.min(0.0))
-                    - s * 0.04;
-                let fg_alpha = if in_stem || in_top_serif || in_bot_serif {
-                    1.0f32
-                } else {
-                    (0.5 - bdist).clamp(0.0, 1.0)
-                };
-
-                if fg_alpha > 0.0 {
-                    r = r * (1.0 - fg_alpha) + 255.0 * fg_alpha;
-                    g = g * (1.0 - fg_alpha) + 255.0 * fg_alpha;
-                    b = b * (1.0 - fg_alpha) + 255.0 * fg_alpha;
-                }
-
-                let idx = ((y * size + x) * 4) as usize;
-                let a = (bg_alpha * 255.0).round() as u8;
-                pixels[idx] = b.round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 2] = r.round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 3] = a;
-            } else {
-                // Transparent pixel -> set 1bpp AND mask bit (MSB-first per byte) for legacy renderers
-                let mask_idx = (y * and_row_bytes + (x / 8)) as usize;
-                and_mask[mask_idx] |= 0x80 >> (x & 7);
-            }
-        }
-    }
-
-    let mut dib = Vec::with_capacity(40 + pixels.len() + and_mask.len());
-    // BITMAPINFOHEADER
-    dib.extend_from_slice(&40u32.to_le_bytes());
-    dib.extend_from_slice(&(size as i32).to_le_bytes());
-    dib.extend_from_slice(&((size * 2) as i32).to_le_bytes());
-    dib.extend_from_slice(&1u16.to_le_bytes());
-    dib.extend_from_slice(&32u16.to_le_bytes());
-    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    dib.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
-    dib.extend_from_slice(&0i32.to_le_bytes());
-    dib.extend_from_slice(&0i32.to_le_bytes());
-    dib.extend_from_slice(&0u32.to_le_bytes());
-    dib.extend_from_slice(&0u32.to_le_bytes());
-    dib.extend_from_slice(&pixels);
-    dib.extend_from_slice(&and_mask);
-    dib
-}
-
-fn generate_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
-    let dibs: Vec<(u32, Vec<u8>)> = sizes.iter().map(|&sz| (sz, render_ico_dib(sz))).collect();
-    let header_len = 6 + 16 * dibs.len();
-    let total_payload: usize = dibs.iter().map(|(_, d)| d.len()).sum();
-
-    let mut ico = Vec::with_capacity(header_len + total_payload);
-    // ICONDIR
-    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
-    ico.extend_from_slice(&(dibs.len() as u16).to_le_bytes());
-
-    let mut offset = header_len as u32;
-    for (size, dib) in &dibs {
-        let dim = if *size >= 256 { 0 } else { *size as u8 };
-        ico.push(dim);
-        ico.push(dim);
-        ico.push(0); // palette
-        ico.push(0); // reserved
-        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
-        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&offset.to_le_bytes());
-        offset += dib.len() as u32;
-    }
-
-    for (_, dib) in dibs {
-        ico.extend_from_slice(&dib);
-    }
-    ico
-}
-
 struct BinResourceMeta<'a> {
     bin_name: &'a str,
     assembly_name: &'a str,
@@ -141,6 +13,14 @@ struct BinResourceMeta<'a> {
     uiaccess_eligible: bool,
 }
 
+fn replace_once_checked(input: &str, needle: &str, replacement: &str, field: &str) -> String {
+    assert!(
+        input.contains(needle),
+        "assets/app.manifest is missing expected {field} placeholder `{needle}`"
+    );
+    input.replacen(needle, replacement, 1)
+}
+
 fn patch_manifest(
     base_manifest: &str,
     assembly_name: &str,
@@ -148,24 +28,36 @@ fn patch_manifest(
     description: &str,
     enable_uiaccess: bool,
 ) -> String {
-    let mut patched = base_manifest
-        .replace(
-            "name=\"ImeCue.Indicator\"",
-            &format!("name=\"{assembly_name}\""),
-        )
-        .replace("version=\"0.1.0.0\"", &format!("version=\"{file_ver_str}\""))
-        .replace(
-            "<description>ImeCue 输入法状态提示</description>",
-            &format!("<description>{description}</description>"),
-        );
+    let mut patched = replace_once_checked(
+        base_manifest,
+        "name=\"ImeCue.Indicator\"",
+        &format!("name=\"{assembly_name}\""),
+        "assemblyIdentity name",
+    );
+    patched = replace_once_checked(
+        &patched,
+        "version=\"0.1.0.0\"",
+        &format!("version=\"{file_ver_str}\""),
+        "assemblyIdentity version",
+    );
+    patched = replace_once_checked(
+        &patched,
+        "<description>ImeCue 输入法状态提示</description>",
+        &format!("<description>{description}</description>"),
+        "description",
+    );
 
     if enable_uiaccess {
-        let next = patched.replace("uiAccess=\"false\"", "uiAccess=\"true\"");
-        assert!(
-            next != patched && next.contains("uiAccess=\"true\"") && !next.contains("uiAccess=\"false\""),
-            "IMECUE_UIACCESS=1 requested, but failed to patch uiAccess=\"false\" in assets/app.manifest"
+        patched = replace_once_checked(
+            &patched,
+            "uiAccess=\"false\"",
+            "uiAccess=\"true\"",
+            "uiAccess",
         );
-        patched = next;
+        assert!(
+            patched.contains("uiAccess=\"true\"") && !patched.contains("uiAccess=\"false\""),
+            "IMECUE_UIACCESS=1 requested, but uiAccess=\"false\" remains in manifest"
+        );
     }
     patched
 }
@@ -250,8 +142,22 @@ fn find_windows_kits_rc() -> Option<PathBuf> {
             }
         }
     }
-    // Prefer newest SDK version directory lexicographically (e.g. 10.0.26100.0)
-    candidates.sort();
+    // Prefer newest SDK version directory numerically (e.g. 10.0.26100.0 > 10.0.22621.0)
+    candidates.sort_by_key(|p| {
+        let ver = p
+            .parent()
+            .and_then(|a| a.parent())
+            .and_then(|v| v.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut parts = ver.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    });
     candidates.pop()
 }
 
@@ -323,9 +229,9 @@ fn compile_rc(out_dir: &Path, rc_filename: &str, obj_filename: &str, target_env:
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=IMECUE_UIACCESS");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -337,8 +243,8 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
     let ico_filename = "app.ico";
-    let ico_path = out_dir.join(ico_filename);
-    fs::write(&ico_path, generate_multi_size_ico(&[16, 24, 32, 48, 64])).expect("write app.ico");
+    let src_ico = manifest_dir.join("assets").join(ico_filename);
+    fs::copy(&src_ico, out_dir.join(ico_filename)).expect("copy assets/app.ico to OUT_DIR");
 
     let base_manifest_path = manifest_dir.join("assets").join("app.manifest");
     let base_manifest = fs::read_to_string(&base_manifest_path).expect("read assets/app.manifest");
@@ -346,21 +252,20 @@ fn main() {
     let strict_resources = env::var("PROFILE").as_deref() == Ok("release") || enable_uiaccess;
 
     let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .expect("CARGO_PKG_VERSION_MAJOR")
+        .parse()
+        .expect("parse CARGO_PKG_VERSION_MAJOR");
     let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+        .expect("CARGO_PKG_VERSION_MINOR")
+        .parse()
+        .expect("parse CARGO_PKG_VERSION_MINOR");
     let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .expect("CARGO_PKG_VERSION_PATCH")
+        .parse()
+        .expect("parse CARGO_PKG_VERSION_PATCH");
     let ver_commas = format!("{major},{minor},{patch},0");
     let file_ver_str = format!("{major}.{minor}.{patch}.0");
-    let product_ver_str =
-        env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| format!("{major}.{minor}.{patch}"));
+    let product_ver_str = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
 
     let mut bins = vec![BinResourceMeta {
         bin_name: "ime-cue",

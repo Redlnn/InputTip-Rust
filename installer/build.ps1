@@ -99,7 +99,7 @@ try {
         Write-Host "[3/3] 使用 Inno Setup 编译安装包..." -ForegroundColor Yellow
         $iscc = $null
         if ($IsccPath) {
-            if (-not (Test-Path $IsccPath)) {
+            if (-not (Test-Path -Path $IsccPath -PathType Leaf)) {
                 throw "指定的 ISCC.exe 不存在：$IsccPath"
             }
             $iscc = $IsccPath
@@ -113,7 +113,7 @@ try {
                 "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
             )
             foreach ($c in $candidates) {
-                if (Test-Path $c) {
+                if (Test-Path -Path $c -PathType Leaf) {
                     $iscc = $c
                     break
                 }
@@ -129,20 +129,14 @@ try {
             throw "未找到 Inno Setup 7/6 (ISCC.exe)。请确认已安装到默认目录，或通过 -IsccPath 指定路径。"
         }
 
-        $icoArgs = @()
-        $builtIco = Get-ChildItem -Path (Join-Path $repoRoot "target\release\build") -Filter app.ico -Recurse -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-        if ($builtIco) {
-            $icoCopy = Join-Path $distDir "app.ico"
-            Copy-Item $builtIco.FullName $icoCopy -Force
-            $icoArgs = @("/DAppIcon=$icoCopy")
-        }
-
         $issPath = Join-Path $repoRoot "installer\ImeCue.iss"
-        & $iscc "/DAppVersion=$pkgVer" @icoArgs $issPath
+        & $iscc "/DAppVersion=$pkgVer" $issPath
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC 编译失败 (exit code $LASTEXITCODE)"
+        }
+        $installerOut = Join-Path $distDir "ImeCue-Setup-windows-x64.exe"
+        if (-not (Test-Path -Path $installerOut -PathType Leaf)) {
+            throw "未生成预期安装包：$installerOut"
         }
     } else {
         Write-Host "[3/3] 跳过 Inno Setup 安装包编译" -ForegroundColor DarkGray
