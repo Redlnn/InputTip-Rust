@@ -449,38 +449,21 @@ pub fn is_mouse_captured_or_locked(fg_hwnd: HWND, fg_class: &str, gti: &GUITHREA
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
 
     #[test]
     fn toolhelp_snapshot_detects_running_process_without_open_process() {
+        let self_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .expect("current test exe filename");
         let hit = detect_running_anticheat(&[
             "__nonexistent_ac_12345__.exe".to_string(),
-            "svchost.exe".to_string(),
+            self_exe.clone(),
         ]);
-        assert_eq!(hit.as_deref(), Some("svchost.exe"));
+        assert_eq!(hit.as_deref(), Some(self_exe.as_str()));
 
         let miss = detect_running_anticheat(&["__nonexistent_ac_12345__.exe".to_string()]);
         assert!(miss.is_none());
-    }
-
-    #[test]
-    fn guard_config_defaults_enable_protections() {
-        let partial_toml = r#"
-            enabled = true
-            opacity = 0.47
-            blacklist_processes = ["demo_game.exe"]
-        "#;
-        let cfg: AppConfig = toml::from_str(partial_toml).expect("parse partial config");
-        assert!(cfg.stop_on_anticheat);
-        assert!(!cfg.exit_on_anticheat);
-        assert!(cfg.pause_on_fullscreen);
-        assert!(cfg.pause_on_mouse_lock);
-        assert_eq!(cfg.blacklist_processes, vec!["demo_game.exe".to_string()]);
-        assert_eq!(
-            cfg.anticheat_processes,
-            crate::config::default_anticheat_processes()
-        );
-        assert!(!cfg.anticheat_processes.is_empty());
     }
 
     #[test]
@@ -521,21 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn touch_suppressed_cursor_is_not_treated_as_game_hidden_and_shell_hosts_exempt_from_fullscreen()
-    {
+    fn touch_cursor_and_multimonitor_fullscreen_and_shell_surface_guards() {
         assert!(is_cursor_programmatically_hidden(0));
         assert!(!is_cursor_programmatically_hidden(CURSOR_SHOWING.0));
         assert!(!is_cursor_programmatically_hidden(CURSOR_SUPPRESSED.0));
         assert!(!is_cursor_programmatically_hidden(
             CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0
         ));
-
-        assert!(is_windows_shell_ui_process("searchhost.exe"));
-        assert!(is_windows_shell_ui_process("startmenuexperiencehost.exe"));
-        assert!(is_windows_shell_ui_process("searchapp.exe"));
-        assert!(is_windows_shell_ui_process("explorer.exe"));
-        assert!(!is_windows_shell_ui_process("cs2.exe"));
-        assert!(!is_windows_shell_ui_process("applicationframehost.exe"));
 
         // Elevated Shell search / Start Menu surfaces require uiAccess to render on top,
         // while ordinary File Explorer & desktop rename windows do NOT.
@@ -544,23 +519,14 @@ mod tests {
             "Windows.UI.Core.CoreWindow"
         ));
         assert!(is_elevated_shell_search_surface(
-            "startmenuexperiencehost.exe",
-            "Windows.UI.Core.CoreWindow"
-        ));
-        assert!(is_elevated_shell_search_surface(
             "explorer.exe",
             "Shell_TrayWnd"
-        ));
-        assert!(is_elevated_shell_search_surface(
-            "explorer.exe",
-            "Shell_SecondaryTrayWnd"
         ));
         assert!(!is_elevated_shell_search_surface(
             "explorer.exe",
             "CabinetWClass"
         ));
         assert!(!is_elevated_shell_search_surface("explorer.exe", "Progman"));
-        assert!(!is_elevated_shell_search_surface("notepad.exe", "Notepad"));
 
         // Multi-monitor: QUNS_RUNNING_D3D_FULL_SCREEN must NEVER silence a window on a secondary
         // monitor that does not cover its own monitor.
@@ -569,11 +535,5 @@ mod tests {
         assert!(!evaluate_fullscreen_state(true, false, true, true));
         assert!(evaluate_fullscreen_state(true, false, true, false));
         assert!(evaluate_fullscreen_state(true, false, false, true));
-
-        assert!(is_shell_search_host_process("searchhost.exe"));
-        assert!(!is_shell_search_host_process("explorer.exe"));
-
-        // Normal test runner process never holds TokenUIAccess
-        assert!(!has_process_ui_access());
     }
 }

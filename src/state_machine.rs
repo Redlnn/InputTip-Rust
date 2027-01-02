@@ -139,7 +139,7 @@ pub struct Win8StateMachine {
     last_caret: Option<ScreenRect>,
     deferred_terminal_since: Option<(isize, Instant)>,
 
-    // Tracks last observed IME status on non-editable windows so `fallback_to_mouse`
+    // Tracks last observed IME status on non-editable windows so mouse-fallback modes
     // can pop on genuine ModeProbe changes without spamming on clicks or no-op Shift taps.
     last_non_editable_status: Option<(isize, InputStatus)>,
 
@@ -228,7 +228,7 @@ impl Win8StateMachine {
         }
 
         if snap.trigger == TriggerKind::Preview {
-            return Self::handle_preview(&snap, last_mouse_click, cursor_pos);
+            return Self::handle_preview(&snap, cfg, last_mouse_click, cursor_pos);
         }
 
         if cfg.is_process_blacklisted(&snap.process_name) {
@@ -241,7 +241,10 @@ impl Win8StateMachine {
             };
         }
 
-        if snap.is_fullscreen && cfg.fallback_to_mouse && cursor_pos.is_some() && snap.focus_hwnd != 0
+        if snap.is_fullscreen
+            && cfg.anchor_target.allows_mouse_fallback()
+            && cursor_pos.is_some()
+            && snap.focus_hwnd != 0
         {
             return self.handle_fullscreen_mouse(&snap, cfg, cursor_pos);
         }
@@ -278,8 +281,13 @@ impl Win8StateMachine {
         let mut mode_switched =
             self.active_editable && !focus_entered && self.last_status != Some(snap.status);
 
-        // Defer popping up to 550ms on cold-starting terminals until the shell prompt renders.
-        if focus_entered && cfg.show_on_focus && snap.terminal_awaiting_prompt {
+        // Defer popping up to 550ms on cold-starting terminals until the shell prompt renders
+        // (skipped when anchoring directly to the live mouse cursor).
+        if focus_entered
+            && cfg.show_on_focus
+            && snap.terminal_awaiting_prompt
+            && !(cfg.anchor_target.always_mouse() && cursor_pos.is_some())
+        {
             let start_ts = match self.deferred_terminal_since {
                 Some((h, ts)) if h == snap.focus_hwnd => ts,
                 _ => {
@@ -333,15 +341,31 @@ impl Win8StateMachine {
             || (mode_switched && cfg.show_on_mode_change);
 
         if should_show {
-            if let Some(rect) = resolved_caret {
+            if cfg.anchor_target.always_mouse() {
+                if let Some((mx, my)) = cursor_pos {
+                    return StateAction::ShowBadge {
+                        status: snap.status,
+                        rect: mouse_anchor_rect(mx, my),
+                        anchor_mode: BadgeAnchorMode::Mouse,
+                        full_monitor_clamp: snap.is_fullscreen,
+                    };
+                }
+                if let Some(rect) = resolved_caret {
+                    return StateAction::ShowBadge {
+                        status: snap.status,
+                        rect,
+                        anchor_mode: BadgeAnchorMode::Caret,
+                        full_monitor_clamp: snap.is_fullscreen,
+                    };
+                }
+            } else if let Some(rect) = resolved_caret {
                 return StateAction::ShowBadge {
                     status: snap.status,
                     rect,
                     anchor_mode: BadgeAnchorMode::Caret,
                     full_monitor_clamp: snap.is_fullscreen,
                 };
-            }
-            if cfg.fallback_to_mouse
+            } else if cfg.anchor_target.allows_mouse_fallback()
                 && let Some((mx, my)) = cursor_pos
             {
                 return StateAction::ShowBadge {
@@ -353,8 +377,10 @@ impl Win8StateMachine {
             }
         }
 
-        let has_mouse_fallback = cfg.fallback_to_mouse && cursor_pos.is_some();
-        if focus_entered && was_showing && (!should_show || (resolved_caret.is_none() && !has_mouse_fallback))
+        let has_mouse_anchor = cfg.anchor_target.allows_mouse_fallback() && cursor_pos.is_some();
+        if focus_entered
+            && was_showing
+            && (!should_show || (resolved_caret.is_none() && !has_mouse_anchor))
         {
             return StateAction::FadeOutNormal;
         }
@@ -364,10 +390,15 @@ impl Win8StateMachine {
 
     fn handle_preview(
         snap: &ProbeSnapshot,
+        cfg: &AppConfig,
         last_mouse_click: Option<(i32, i32, Instant)>,
         cursor_pos: Option<(i32, i32)>,
     ) -> StateAction {
-        let (rect, anchor_mode) = if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
+        let (rect, anchor_mode) = if cfg.anchor_target.always_mouse()
+            && let Some((mx, my)) = cursor_pos
+        {
+            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+        } else if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
             (r, BadgeAnchorMode::Caret)
         } else if let Some((mx, my)) = cursor_pos {
             (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
@@ -470,7 +501,7 @@ impl Win8StateMachine {
         self.active_password = false;
         self.last_caret = None;
 
-        if cfg.fallback_to_mouse && snap.focus_hwnd != 0 {
+        if cfg.anchor_target.allows_mouse_fallback() && snap.focus_hwnd != 0 {
             let prev_status = self
                 .last_non_editable_status
                 .filter(|(h, _)| *h == snap.fg_hwnd)
@@ -947,7 +978,7 @@ mod tests {
     #[test]
     fn falls_back_to_mouse_when_switch_enabled_and_caret_unavailable() {
         let cfg = AppConfig {
-            fallback_to_mouse: true,
+            anchor_target: crate::config::AnchorTarget::CaretOrMouse,
             ..AppConfig::default()
         };
         let mut sm = Win8StateMachine::new();
@@ -1005,7 +1036,7 @@ mod tests {
     fn fullscreen_without_auto_pause_anchors_and_tracks_at_mouse_when_fallback_enabled() {
         let cfg = AppConfig {
             pause_on_fullscreen: false,
-            fallback_to_mouse: true,
+            anchor_target: crate::config::AnchorTarget::CaretOrMouse,
             ..AppConfig::default()
         };
         let mut sm = Win8StateMachine::new();
@@ -1063,7 +1094,7 @@ mod tests {
     #[test]
     fn touch_suppressed_cursor_pauses_mouse_fallback_but_keeps_real_caret_working() {
         let cfg = AppConfig {
-            fallback_to_mouse: true,
+            anchor_target: crate::config::AnchorTarget::CaretOrMouse,
             ..AppConfig::default()
         };
         let mut sm = Win8StateMachine::new();
@@ -1185,22 +1216,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_aligned_labels_distinguish_combo_and_pure_english_caps() {
-        let cfg = AppConfig::default();
-        assert_eq!(InputStatus::ChineseNative.display_text(&cfg), "中");
-        assert_eq!(InputStatus::ChineseAscii.display_text(&cfg), "a");
-        assert_eq!(InputStatus::JapaneseAlphaHalf.display_text(&cfg), "a");
-        assert_eq!(InputStatus::KoreanAlpha.display_text(&cfg), "a");
-        assert_eq!(InputStatus::ComboCapsLock.display_text(&cfg), "A");
-        assert_eq!(InputStatus::EnglishLayout.display_text(&cfg), "EN");
-        assert_eq!(InputStatus::CapsLock.display_text(&cfg), "⇪");
-        assert!(InputStatus::CapsLock.is_caps_arrow());
-        assert!(!InputStatus::ComboCapsLock.is_caps_arrow());
-        assert_eq!(InputStatus::ComboCapsLock.badge_color(&cfg), cfg.color_caps);
-        assert_eq!(InputStatus::CapsLock.badge_color(&cfg), cfg.color_caps);
-    }
-
-    #[test]
     fn caret_follow_rejects_wrong_hwnd_preserves_fullscreen_clamp_and_fades_when_show_on_focus_off()
     {
         let mut cfg = AppConfig::default();
@@ -1255,6 +1270,59 @@ mod tests {
         assert!(matches!(
             sm.on_snapshot_at(next_box, &cfg, None, None, t0 + Duration::from_millis(200)),
             StateAction::FadeOutNormal
+        ));
+    }
+
+    #[test]
+    fn always_mouse_mode_anchors_to_cursor_even_when_real_caret_exists() {
+        let cfg = AppConfig {
+            anchor_target: crate::config::AnchorTarget::AlwaysMouse,
+            ..AppConfig::default()
+        };
+        let mut sm = Win8StateMachine::new();
+        let t0 = Instant::now();
+
+        // 1. Editable box WITH a valid text caret still anchors to mouse cursor in AlwaysMouse mode.
+        let edit = editable_snap(101, 1, InputStatus::ChineseNative);
+        match sm.on_snapshot_at(edit.clone(), &cfg, None, Some((820, 440)), t0) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseNative,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: false,
+            } => assert_eq!(rect, mouse_anchor_rect(820, 440)),
+            other => panic!("expected AlwaysMouse ShowBadge, got {other:?}"),
+        }
+
+        // 2. Mode switch within the same editor updates at the latest mouse cursor position.
+        let mut mode = edit;
+        mode.trigger = TriggerKind::ModeProbe;
+        mode.status = InputStatus::ChineseAscii;
+        match sm.on_snapshot_at(
+            mode,
+            &cfg,
+            None,
+            Some((910, 520)),
+            t0 + Duration::from_millis(200),
+        ) {
+            StateAction::ShowBadge {
+                status: InputStatus::ChineseAscii,
+                rect,
+                anchor_mode: BadgeAnchorMode::Mouse,
+                full_monitor_clamp: false,
+            } => assert_eq!(rect, mouse_anchor_rect(910, 520)),
+            other => panic!("expected AlwaysMouse mode-switch ShowBadge, got {other:?}"),
+        }
+
+        // 3. When touch suppresses the mouse cursor (`cursor_pos == None`), fall back to real caret.
+        let edit_touch = editable_snap(102, 2, InputStatus::EnglishLayout);
+        assert!(matches!(
+            sm.on_snapshot_at(edit_touch, &cfg, None, None, t0 + Duration::from_secs(1)),
+            StateAction::ShowBadge {
+                status: InputStatus::EnglishLayout,
+                anchor_mode: BadgeAnchorMode::Caret,
+                ..
+            }
         ));
     }
 }

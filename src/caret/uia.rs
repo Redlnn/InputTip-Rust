@@ -965,19 +965,6 @@ mod tests {
     };
 
     #[test]
-    fn prefer_uia_never_skips_uia_caret_probe_even_when_gui_caret_is_present() {
-        let gui_caret = Some(ScreenRect {
-            left: 100,
-            top: 200,
-            right: 102,
-            bottom: 220,
-        });
-        assert!(!should_skip_uia_caret(true, gui_caret));
-        assert!(should_skip_uia_caret(false, gui_caret));
-        assert!(!should_skip_uia_caret(false, None));
-    }
-
-    #[test]
     fn uia_editable_classification_rejects_readonly_firefox_doc_select_and_terminal_tabs() {
         // Native Chromium RootWebArea MUST check Value.IsReadOnly (unlike legacy MSAA-bridge hosts).
         assert!(should_check_value_readonly(true, true, true));

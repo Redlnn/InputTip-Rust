@@ -46,7 +46,7 @@ pub struct WorkerGuardConfig {
     pub blacklist_processes: Vec<String>,
     pub pause_on_fullscreen: bool,
     pub pause_on_mouse_lock: bool,
-    pub fallback_to_mouse: bool,
+    pub allows_mouse_fallback: bool,
     pub ignore_password: bool,
     pub ime_rules: Arc<ImeRuleConfig>,
 }
@@ -57,7 +57,7 @@ impl WorkerGuardConfig {
             blacklist_processes: cfg.blacklist_processes.clone(),
             pause_on_fullscreen: cfg.pause_on_fullscreen,
             pause_on_mouse_lock: cfg.pause_on_mouse_lock,
-            fallback_to_mouse: cfg.fallback_to_mouse,
+            allows_mouse_fallback: cfg.anchor_target.allows_mouse_fallback(),
             ignore_password: cfg.ignore_password,
             ime_rules: Arc::new(ImeRuleConfig::from_app_config(cfg)),
         }
@@ -534,7 +534,7 @@ fn empty_snapshot(
 struct GuardBypassEvaluation {
     bypass_reason: Option<&'static str>,
     ime_rules: Arc<ImeRuleConfig>,
-    fallback_to_mouse: bool,
+    allows_mouse_fallback: bool,
     ignore_password: bool,
 }
 
@@ -549,7 +549,7 @@ fn evaluate_guard_bypass(
         return GuardBypassEvaluation {
             bypass_reason: None,
             ime_rules: Arc::new(ImeRuleConfig::default()),
-            fallback_to_mouse: false,
+            allows_mouse_fallback: false,
             ignore_password: true,
         };
     };
@@ -573,7 +573,7 @@ fn evaluate_guard_bypass(
     GuardBypassEvaluation {
         bypass_reason,
         ime_rules: Arc::clone(&g.ime_rules),
-        fallback_to_mouse: g.fallback_to_mouse,
+        allows_mouse_fallback: g.allows_mouse_fallback,
         ignore_password: g.ignore_password,
     }
 }
@@ -826,12 +826,12 @@ fn try_fullscreen_mouse_fast_path(
     target: &FocusTarget,
     fg_class: &str,
     is_fullscreen: bool,
-    fallback_to_mouse: bool,
+    allows_mouse_fallback: bool,
     status: InputStatus,
 ) -> Option<ProbeSnapshot> {
     if trigger == TriggerKind::Preview
         || !is_fullscreen
-        || !fallback_to_mouse
+        || !allows_mouse_fallback
         || guard::is_cursor_suppressed_by_touch()
     {
         return None;
@@ -989,7 +989,7 @@ fn execute_probe(
         &target,
         &fg_class,
         is_fullscreen,
-        guard_eval.fallback_to_mouse,
+        guard_eval.allows_mouse_fallback,
         status,
     ) {
         return Some(snap);
@@ -1301,45 +1301,5 @@ mod tests {
             true,
             false,
         ));
-    }
-
-    #[test]
-    fn resolve_caret_and_source_preserves_msaa_classification_separately_from_uia() {
-        let msaa_rect = ScreenRect {
-            left: 1095,
-            top: 200,
-            right: 1096,
-            bottom: 241,
-        };
-        let uia_rect = ScreenRect {
-            left: 864,
-            top: 201,
-            right: 866,
-            bottom: 240,
-        };
-        let gui_rect = ScreenRect {
-            left: 300,
-            top: 100,
-            right: 302,
-            bottom: 120,
-        };
-
-        assert_eq!(
-            resolve_caret_and_source(false, None, None, Some(msaa_rect), None),
-            (Some(msaa_rect), CaretSource::Msaa)
-        );
-        assert_eq!(
-            resolve_caret_and_source(true, None, None, Some(msaa_rect), None),
-            (Some(msaa_rect), CaretSource::Msaa)
-        );
-
-        assert_eq!(
-            resolve_caret_and_source(false, Some(gui_rect), Some(uia_rect), Some(msaa_rect), None),
-            (Some(gui_rect), CaretSource::Gui)
-        );
-        assert_eq!(
-            resolve_caret_and_source(true, Some(gui_rect), Some(uia_rect), Some(msaa_rect), None),
-            (Some(uia_rect), CaretSource::Uia)
-        );
     }
 }

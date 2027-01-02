@@ -1,8 +1,8 @@
 use crate::widgets::{
-    ConfigStore, divided_stack, section_card, selectable_option_card, slider_setting_row,
+    ConfigStore, cls, divided_stack, section_card, selectable_option_card, slider_setting_row,
     switch_setting_row,
 };
-use input_tip::config::BadgeAnchor;
+use input_tip::config::{AnchorTarget, BadgeAnchor};
 use nsh_core::prelude::*;
 
 pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
@@ -61,9 +61,48 @@ pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
         ],
     );
 
+    let target_cards: Vec<AnyElement> = [
+        (
+            AnchorTarget::CaretOnly,
+            "仅在获取到文本光标时显示在光标旁",
+        ),
+        (
+            AnchorTarget::CaretOrMouse,
+            "优先贴近文本光标；拿不到光标或全屏未静默时改在鼠标旁弹出并跟随",
+        ),
+        (
+            AnchorTarget::AlwaysMouse,
+            "弹出时始终显示在鼠标指针旁，并在显示期间实时跟随鼠标移动",
+        ),
+    ]
+    .into_iter()
+    .map(|(target, desc)| {
+        let selected = computed(move || cfg_sig.with(|c| c.anchor_target == target));
+        selectable_option_card(target.label(), Some(desc), selected, move || {
+            store.commit(|c| c.anchor_target = target);
+        })
+    })
+    .collect();
+
+    let target_block = view()
+        .flex_col()
+        .gap_2()
+        .child(
+            text("跟随目标")
+                .font_weight(FontWeight::MEDIUM)
+                .app_class(cls("text-sm text-foreground")),
+        )
+        .child(view().flex_row().gap_2p5().children(target_cards))
+        .into_element();
+
     let anchor_grid = view()
         .flex_col()
         .gap_2()
+        .child(
+            text("停靠象限")
+                .font_weight(FontWeight::MEDIUM)
+                .app_class(cls("text-sm text-foreground")),
+        )
         .child(
             view()
                 .flex_row()
@@ -107,19 +146,7 @@ pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
         ))
         .into_element();
 
-    let position_body = divided_stack(
-        "gap-4",
-        vec![
-            switch_setting_row(
-                "无法获取光标时在鼠标旁显示",
-                Some("获取不到文本光标，或全屏窗口未开启自动静默时，改为在鼠标指针旁弹出并实时跟随鼠标移动"),
-                move || cfg_sig.with(|c| c.fallback_to_mouse),
-                move |v| store.commit(|c| c.fallback_to_mouse = v),
-            ),
-            anchor_grid,
-            offsets,
-        ],
-    );
+    let position_body = divided_stack("gap-4", vec![target_block, anchor_grid, offsets]);
 
     view()
         .flex_col()
@@ -132,7 +159,7 @@ pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
         ))
         .child(section_card(
             "位置与偏移",
-            Some("设置浮窗相对文本光标的停靠象限与像素偏移，靠近屏幕边缘时会自动翻转防裁切。"),
+            Some("设置浮窗的跟随目标、相对锚点的停靠象限与像素偏移，靠近屏幕边缘时会自动翻转防裁切。"),
             None,
             position_body,
         ))

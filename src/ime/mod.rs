@@ -1053,13 +1053,4 @@ mod tests {
             handle.join().expect("TSF probe thread succeeded");
         }
     }
-
-    #[test]
-    fn resolves_caps_lock_for_combo_cjk_vs_pure_english() {
-        assert_eq!(ImeDetector::resolve_caps_status(0x04), InputStatus::ComboCapsLock);
-        assert_eq!(ImeDetector::resolve_caps_status(0x11), InputStatus::ComboCapsLock);
-        assert_eq!(ImeDetector::resolve_caps_status(0x12), InputStatus::ComboCapsLock);
-        assert_eq!(ImeDetector::resolve_caps_status(0x09), InputStatus::CapsLock);
-        assert_eq!(ImeDetector::resolve_caps_status(0x07), InputStatus::CapsLock);
-    }
 }

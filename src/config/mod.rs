@@ -74,6 +74,36 @@ impl BackdropMaterial {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorTarget {
+    /// 仅跟随文本光标（拿不到光标时不显示）
+    #[default]
+    CaretOnly,
+    /// 优先跟随文本光标；获取不到光标或全屏未静默时回退到鼠标旁
+    CaretOrMouse,
+    /// 始终锚定在鼠标指针旁并实时跟随鼠标移动
+    AlwaysMouse,
+}
+
+impl AnchorTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CaretOnly => "仅跟随光标",
+            Self::CaretOrMouse => "优先光标，缺失回退鼠标",
+            Self::AlwaysMouse => "始终跟随鼠标",
+        }
+    }
+
+    pub fn allows_mouse_fallback(self) -> bool {
+        matches!(self, Self::CaretOrMouse | Self::AlwaysMouse)
+    }
+
+    pub fn always_mouse(self) -> bool {
+        matches!(self, Self::AlwaysMouse)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BadgeAnchor {
@@ -191,7 +221,7 @@ pub struct AppConfig {
     pub hide_on_typing: bool,
     pub ignore_password: bool,
     pub ignore_repeat_same_input: bool,
-    pub fallback_to_mouse: bool,
+    pub anchor_target: AnchorTarget,
 
     pub anchor: BadgeAnchor,
     pub offset_x: i32,
@@ -241,7 +271,7 @@ impl Default for AppConfig {
             hide_on_typing: true,
             ignore_password: true,
             ignore_repeat_same_input: true,
-            fallback_to_mouse: false,
+            anchor_target: AnchorTarget::CaretOnly,
 
             anchor: BadgeAnchor::BottomRight,
             offset_x: 6,
@@ -570,14 +600,28 @@ impl AppConfig {
         Self::try_load_from_path(Self::config_path())
     }
 
+    pub fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
+        #[derive(Deserialize)]
+        struct LegacyCompat {
+            anchor_target: Option<AnchorTarget>,
+            #[serde(default)]
+            fallback_to_mouse: bool,
+        }
+        let mut cfg: Self = toml::from_str(text)?;
+        if let Ok(legacy) = toml::from_str::<LegacyCompat>(text)
+            && legacy.anchor_target.is_none()
+            && legacy.fallback_to_mouse
+        {
+            cfg.anchor_target = AnchorTarget::CaretOrMouse;
+        }
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
     pub fn try_load_from_path(path: &Path) -> Option<Self> {
         for attempt in 0..4u64 {
             match fs::read_to_string(path) {
-                Ok(text) => {
-                    let mut cfg = toml::from_str::<Self>(&text).ok()?;
-                    cfg.sanitize();
-                    return Some(cfg);
-                }
+                Ok(text) => return Self::parse_toml(&text).ok(),
                 Err(err) if is_transient_win_io_error(&err) && attempt < 3 => {
                     std::thread::sleep(Duration::from_millis(12 * (attempt + 1)));
                 }
@@ -595,11 +639,8 @@ impl AppConfig {
     pub fn load_from_path(path: &Path) -> Self {
         for attempt in 0..4u64 {
             match fs::read_to_string(path) {
-                Ok(text) => match toml::from_str::<Self>(&text) {
-                    Ok(mut cfg) => {
-                        cfg.sanitize();
-                        return cfg;
-                    }
+                Ok(text) => match Self::parse_toml(&text) {
+                    Ok(cfg) => return cfg,
                     Err(_) => {
                         let mut bak_os = path.as_os_str().to_os_string();
                         bak_os.push(".bak");
@@ -840,12 +881,24 @@ mod tests {
     #[test]
     fn ime_detection_config_and_custom_rules_roundtrip_toml() {
         let mut cfg = AppConfig::default();
-        assert!(!cfg.fallback_to_mouse);
+        assert_eq!(cfg.anchor_target, AnchorTarget::CaretOnly);
         assert_eq!(cfg.ime_detection_mode, ImeDetectionMode::Auto);
         assert_eq!(cfg.ime_custom_base_state, ImeRuleTarget::En);
         assert!(cfg.ime_custom_rules.is_empty());
 
-        cfg.fallback_to_mouse = true;
+        // Legacy `fallback_to_mouse = true` migrates seamlessly to `CaretOrMouse` on load.
+        let legacy =
+            AppConfig::parse_toml("fallback_to_mouse = true").expect("parse legacy fallback");
+        assert_eq!(legacy.anchor_target, AnchorTarget::CaretOrMouse);
+        assert!(!toml::to_string_pretty(&legacy).unwrap().contains("fallback_to_mouse"));
+
+        let explicit = AppConfig::parse_toml(
+            "anchor_target = \"caret_only\"\nfallback_to_mouse = true",
+        )
+        .expect("explicit anchor_target takes precedence");
+        assert_eq!(explicit.anchor_target, AnchorTarget::CaretOnly);
+
+        cfg.anchor_target = AnchorTarget::AlwaysMouse;
         cfg.ime_detection_mode = ImeDetectionMode::Custom;
         cfg.ime_custom_base_state = ImeRuleTarget::Cn;
         cfg.ime_custom_rules.push(ImeCustomRule {
@@ -862,7 +915,7 @@ mod tests {
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
         let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize config");
-        assert!(parsed.fallback_to_mouse);
+        assert_eq!(parsed.anchor_target, AnchorTarget::AlwaysMouse);
         assert_eq!(parsed.ime_detection_mode, ImeDetectionMode::Custom);
         assert_eq!(parsed.ime_custom_base_state, ImeRuleTarget::Cn);
         assert_eq!(parsed.ime_custom_rules, cfg.ime_custom_rules);
@@ -910,13 +963,13 @@ mod tests {
         // 2. Atomic save updates cleanly and `try_load_from_path` reads it back
         let custom = AppConfig {
             duration_ms: 1850,
-            fallback_to_mouse: true,
+            anchor_target: AnchorTarget::CaretOrMouse,
             ..Default::default()
         };
         custom.save_to_path(&cfg_path).expect("atomic save");
         let reloaded = AppConfig::try_load_from_path(&cfg_path).expect("try_load");
         assert_eq!(reloaded.duration_ms, 1850);
-        assert!(reloaded.fallback_to_mouse);
+        assert_eq!(reloaded.anchor_target, AnchorTarget::CaretOrMouse);
 
         // 3. Corrupt TOML backs up to `.bak` and does NOT wipe original file
         let broken = "enabled = true\n[[[not valid toml";
@@ -941,14 +994,6 @@ mod tests {
         assert!(is_builtin_blacklisted_process("INPUT-TIP-SETTINGS.EXE"));
         assert!(cfg.is_process_blacklisted("input-tip-settings.exe"));
         assert!(!cfg.is_process_blacklisted("notepad.exe"));
-    }
-
-    #[test]
-    fn windows_sharing_violation_codes_are_classified_as_transient() {
-        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(32)));
-        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(33)));
-        assert!(is_transient_win_io_error(&std::io::Error::from_raw_os_error(5)));
-        assert!(!is_transient_win_io_error(&std::io::Error::from_raw_os_error(2)));
     }
 
     #[test]

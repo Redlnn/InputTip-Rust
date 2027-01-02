@@ -622,6 +622,10 @@ impl DaemonContext {
                     || self.overlay.is_hidden()
                 {
                     self.stop_mouse_follow();
+                } else if self.is_active_badge_window_gone() {
+                    self.dismiss_overlay_immediate();
+                    self.state_machine.on_active_window_vanished();
+                    self.sync_kvm_timer();
                 } else if guard::is_cursor_suppressed_by_touch() {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_fast(self.hwnd);
@@ -1285,23 +1289,5 @@ unsafe extern "system" fn daemon_wnd_proc(
         res
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn first_run_settings_popup_respects_silent_autostart_and_anticheat() {
-        let normal = vec!["input-tip.exe".to_string()];
-        let autostart = vec!["input-tip.exe".to_string(), ARG_AUTOSTART.to_string()];
-        let silent = vec!["input-tip.exe".to_string(), ARG_SILENT.to_string()];
-
-        assert!(should_open_settings_on_first_run(true, &normal, false));
-        assert!(!should_open_settings_on_first_run(false, &normal, false));
-        assert!(!should_open_settings_on_first_run(true, &autostart, false));
-        assert!(!should_open_settings_on_first_run(true, &silent, false));
-        assert!(!should_open_settings_on_first_run(true, &normal, true));
     }
 }

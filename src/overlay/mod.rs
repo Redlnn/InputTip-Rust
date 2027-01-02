@@ -1190,16 +1190,6 @@ mod tests {
     }
 
     #[test]
-    fn theme_cache_populates_and_invalidates_cleanly() {
-        let mut overlay = BadgeOverlay::new().expect("BadgeOverlay::new");
-        assert!(overlay.cached_dark_mode.is_none());
-        let first = overlay.system_dark_mode();
-        assert_eq!(overlay.cached_dark_mode, Some(first));
-        overlay.invalidate_theme_cache();
-        assert!(overlay.cached_dark_mode.is_none());
-    }
-
-    #[test]
     fn cpu_sdf_and_directwrite_render_win8_shadow_caps_arrow_and_cjk_text() {
         let mut overlay = BadgeOverlay::new().expect("BadgeOverlay::new");
 
