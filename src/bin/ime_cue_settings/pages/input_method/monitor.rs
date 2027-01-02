@@ -3,7 +3,7 @@ use crate::widgets::{
     CAPS_ARROW_SVG, FluentButtonStyle, RADIUS_SUBCARD, cls, fluent_button, fluent_card,
     fluent_dynamic_mono_tag, fluent_lucide_icon, fluent_section, fluent_text_input, rgb_col,
 };
-use ime_cue::config::{AppConfig, ImeRuleTarget, find_current_process_settings_window};
+use ime_cue::config::{AppConfig, ImeRuleTarget};
 use ime_cue::ime::{
     ImeDetector, ImeIdentityKey, ImeMatchSource, ImeRuleConfig, ProcessNameCache,
     ResolvedImeIdentity, format_conv_flags, format_hkl_u32, lang_id_short_tag,
@@ -13,12 +13,9 @@ use ime_cue::state_machine::InputStatus;
 use nsh_core::{element::ImageSrc, prelude::*};
 use nsh_shadcn::IconName;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveImeSnapshot {
@@ -56,29 +53,6 @@ impl Default for LiveImeSnapshot {
             matched_rule_idx: None,
             preferred_filter: String::new(),
         }
-    }
-}
-
-/// Sets topmost strictly on the current settings process's visible window so another app
-/// sharing the same title can never be altered.
-pub(crate) fn set_settings_window_topmost(topmost: bool) {
-    let Some(hwnd) = find_current_process_settings_window() else {
-        return;
-    };
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(if topmost {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            }),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
     }
 }
 
@@ -121,10 +95,10 @@ impl Drop for ComUninitGuard {
 
 /// Dedicated background MTA worker for TSF/IMM live IME probing so the UI thread never calls
 /// cross-process `SendMessageTimeoutW`, registry reads, or uninitialized COM APIs.
+/// Detaches cleanly on drop so stopping or switching tabs never blocks `"nsh-engine"` on `join()`.
 pub(crate) struct LiveImeBackgroundPoller {
     stop: Arc<(Mutex<bool>, Condvar)>,
     latest: Arc<Mutex<Option<Arc<LiveImeSnapshot>>>>,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl LiveImeBackgroundPoller {
@@ -134,7 +108,7 @@ impl LiveImeBackgroundPoller {
         let stop_bg = Arc::clone(&stop);
         let latest_bg = Arc::clone(&latest);
 
-        let handle = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("ime-cue-settings-ime".to_string())
             .spawn(move || {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
@@ -173,14 +147,9 @@ impl LiveImeBackgroundPoller {
                         break;
                     }
                 }
-            })
-            .ok();
+            });
 
-        Self {
-            stop,
-            latest,
-            handle,
-        }
+        Self { stop, latest }
     }
 
     pub(crate) fn take_latest(&self) -> Option<Arc<LiveImeSnapshot>> {
@@ -197,9 +166,6 @@ impl LiveImeBackgroundPoller {
 impl Drop for LiveImeBackgroundPoller {
     fn drop(&mut self) {
         self.request_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -256,7 +222,7 @@ pub(crate) fn build_live_ime_monitor_card(
         .gap_1p5()
         .child(fluent_button(
             "置顶",
-            Some(fluent_lucide_icon(IconName::Bookmark, "size-4")),
+            Some(fluent_lucide_icon(IconName::Bookmark, "")),
             move || {
                 if monitor_pinned.get() {
                     FluentButtonStyle::Toggled
@@ -268,41 +234,50 @@ pub(crate) fn build_live_ime_monitor_card(
             true,
             move || monitor_pinned.set(!monitor_pinned.get_untracked()),
         ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .h(px(28.0))
-                .px_2p5()
-                .rounded_md()
-                .cursor_pointer()
-                .app_class(move || {
-                    if monitor_paused.get() {
-                        cls("inline-flex flex-row items-center justify-center shrink-0 \
-                             whitespace-nowrap border border-primary/45 bg-primary/10 \
-                             text-primary text-[12px] font-medium hover:bg-primary/15 \
-                             transition-colors")
-                    } else {
-                        cls("inline-flex flex-row items-center justify-center shrink-0 \
-                             whitespace-nowrap border border-input border-b-foreground/20 \
-                             bg-secondary text-foreground text-[12px] hover:bg-popover/95 \
-                             active:bg-accent transition-colors")
-                    }
+        .child(fluent_button(
+            move || {
+                SharedString::from(if monitor_paused.get() {
+                    "已冻结"
+                } else {
+                    "冻结"
                 })
-                .on_press(move || monitor_paused.set(!monitor_paused.get_untracked()))
-                .child(dynamic(move || {
-                    let icon = if monitor_paused.get() {
+            },
+            Some(fluent_lucide_icon(
+                move || {
+                    if monitor_paused.get() {
                         IconName::Eye
                     } else {
                         IconName::EyeOff
-                    };
-                    fluent_lucide_icon(icon, "size-4")
-                }))
-                .child(text(move || if monitor_paused.get() { "已冻结" } else { "冻结" })),
-        )
+                    }
+                },
+                "",
+            )),
+            move || {
+                if monitor_paused.get() {
+                    FluentButtonStyle::Toggled
+                } else {
+                    FluentButtonStyle::Standard
+                }
+            },
+            || false,
+            true,
+            move || monitor_paused.set(!monitor_paused.get_untracked()),
+        ))
         .into_element();
+
+    // Memoize slow-changing identity/telemetry fields independently so changing only `open`/`conv`
+    // skips re-allocating identity strings & tags on every 150ms poll.
+    let display_name_memo = computed(move || live_ime.with(|s| s.identity.display_name.clone()));
+    let is_tsf_memo = computed(move || live_ime.with(|s| s.identity.is_tsf));
+    let lang_id_memo = computed(move || live_ime.with(|s| s.identity.lang_id));
+    let match_source_memo = computed(move || live_ime.with(|s| s.match_source_label.clone()));
+    let process_name_memo = computed(move || live_ime.with(|s| s.process_name.clone()));
+    let open_memo = computed(move || live_ime.with(|s| s.open));
+    let conv_memo = computed(move || live_ime.with(|s| s.conv));
+    let hkl_memo = computed(move || live_ime.with(|s| s.identity.hkl));
+    let caps_memo = computed(move || live_ime.with(|s| s.caps_lock));
+    let clsid_memo = computed(move || live_ime.with(|s| s.identity.clsid.clone()));
+    let dll_memo = computed(move || live_ime.with(|s| s.identity.dll_name.clone()));
 
     let status_badge = view()
         .w(px(36.0))
@@ -356,41 +331,38 @@ pub(crate) fn build_live_ime_monitor_card(
                                 .gap_1p5()
                                 .flex_wrap()
                                 .child(
-                                    text(move || {
-                                        live_ime.with(|s| s.identity.display_name.clone())
-                                    })
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .app_class(cls("text-sm text-foreground truncate")),
+                                    text(move || display_name_memo.get())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .app_class(cls("text-sm text-foreground truncate")),
                                 )
                                 .child(fluent_dynamic_mono_tag(move || {
-                                    live_ime.with(|s| {
-                                        if s.identity.is_tsf { "TSF" } else { "HKL" }.to_string()
+                                    SharedString::from(if is_tsf_memo.get() {
+                                        "TSF"
+                                    } else {
+                                        "HKL"
                                     })
                                 }))
                                 .child(fluent_dynamic_mono_tag(move || {
-                                    live_ime.with(|s| {
-                                        if s.identity.lang_id == 0 {
-                                            "--".to_string()
-                                        } else {
-                                            lang_id_short_tag(s.identity.lang_id).to_string()
-                                        }
+                                    let lid = lang_id_memo.get();
+                                    SharedString::from(if lid == 0 {
+                                        "--"
+                                    } else {
+                                        lang_id_short_tag(lid)
                                     })
                                 })),
                         )
                         .child(
-                            text(move || {
-                                live_ime.with(|s| format!("判定来源：{}", s.match_source_label))
-                            })
-                            .app_class(cls("text-xs text-muted-foreground truncate")),
+                            text(move || format!("判定来源：{}", match_source_memo.get()))
+                                .app_class(cls("text-xs text-muted-foreground truncate")),
                         ),
                 ),
         )
         .child(fluent_dynamic_mono_tag(move || {
-            live_ime.with(|s| {
-                if s.process_name.is_empty() {
-                    "进程: --".to_string()
+            process_name_memo.with(|p| {
+                if p.is_empty() {
+                    SharedString::from("进程: --")
                 } else {
-                    format!("进程: {}", s.process_name)
+                    SharedString::from(format!("进程: {p}"))
                 }
             })
         }));
@@ -401,66 +373,74 @@ pub(crate) fn build_live_ime_monitor_card(
         .gap_2()
         .child(live_metric_tile(
             "状态码 (open)",
-            move || live_ime.with(|s| s.open.map_or("--".into(), |v| v.to_string())),
             move || {
-                live_ime.with(|s| {
-                    s.open.map_or("非 CJK 或受限".into(), |v| {
-                        format!(
+                open_memo
+                    .get()
+                    .map_or_else(|| SharedString::from("--"), |v| SharedString::from(v.to_string()))
+            },
+            move || {
+                open_memo.get().map_or_else(
+                    || SharedString::from("非 CJK 或受限"),
+                    |v| {
+                        SharedString::from(format!(
                             "0x{v:X} · {}",
                             if (v & 1) == 1 { "奇数" } else { "偶数" }
-                        )
-                    })
-                })
+                        ))
+                    },
+                )
             },
         ))
         .child(live_metric_tile(
             "转换码 (conv)",
-            move || live_ime.with(|s| s.conv.map_or("--".into(), |v| v.to_string())),
             move || {
-                live_ime.with(|s| s.conv.map_or("非 CJK 或受限".into(), format_conv_flags))
+                conv_memo
+                    .get()
+                    .map_or_else(|| SharedString::from("--"), |v| SharedString::from(v.to_string()))
+            },
+            move || {
+                conv_memo.get().map_or_else(
+                    || SharedString::from("非 CJK 或受限"),
+                    |v| SharedString::from(format_conv_flags(v)),
+                )
             },
         ))
         .child(live_metric_tile(
             "键盘布局 (HKL)",
             move || {
-                live_ime.with(|s| {
-                    if s.identity.hkl == 0 {
-                        "--".into()
-                    } else {
-                        format_hkl_u32(s.identity.hkl)
-                    }
-                })
+                let hkl = hkl_memo.get();
+                if hkl == 0 {
+                    SharedString::from("--")
+                } else {
+                    SharedString::from(format_hkl_u32(hkl))
+                }
             },
             move || {
-                live_ime.with(|s| {
-                    if s.caps_lock {
-                        "CapsLock: 开启"
-                    } else {
-                        "CapsLock: 关闭"
-                    }
-                    .into()
+                SharedString::from(if caps_memo.get() {
+                    "CapsLock: 开启"
+                } else {
+                    "CapsLock: 关闭"
                 })
             },
         ))
         .child(live_metric_tile(
             "TSF CLSID / 模块",
             move || {
-                live_ime.with(|s| {
-                    if s.identity.clsid.is_empty() {
-                        "无 TSF".into()
+                clsid_memo.with(|c| {
+                    if c.is_empty() {
+                        SharedString::from("无 TSF")
                     } else {
-                        short_guid(&s.identity.clsid)
+                        SharedString::from(short_guid(c))
                     }
                 })
             },
             move || {
-                live_ime.with(|s| {
-                    if !s.identity.dll_name.is_empty() {
-                        s.identity.dll_name.clone()
-                    } else if s.identity.is_tsf {
-                        "系统内置 TSF".into()
+                dll_memo.with(|dll| {
+                    if !dll.is_empty() {
+                        SharedString::from(dll.clone())
+                    } else if is_tsf_memo.get() {
+                        SharedString::from("系统内置 TSF")
                     } else {
-                        "传统键盘布局".into()
+                        SharedString::from("传统键盘布局")
                     }
                 })
             },
@@ -469,7 +449,7 @@ pub(crate) fn build_live_ime_monitor_card(
     let capture_btn = |label: &'static str, target: ImeRuleTarget| {
         fluent_button(
             label,
-            Some(fluent_lucide_icon(IconName::Plus, "size-4")),
+            Some(fluent_lucide_icon(IconName::Plus, "")),
             || FluentButtonStyle::Standard,
             || false,
             true,
@@ -527,16 +507,8 @@ pub(crate) fn build_live_ime_monitor_card(
 
 fn live_metric_tile(
     label: &'static str,
-    primary: impl Fn() -> String + 'static,
-    secondary: impl Fn() -> String + 'static,
-) -> AnyElement {
-    live_metric_tile_inner(label, Box::new(primary), Box::new(secondary))
-}
-
-fn live_metric_tile_inner(
-    label: &'static str,
-    primary: Box<dyn Fn() -> String>,
-    secondary: Box<dyn Fn() -> String>,
+    primary: impl Fn() -> SharedString + 'static,
+    secondary: impl Fn() -> SharedString + 'static,
 ) -> AnyElement {
     view()
         .flex_1()

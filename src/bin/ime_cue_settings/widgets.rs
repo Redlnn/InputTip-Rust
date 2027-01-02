@@ -1,7 +1,7 @@
 use ime_cue::config::{AppConfig, notify_daemon_reload};
 use nsh_base::{SliderThumbContext, SliderValue};
 use nsh_core::{Color, element::ImageSrc, prelude::*};
-use nsh_shadcn::{self as ui, IconName};
+use nsh_shadcn as ui;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -45,6 +45,9 @@ pub(crate) const ICON_DATABASE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000
 pub(crate) const RADIUS_SUBCARD: f32 = 6.0;
 pub(crate) const FLUENT_CARD_CLASS: &str =
     "rounded-lg border border-border bg-card text-card-foreground";
+pub(crate) const FLUENT_TAG_CLASS: &str =
+    "inline-flex items-center justify-center h-[22px] px-2 rounded-md border border-border \
+     bg-accent text-muted-foreground text-[11.5px] shrink-0";
 
 /// Pure WinUI 3 TextBox base classes (no bare `dark:` overrides, so `hover:`, `focus-visible:`,
 /// and `aria-invalid:` always win cleanly in both light and dark modes).
@@ -64,21 +67,28 @@ pub(crate) enum ConfirmDialogKind {
 #[derive(Clone, Copy)]
 pub(crate) struct ConfigStore {
     pub(crate) cfg: Signal<AppConfig>,
+    /// Incremented ONLY on durable commits & external disk reloads (never on drag previews),
+    /// letting expensive list/rule subscribers skip work during continuous slider/color drags.
+    pub(crate) commit_rev: Signal<u64>,
     pub(crate) last_mtime: Signal<Option<SystemTime>>,
     pub(crate) last_local_commit: Signal<Option<Instant>>,
     pub(crate) save_error: Signal<Option<String>>,
 }
 
 impl ConfigStore {
-    /// Live in-memory update for continuous drags (in-place mutation, zero `AppConfig` clone or disk I/O).
+    /// Live in-memory update for continuous drags (in-place mutation, zero heap allocations or disk I/O).
     pub(crate) fn preview(self, mutate: impl FnOnce(&mut AppConfig)) {
         self.cfg.update(|c| {
             mutate(c);
-            c.sanitize();
+            c.sanitize_scalars();
         });
     }
 
-    fn save_and_notify(self, sync_autostart: bool) {
+    pub(crate) fn bump_commit_rev(self) {
+        self.commit_rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    fn save_and_notify(self, sync_autostart: bool) -> bool {
         let res = self.cfg.with_untracked(|cfg| {
             if sync_autostart {
                 cfg.save()
@@ -92,23 +102,34 @@ impl ConfigStore {
                 self.last_mtime.set(AppConfig::config_mtime());
                 self.last_local_commit.set(Some(Instant::now()));
                 notify_daemon_reload();
+                true
             }
             Err(err) => {
                 self.save_error.set(Some(format!("保存配置失败：{err}")));
+                false
             }
         }
     }
 
     /// Persist `config.toml` and notify daemon once without touching `HKCU\Run`.
-    pub(crate) fn commit(self, mutate: impl FnOnce(&mut AppConfig)) {
-        self.preview(mutate);
-        self.save_and_notify(false);
+    /// Returns `true` when disk persistence succeeded.
+    pub(crate) fn commit(self, mutate: impl FnOnce(&mut AppConfig)) -> bool {
+        self.cfg.update(|c| {
+            mutate(c);
+            c.sanitize();
+        });
+        self.bump_commit_rev();
+        self.save_and_notify(false)
     }
 
     /// Persist `config.toml` AND sync `HKCU\Run` autostart registry.
-    pub(crate) fn commit_with_autostart(self, mutate: impl FnOnce(&mut AppConfig)) {
-        self.preview(mutate);
-        self.save_and_notify(true);
+    pub(crate) fn commit_with_autostart(self, mutate: impl FnOnce(&mut AppConfig)) -> bool {
+        self.cfg.update(|c| {
+            mutate(c);
+            c.sanitize();
+        });
+        self.bump_commit_rev();
+        self.save_and_notify(true)
     }
 
     pub(crate) fn recently_committed(self) -> bool {
@@ -149,13 +170,40 @@ pub(crate) fn format_hex(c: [u8; 3]) -> String {
 }
 
 pub(crate) fn format_ratio(r: f32) -> String {
-    let s = format!("{r:.2}");
-    format!("{}:1", s.trim_end_matches('0').trim_end_matches('.'))
+    let mut s = format!("{r:.2}");
+    let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(trimmed_len);
+    s.push_str(":1");
+    s
 }
 
 pub(crate) fn format_px(v: f32) -> String {
-    let s = format!("{v:.1}");
-    format!("{} px", s.trim_end_matches('0').trim_end_matches('.'))
+    let mut s = format!("{v:.1}");
+    let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(trimmed_len);
+    s.push_str(" px");
+    s
+}
+
+/// Shared 3px Fluent 2 left accent indicator pill (`rounded-full` fixed height or `top..bottom` inset).
+pub(crate) fn active_indicator_bar(top_px: f32, height_or_bottom: Result<f32, f32>) -> AnyElement {
+    let bar = view()
+        .absolute()
+        .left_0()
+        .top(px(top_px))
+        .w(px(3.0))
+        .pointer_events(PointerEvents::None);
+    match height_or_bottom {
+        Ok(height_px) => bar
+            .h(px(height_px))
+            .rounded_full()
+            .app_class(cls("bg-primary"))
+            .into_element(),
+        Err(bottom_px) => bar
+            .bottom(px(bottom_px))
+            .app_class(cls("rounded-r-full bg-primary"))
+            .into_element(),
+    }
 }
 
 /// Renders our real ImeCue vector icon at `size_px` × `size_px`.
@@ -247,8 +295,7 @@ pub(crate) fn fluent_tag(label: impl Into<SharedString>, mono: bool) -> AnyEleme
         "inline-flex items-center justify-center h-[22px] px-2 rounded-md border border-border \
          bg-accent text-muted-foreground text-[11.5px] font-mono shrink-0"
     } else {
-        "inline-flex items-center justify-center h-[22px] px-2 rounded-md border border-border \
-         bg-accent text-muted-foreground text-[11.5px] shrink-0"
+        FLUENT_TAG_CLASS
     };
     view()
         .app_class(cls(class))
@@ -256,8 +303,8 @@ pub(crate) fn fluent_tag(label: impl Into<SharedString>, mono: bool) -> AnyEleme
         .into_element()
 }
 
-/// Reactive WinUI 3 `4px` monospace tag.
-pub(crate) fn fluent_dynamic_mono_tag(label: impl Fn() -> String + 'static) -> AnyElement {
+/// Reactive WinUI 3 `4px` monospace tag (accepts `SharedString` for zero-alloc static labels).
+pub(crate) fn fluent_dynamic_mono_tag(label: impl Fn() -> SharedString + 'static) -> AnyElement {
     view()
         .app_class(cls(
             "inline-flex items-center justify-center h-[22px] px-2 rounded-md border \
@@ -283,97 +330,149 @@ pub(crate) enum FluentButtonStyle {
     Standard,
     Accent,
     DangerText,
+    DangerFilled,
     Toggled,
 }
 
-/// WinUI 3 Fluent Button (`4px` radius, bottom-edge border lighting, zero `dark:` rank conflicts).
-#[allow(clippy::too_many_arguments)]
+fn fluent_button_class(style: FluentButtonStyle, disabled: bool, compact: bool) -> &'static str {
+    // Explicit `text-[12px]` (compact) / `text-[13px]` (regular) rely on natural font metrics
+    // rather than `text-xs`'s 16pt line-height box, keeping icon & CJK glyph centers aligned.
+    // Zero-allocation static `&'static str` lookup avoids per-tick `format!`.
+    match (compact, style, disabled) {
+        (true, FluentButtonStyle::Accent, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-primary text-primary-foreground \
+             border border-border font-medium opacity-45 cursor-not-allowed"
+        }
+        (true, FluentButtonStyle::Accent, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-primary text-primary-foreground \
+             border border-border border-b-foreground/25 font-medium hover:bg-primary/90 \
+             active:bg-primary/80 cursor-pointer"
+        }
+        (false, FluentButtonStyle::Accent, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-primary text-primary-foreground \
+             border border-border font-medium opacity-45 cursor-not-allowed"
+        }
+        (false, FluentButtonStyle::Accent, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-primary text-primary-foreground \
+             border border-border border-b-foreground/25 font-medium hover:bg-primary/90 \
+             active:bg-primary/80 cursor-pointer"
+        }
+        (true, FluentButtonStyle::DangerText, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-muted border border-border \
+             text-muted-foreground/60 cursor-not-allowed"
+        }
+        (true, FluentButtonStyle::DangerText, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-secondary border border-input \
+             border-b-foreground/20 text-destructive hover:bg-destructive/10 \
+             hover:border-destructive/35 active:bg-destructive/15 cursor-pointer"
+        }
+        (false, FluentButtonStyle::DangerText, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-muted border border-border \
+             text-muted-foreground/60 cursor-not-allowed"
+        }
+        (false, FluentButtonStyle::DangerText, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-secondary border border-input \
+             border-b-foreground/20 text-destructive hover:bg-destructive/10 \
+             hover:border-destructive/35 active:bg-destructive/15 cursor-pointer"
+        }
+        (true, FluentButtonStyle::DangerFilled, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-destructive \
+             text-destructive-foreground border border-border font-medium opacity-45 \
+             cursor-not-allowed"
+        }
+        (true, FluentButtonStyle::DangerFilled, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-destructive \
+             text-destructive-foreground border border-black/10 font-medium \
+             hover:bg-destructive/90 active:bg-destructive/80 cursor-pointer"
+        }
+        (false, FluentButtonStyle::DangerFilled, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-4 text-[13px] bg-destructive \
+             text-destructive-foreground border border-border font-medium opacity-45 \
+             cursor-not-allowed"
+        }
+        (false, FluentButtonStyle::DangerFilled, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-4 text-[13px] bg-destructive \
+             text-destructive-foreground border border-black/10 font-medium \
+             hover:bg-destructive/90 active:bg-destructive/80 cursor-pointer"
+        }
+        (true, FluentButtonStyle::Toggled, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-primary/8 border \
+             border-primary/35 text-primary/60 font-medium cursor-not-allowed"
+        }
+        (true, FluentButtonStyle::Toggled, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-primary/10 border \
+             border-primary/45 text-primary font-medium hover:bg-primary/15 cursor-pointer"
+        }
+        (false, FluentButtonStyle::Toggled, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-primary/8 border \
+             border-primary/35 text-primary/60 font-medium cursor-not-allowed"
+        }
+        (false, FluentButtonStyle::Toggled, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-primary/10 border \
+             border-primary/45 text-primary font-medium hover:bg-primary/15 cursor-pointer"
+        }
+        (true, FluentButtonStyle::Standard, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-muted border border-border \
+             text-muted-foreground/60 cursor-not-allowed"
+        }
+        (true, FluentButtonStyle::Standard, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-7 px-2.5 text-[12px] bg-secondary border border-input \
+             border-b-foreground/20 text-foreground hover:bg-popover/95 active:bg-accent \
+             active:border-b-input cursor-pointer"
+        }
+        (false, FluentButtonStyle::Standard, true) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-muted border border-border \
+             text-muted-foreground/60 cursor-not-allowed"
+        }
+        (false, FluentButtonStyle::Standard, false) => {
+            "shrink-0 whitespace-nowrap transition-colors outline-none focus-visible:ring-2 \
+             focus-visible:ring-ring h-8 px-3.5 text-[13px] bg-secondary border border-input \
+             border-b-foreground/20 text-foreground hover:bg-popover/95 active:bg-accent \
+             active:border-b-input cursor-pointer"
+        }
+    }
+}
+
+/// WinUI 3 Fluent Button (`4px` radius, memoized style & disabled state, zero `dark:` conflicts).
 pub(crate) fn fluent_button(
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString>,
     icon: Option<AnyElement>,
     style: impl Fn() -> FluentButtonStyle + 'static,
     disabled: impl Fn() -> bool + 'static,
     compact: bool,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    fluent_button_inner(
-        label.into(),
-        icon,
-        Box::new(style),
-        Box::new(disabled),
-        compact,
-        Box::new(on_press),
-    )
-}
-
-fn fluent_button_inner(
-    label: SharedString,
-    icon: Option<AnyElement>,
-    style: Box<dyn Fn() -> FluentButtonStyle>,
-    disabled: Box<dyn Fn() -> bool>,
-    compact: bool,
-    on_press: Box<dyn Fn()>,
-) -> AnyElement {
-    let disabled = Rc::new(disabled);
-    let disabled_cls = Rc::clone(&disabled);
-    let disabled_press = Rc::clone(&disabled);
+    let style_memo = computed(style);
+    let disabled_memo = computed(disabled);
 
     let mut btn = view()
         .flex_row()
         .items_center()
         .justify_center()
         .gap_1p5()
-        .rounded_md()
-        .app_class(move || {
-            // Use explicit `text-[12px]` (compact) / `text-[13px]` (regular) so both sizes rely
-            // on natural font metrics instead of `text-xs`'s 16pt line-height box, keeping icon
-            // and CJK glyph centers aligned inside `h-7` (28pt) and `h-8` (32pt) buttons.
-            let size_cls = if compact {
-                "h-7 px-2.5 text-[12px]"
-            } else {
-                "h-8 px-3.5 text-[13px]"
-            };
-            let is_disabled = disabled_cls();
-            let look = match (style(), is_disabled) {
-                (FluentButtonStyle::Accent, true) => {
-                    "bg-primary text-primary-foreground border border-border font-medium \
-                     opacity-45 cursor-not-allowed"
-                }
-                (FluentButtonStyle::Accent, false) => {
-                    "bg-primary text-primary-foreground border border-border border-b-foreground/25 \
-                     font-medium hover:bg-primary/90 active:bg-primary/80 cursor-pointer"
-                }
-                (FluentButtonStyle::DangerText, true) => {
-                    "bg-muted border border-border text-muted-foreground/60 cursor-not-allowed"
-                }
-                (FluentButtonStyle::DangerText, false) => {
-                    "bg-secondary border border-input border-b-foreground/20 text-destructive \
-                     hover:bg-destructive/10 hover:border-destructive/35 active:bg-destructive/15 \
-                     cursor-pointer"
-                }
-                (FluentButtonStyle::Toggled, true) => {
-                    "bg-primary/8 border border-primary/35 text-primary/60 font-medium cursor-not-allowed"
-                }
-                (FluentButtonStyle::Toggled, false) => {
-                    "bg-primary/10 border border-primary/45 text-primary font-medium \
-                     hover:bg-primary/15 cursor-pointer"
-                }
-                (FluentButtonStyle::Standard, true) => {
-                    "bg-muted border border-border text-muted-foreground/60 cursor-not-allowed"
-                }
-                (FluentButtonStyle::Standard, false) => {
-                    "bg-secondary border border-input border-b-foreground/20 text-foreground \
-                     hover:bg-popover/95 active:bg-accent active:border-b-input cursor-pointer"
-                }
-            };
-            Some(SharedString::from(format!(
-                "inline-flex flex-row items-center justify-center shrink-0 whitespace-nowrap \
-                 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring \
-                 {size_cls} {look}"
-            )))
-        })
+        .rounded_sm()
+        .app_class(move || cls(fluent_button_class(style_memo.get(), disabled_memo.get(), compact)))
         .on_press(move || {
-            if !disabled_press() {
+            if !disabled_memo.get_untracked() {
                 on_press();
             }
         });
@@ -391,21 +490,33 @@ pub(crate) fn fluent_icon_btn(
     compact: bool,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let size_cls = if compact { "w-7 h-7" } else { "w-8 h-8" };
-    let state_cls = if disabled {
-        "opacity-35 cursor-not-allowed text-muted-foreground"
-    } else {
-        "text-muted-foreground hover:bg-accent hover:text-foreground hover:border-border cursor-pointer"
+    let class = match (compact, disabled) {
+        (true, true) => {
+            "shrink-0 border border-transparent transition-colors outline-none \
+             focus-visible:ring-2 focus-visible:ring-ring w-7 h-7 opacity-35 \
+             cursor-not-allowed text-muted-foreground"
+        }
+        (true, false) => {
+            "shrink-0 border border-transparent transition-colors outline-none \
+             focus-visible:ring-2 focus-visible:ring-ring w-7 h-7 text-muted-foreground \
+             hover:bg-accent hover:text-foreground hover:border-border cursor-pointer"
+        }
+        (false, true) => {
+            "shrink-0 border border-transparent transition-colors outline-none \
+             focus-visible:ring-2 focus-visible:ring-ring w-8 h-8 opacity-35 \
+             cursor-not-allowed text-muted-foreground"
+        }
+        (false, false) => {
+            "shrink-0 border border-transparent transition-colors outline-none \
+             focus-visible:ring-2 focus-visible:ring-ring w-8 h-8 text-muted-foreground \
+             hover:bg-accent hover:text-foreground hover:border-border cursor-pointer"
+        }
     };
     view()
         .items_center()
         .justify_center()
-        .rounded_md()
-        .app_class(Some(SharedString::from(format!(
-            "inline-flex items-center justify-center shrink-0 border border-transparent \
-             transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring \
-             {size_cls} {state_cls}"
-        ))))
+        .rounded_sm()
+        .app_class(cls(class))
         .on_press(move || {
             if !disabled {
                 on_press();
@@ -421,15 +532,16 @@ pub(crate) fn fluent_chip(
     active: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    let active_memo = computed(active);
     view()
         .items_center()
         .justify_center()
         .h(px(26.0))
         .px_2p5()
-        .rounded_md()
+        .rounded_sm()
         .cursor_pointer()
         .app_class(move || {
-            if active() {
+            if active_memo.get() {
                 cls("border border-primary bg-primary text-primary-foreground text-xs font-medium \
                      transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring")
             } else {
@@ -470,7 +582,7 @@ pub(crate) fn fluent_text_input(
 pub(crate) fn fluent_textarea(
     value: impl Fn() -> String + 'static,
     placeholder: &'static str,
-    height_class: &'static str,
+    height_px: f32,
     on_change: impl Fn(&str) + 'static,
 ) -> AnyElement {
     let focused = signal(false);
@@ -478,16 +590,16 @@ pub(crate) fn fluent_textarea(
 
     view()
         .w_full()
-        .rounded_md()
+        .h(px(height_px))
+        .rounded_sm()
         .app_class(move || {
-            let border_and_bg = if focused.get() {
-                "border border-input border-b-2 border-b-primary bg-popover"
+            if focused.get() {
+                cls("border border-input border-b-2 border-b-primary bg-popover \
+                     transition-colors overflow-hidden")
             } else {
-                "border border-input border-b-foreground/45 bg-secondary hover:bg-popover/90"
-            };
-            Some(SharedString::from(format!(
-                "{height_class} {border_and_bg} transition-colors overflow-hidden"
-            )))
+                cls("border border-input border-b-foreground/45 bg-secondary \
+                     hover:bg-popover/90 transition-colors overflow-hidden")
+            }
         })
         .child(
             ui::scroll_area()
@@ -571,19 +683,16 @@ pub(crate) fn fluent_segmented<T: Copy + PartialEq + 'static>(
                 .rounded(px(4.0))
                 .app_class(move || {
                     if opt.disabled {
-                        cls("inline-flex flex-row items-center justify-center shrink-0 \
-                             whitespace-nowrap text-[12px] text-muted-foreground/45 \
+                        cls("shrink-0 whitespace-nowrap text-[12px] text-muted-foreground/45 \
                              bg-transparent border border-transparent cursor-not-allowed")
                     } else if active.get() {
-                        cls("inline-flex flex-row items-center justify-center shrink-0 \
-                             whitespace-nowrap text-[12px] font-medium text-foreground \
+                        cls("shrink-0 whitespace-nowrap text-[12px] font-medium text-foreground \
                              bg-popover border border-input border-b-foreground/20 shadow-xs \
                              cursor-pointer transition-colors")
                     } else {
-                        cls("inline-flex flex-row items-center justify-center shrink-0 \
-                             whitespace-nowrap text-[12px] text-muted-foreground bg-transparent \
-                             border border-transparent hover:text-foreground hover:bg-popover/55 \
-                             cursor-pointer transition-colors")
+                        cls("shrink-0 whitespace-nowrap text-[12px] text-muted-foreground \
+                             bg-transparent border border-transparent hover:text-foreground \
+                             hover:bg-popover/55 cursor-pointer transition-colors")
                     }
                 })
                 .on_press(move || {
@@ -673,13 +782,6 @@ pub(crate) fn native_switch(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
-    native_switch_inner(Box::new(checked), Box::new(on_change))
-}
-
-fn native_switch_inner(
-    checked: Box<dyn Fn() -> bool>,
-    on_change: Box<dyn Fn(bool)>,
-) -> AnyElement {
     // WinUI 3 ToggleSwitch: 40x20 capsule, hollow stroked pill when off, filled accent pill when on.
     // Geometry: 40px - 2px border - 6px padding (`p-[3px]`) = 32px track; 12px (`size-3`) knob
     // travels 20px (`translate-x-5`), giving an exact 4px inset on all four sides (even physical
@@ -704,7 +806,6 @@ fn native_switch_inner(
         .into_element()
 }
 
-#[cfg(test)]
 pub(crate) fn native_slider(
     min: f64,
     max: f64,
@@ -712,24 +813,6 @@ pub(crate) fn native_slider(
     value: impl Fn() -> f64 + 'static,
     on_change: impl Fn(f64) + 'static,
     on_commit: impl Fn(f64) + 'static,
-) -> AnyElement {
-    native_slider_inner(
-        min,
-        max,
-        step,
-        Box::new(value),
-        Box::new(on_change),
-        Box::new(on_commit),
-    )
-}
-
-fn native_slider_inner(
-    min: f64,
-    max: f64,
-    step: f64,
-    value: Box<dyn Fn() -> f64>,
-    on_change: Box<dyn Fn(f64)>,
-    on_commit: Box<dyn Fn(f64)>,
 ) -> AnyElement {
     // WinUI 3 Slider: slim 4px rail with filled accent range (`range_class`) + white outer thumb
     // containing a centered accent inner dot that expands on hover (10px -> 12px) and contracts
@@ -767,7 +850,7 @@ fn native_slider_inner(
         .into_element()
 }
 
-/// Standalone WinUI 3 ToggleSwitch `SettingsCard` with optional 20px leading icon and `开/关` label.
+/// Standalone WinUI 3 ToggleSwitch `SettingsCard` with optional 20px leading icon and memoized `开/关` label.
 pub(crate) fn switch_setting_card(
     leading_icon: Option<AnyElement>,
     title: &'static str,
@@ -775,25 +858,7 @@ pub(crate) fn switch_setting_card(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
-    switch_setting_card_inner(
-        leading_icon,
-        title,
-        description,
-        Box::new(checked),
-        Box::new(on_change),
-    )
-}
-
-fn switch_setting_card_inner(
-    leading_icon: Option<AnyElement>,
-    title: &'static str,
-    description: Option<&'static str>,
-    checked: Box<dyn Fn() -> bool>,
-    on_change: Box<dyn Fn(bool)>,
-) -> AnyElement {
-    let checked = Rc::new(checked);
-    let checked_label = Rc::clone(&checked);
-    let checked_ctrl = Rc::clone(&checked);
+    let is_on = computed(checked);
 
     let mut label_col = view().flex_col().gap_0p5().flex_1().min_w_0().child(
         text(title)
@@ -825,25 +890,22 @@ fn switch_setting_card_inner(
                     .gap_2p5()
                     .app_class(cls("shrink-0"))
                     .child(
-                        text(move || if checked_label() { "开" } else { "关" })
+                        text(move || if is_on.get() { "开" } else { "关" })
                             .app_class(cls("text-[13px] text-foreground")),
                     )
-                    .child(native_switch_inner(
-                        Box::new(move || checked_ctrl()),
-                        on_change,
-                    )),
+                    .child(native_switch(move || is_on.get(), on_change)),
             )
             .into_element(),
     )
 }
 
-/// Standalone WinUI 3 Slider `SettingsCard` with tight spacing beneath subtitle, filled accent track,
-/// monospace value tag, and optional quick-select chips footer.
+/// Standalone WinUI 3 Slider `SettingsCard` with memoized scalar value (dragging one slider never
+/// re-formats sibling sliders), filled accent track, monospace value tag, and optional quick chips.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn slider_setting_card(
     title: &'static str,
     description: Option<&'static str>,
-    value_label: impl Fn() -> String + 'static,
+    format_label: impl Fn(f64) -> String + 'static,
     value: impl Fn() -> f64 + 'static,
     min: f64,
     max: f64,
@@ -852,33 +914,8 @@ pub(crate) fn slider_setting_card(
     on_commit: impl Fn(f64) + 'static,
     footer: Option<AnyElement>,
 ) -> AnyElement {
-    slider_setting_card_inner(
-        title,
-        description,
-        Box::new(value_label),
-        Box::new(value),
-        min,
-        max,
-        step,
-        Box::new(on_change),
-        Box::new(on_commit),
-        footer,
-    )
-}
+    let val_memo = computed(value);
 
-#[allow(clippy::too_many_arguments)]
-fn slider_setting_card_inner(
-    title: &'static str,
-    description: Option<&'static str>,
-    value_label: Box<dyn Fn() -> String>,
-    value: Box<dyn Fn() -> f64>,
-    min: f64,
-    max: f64,
-    step: f64,
-    on_change: Box<dyn Fn(f64)>,
-    on_commit: Box<dyn Fn(f64)>,
-    footer: Option<AnyElement>,
-) -> AnyElement {
     let mut header_col = view().flex_col().gap_0p5().child(
         view()
             .flex_row()
@@ -890,7 +927,9 @@ fn slider_setting_card_inner(
                     .font_weight(FontWeight::MEDIUM)
                     .app_class(cls("text-sm text-foreground")),
             )
-            .child(fluent_dynamic_mono_tag(value_label)),
+            .child(fluent_dynamic_mono_tag(move || {
+                SharedString::from(format_label(val_memo.get()))
+            })),
     );
     if let Some(desc) = description {
         header_col = header_col.child(text(desc).app_class(cls("text-xs text-muted-foreground")));
@@ -901,8 +940,13 @@ fn slider_setting_card_inner(
         .flex_col()
         .gap_1()
         .child(header_col)
-        .child(native_slider_inner(
-            min, max, step, value, on_change, on_commit,
+        .child(native_slider(
+            min,
+            max,
+            step,
+            move || val_memo.get(),
+            on_change,
+            on_commit,
         ));
     if let Some(foot) = footer {
         content = content.child(view().pt_1().child(foot));
@@ -911,7 +955,8 @@ fn slider_setting_card_inner(
     fluent_card("px-4 py-3.5", content.into_element())
 }
 
-/// WinUI 3 `ContentDialog` modal overlay for destructive confirmations (Reset / Exit).
+/// WinUI 3 `ContentDialog` built on NSH's `ui::alert_dialog()` for native Escape dismissal,
+/// keyboard focus trapping, AlertDialog accessibility role, and themed destructive button.
 pub(crate) fn build_confirm_dialog_overlay(
     dialog_sig: Signal<Option<ConfirmDialogKind>>,
     on_confirm_exit: impl Fn() + 'static,
@@ -920,102 +965,98 @@ pub(crate) fn build_confirm_dialog_overlay(
     let on_confirm_exit = Rc::new(on_confirm_exit);
     let on_confirm_reset = Rc::new(on_confirm_reset);
 
-    dynamic(move || {
-        let kind = dialog_sig.get()?;
-        let (title, body, confirm_label) = match kind {
-            ConfirmDialogKind::Exit => (
-                "确认退出 ImeCue？",
-                "退出后将停止后台输入法状态监听服务并关闭托盘图标，您可以随时重新启动程序。",
-                "退出程序",
-            ),
-            ConfirmDialogKind::Reset => (
-                "确认恢复默认设置？",
-                "此操作会将所有外观样式、触发条件、自定义规则以及游戏名单恢复为出厂默认值，且无法撤销。",
-                "确认重置",
-            ),
-        };
-        let on_exit = Rc::clone(&on_confirm_exit);
-        let on_reset = Rc::clone(&on_confirm_reset);
+    ui::alert_dialog()
+        .open(move || Some(dialog_sig.get().is_some()))
+        .on_open_change(move |open: &bool| {
+            if !*open {
+                dialog_sig.set(None);
+            }
+        })
+        .child(dynamic(move || {
+            let kind = dialog_sig.get()?;
+            let (title, body, confirm_label) = match kind {
+                ConfirmDialogKind::Exit => (
+                    "确认退出 ImeCue？",
+                    "退出后将停止后台输入法状态监听服务并关闭托盘图标，您可以随时重新启动程序。",
+                    "退出程序",
+                ),
+                ConfirmDialogKind::Reset => (
+                    "确认恢复默认设置？",
+                    "此操作会将所有外观样式、触发条件、自定义规则以及游戏名单恢复为出厂默认值，且无法撤销。",
+                    "确认重置",
+                ),
+            };
+            let on_exit = Rc::clone(&on_confirm_exit);
+            let on_reset = Rc::clone(&on_confirm_reset);
 
-        Some(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .app_class(cls("bg-black/45 p-4"))
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(400.0))
-                        .flex_col()
-                        .rounded_lg()
-                        .app_class(cls("border border-border bg-popover shadow-xl overflow-hidden"))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap_2p5()
-                                .p_6()
-                                .child(
-                                    text(title)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .app_class(cls("text-lg leading-snug text-foreground")),
-                                )
-                                .child(
-                                    text(body).app_class(cls(
-                                        "text-[13.5px] leading-relaxed text-muted-foreground",
-                                    )),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .px_6()
-                                .py_4()
-                                .app_class(cls("border-t border-border bg-muted"))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .h(px(32.0))
-                                        .px_4()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .app_class(cls(
-                                            "bg-[#C42B1C] hover:bg-[#B32619] text-white text-[13px] \
-                                             font-medium border border-black/10 transition-colors",
-                                        ))
-                                        .on_press(move || {
-                                            dialog_sig.set(None);
-                                            match kind {
-                                                ConfirmDialogKind::Exit => on_exit(),
-                                                ConfirmDialogKind::Reset => on_reset(),
-                                            }
-                                        })
-                                        .child(text(confirm_label)),
-                                )
-                                .child(fluent_button(
-                                    "取消",
-                                    None,
-                                    || FluentButtonStyle::Standard,
-                                    || false,
-                                    false,
-                                    move || dialog_sig.set(None),
+            Some(
+                ui::alert_dialog_content()
+                    .app_class(cls(
+                        "p-0 gap-0 max-w-[400px] sm:max-w-[400px] rounded-lg border \
+                         border-border bg-popover shadow-xl overflow-hidden",
+                    ))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_2p5()
+                            .p_6()
+                            .child(
+                                ui::alert_dialog_title(title)
+                                    .app_class(cls("text-lg font-semibold leading-snug text-foreground")),
+                            )
+                            .child(
+                                ui::alert_dialog_description(body).app_class(cls(
+                                    "text-[13.5px] leading-relaxed text-muted-foreground",
                                 )),
-                        ),
-                )
-                .into_element(),
-        )
-    })
-    .into_element()
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .px_6()
+                            .py_4()
+                            .app_class(cls("border-t border-border bg-muted"))
+                            .child(fluent_button(
+                                confirm_label,
+                                None,
+                                || FluentButtonStyle::DangerFilled,
+                                || false,
+                                false,
+                                move || {
+                                    dialog_sig.set(None);
+                                    match kind {
+                                        ConfirmDialogKind::Exit => on_exit(),
+                                        ConfirmDialogKind::Reset => on_reset(),
+                                    }
+                                },
+                            ))
+                            .child(fluent_button(
+                                "取消",
+                                None,
+                                || FluentButtonStyle::Standard,
+                                || false,
+                                false,
+                                move || dialog_sig.set(None),
+                            )),
+                    )
+                    .into_element(),
+            )
+        }))
+        .into_element()
 }
 
-pub(crate) fn fluent_lucide_icon(icon: IconName, size_class: &'static str) -> AnyElement {
-    ui::icon(icon).app_class(cls(size_class)).into_element()
+/// Renders a Lucide icon (`ui::icon` already sets `16px` + `flex_shrink_0` natively).
+/// Pass `""` when default `16px` + inherited color suffices.
+pub(crate) fn fluent_lucide_icon(icon: impl IntoReactive<ImageSrc>, extra_class: &'static str) -> AnyElement {
+    let el = ui::icon(icon);
+    if extra_class.is_empty() {
+        el.into_element()
+    } else {
+        el.app_class(cls(extra_class)).into_element()
+    }
 }
 
 pub(crate) fn parse_process_lines(text: &str) -> Vec<String> {

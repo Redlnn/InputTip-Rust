@@ -231,7 +231,7 @@ pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
                     .align(Align::Start)
                     .trigger(trigger)
                     .on_open_change(move |open: &bool| {
-                        if *open && !has_opened.get_untracked() {
+                        if *open {
                             has_opened.set(true);
                         }
                     })

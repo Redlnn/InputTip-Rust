@@ -238,7 +238,9 @@ fn build_presets_and_material_section(store: ConfigStore) -> AnyElement {
             SegmentedOption::new(BackdropMaterial::Solid, "纯色卡片"),
         ],
         move || cfg_sig.with(|c| c.effective_backdrop()),
-        move |mat| store.commit(|c| c.backdrop = mat),
+        move |mat| {
+            store.commit(|c| c.backdrop = mat);
+        },
     );
 
     fluent_section(
@@ -300,19 +302,23 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
                 "文字自动适配深浅色",
                 Some("系统材质下自动选择高对比度文字颜色，关闭后固定使用下方文字配色"),
                 move || cfg_sig.with(|c| c.auto_text_color),
-                move |v| store.commit(|c| c.auto_text_color = v),
+                move |v| {
+                    store.commit(|c| c.auto_text_color = v);
+                },
             )
         } else {
             slider_setting_card(
                 "不透明度",
                 Some("控制纯色卡片的整体透明度"),
-                move || format!("{}%", (cfg_sig.with(|c| c.opacity) * 100.0).round() as i32),
+                |v| format!("{}%", v.round() as i32),
                 move || (cfg_sig.with(|c| c.opacity) * 100.0).round() as f64,
                 40.0,
                 100.0,
                 1.0,
                 move |v| store.preview(|c| c.opacity = (v as f32) / 100.0),
-                move |v| store.commit(|c| c.opacity = (v as f32) / 100.0),
+                move |v| {
+                    store.commit(|c| c.opacity = (v as f32) / 100.0);
+                },
                 None,
             )
         }
@@ -328,37 +334,43 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
             slider_setting_card(
                 "文字大小",
                 None,
-                move || format_px(cfg_sig.with(|c| c.font_size)),
+                |v| format_px(v as f32),
                 move || cfg_sig.with(|c| c.font_size) as f64,
                 8.0,
                 28.0,
                 0.5,
                 move |v| store.preview(|c| c.font_size = v as f32),
-                move |v| store.commit(|c| c.font_size = v as f32),
+                move |v| {
+                    store.commit(|c| c.font_size = v as f32);
+                },
                 None,
             ),
             slider_setting_card(
                 "外框高度",
                 None,
-                move || format_px(cfg_sig.with(|c| c.badge_height)),
+                |v| format_px(v as f32),
                 move || cfg_sig.with(|c| c.badge_height) as f64,
                 18.0,
                 56.0,
                 1.0,
                 move |v| store.preview(|c| c.badge_height = v as f32),
-                move |v| store.commit(|c| c.badge_height = v as f32),
+                move |v| {
+                    store.commit(|c| c.badge_height = v as f32);
+                },
                 None,
             ),
             slider_setting_card(
                 "宽高比",
                 None,
-                move || format_ratio(cfg_sig.with(|c| c.aspect_ratio)),
+                |v| format_ratio((v as f32) / 100.0),
                 move || (cfg_sig.with(|c| c.aspect_ratio) * 100.0).round() as f64,
                 75.0,
                 220.0,
                 5.0,
                 move |v| store.preview(|c| c.aspect_ratio = (v as f32) / 100.0),
-                move |v| store.commit(|c| c.aspect_ratio = (v as f32) / 100.0),
+                move |v| {
+                    store.commit(|c| c.aspect_ratio = (v as f32) / 100.0);
+                },
                 Some(ratio_chips),
             ),
             slider_setting_card(
@@ -368,13 +380,15 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
                 } else {
                     "控制浮窗圆角弧度，0% 为直角，100% 为胶囊圆角"
                 }),
-                move || format!("{}%", (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as i32),
+                |v| format!("{}%", v.round() as i32),
                 move || (cfg_sig.with(|c| c.corner_radius) * 100.0).round() as f64,
                 0.0,
                 100.0,
                 2.0,
                 move |v| store.preview(|c| c.corner_radius = (v as f32) / 100.0),
-                move |v| store.commit(|c| c.corner_radius = (v as f32) / 100.0),
+                move |v| {
+                    store.commit(|c| c.corner_radius = (v as f32) / 100.0);
+                },
                 Some(radius_chips),
             ),
             switch_setting_card(
@@ -382,7 +396,9 @@ fn build_geometry_section(store: ConfigStore) -> AnyElement {
                 "内边框",
                 Some("在浮窗内侧绘制经典 Win8 风格内嵌细边框"),
                 move || cfg_sig.with(|c| c.inner_border),
-                move |v| store.commit(|c| c.inner_border = v),
+                move |v| {
+                    store.commit(|c| c.inner_border = v);
+                },
             ),
             material_tail,
         ]),
@@ -400,6 +416,8 @@ fn quick_f32_chip(
     fluent_chip(
         label,
         move || (cfg_sig.with(get) - target).abs() < 0.03,
-        move || store.commit(|c| set(c, target)),
+        move || {
+            store.commit(|c| set(c, target));
+        },
     )
 }

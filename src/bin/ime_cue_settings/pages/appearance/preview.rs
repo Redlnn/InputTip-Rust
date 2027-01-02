@@ -38,10 +38,10 @@ pub(crate) fn preview_state_info(idx: usize, cfg: &AppConfig) -> PreviewStateSpe
 }
 
 fn compute_badge_dims(idx: usize, cfg: &AppConfig) -> (f32, f32, f32) {
-    let spec = preview_state_info(idx, cfg);
+    let (glyph, _, is_caps_arrow, _) = PREVIEW_STATES[idx.min(PREVIEW_STATES.len() - 1)];
     let (w, h, font_sz) = compute_badge_card_size(
-        spec.glyph,
-        spec.is_caps_arrow,
+        glyph,
+        is_caps_arrow,
         cfg.badge_height,
         cfg.font_size,
         cfg.aspect_ratio,
@@ -103,7 +103,7 @@ pub(crate) fn build_live_preview_card(
                 .gap_1p5()
                 .h(px(26.0))
                 .px_2p5()
-                .rounded_md()
+                .rounded_sm()
                 .cursor_pointer()
                 .app_class(move || {
                     if selected.get() {

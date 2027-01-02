@@ -1,15 +1,14 @@
 mod monitor;
 mod rule_editor;
 
-pub(crate) use monitor::{
-    LiveImeBackgroundPoller, LiveImeSnapshot, set_settings_window_topmost,
-};
+pub(crate) use monitor::{LiveImeBackgroundPoller, LiveImeSnapshot};
 pub(crate) use rule_editor::RuleEditorSignals;
 
 use crate::widgets::{
     ConfigStore, FLUENT_CARD_CLASS, ICON_DATABASE_SVG, ICON_LANGUAGES_SVG, SegmentedOption,
-    SubtitleTone, cls, fluent_accent_tag, fluent_card, fluent_lucide_icon, fluent_section,
-    fluent_segmented, fluent_stack, fluent_tag, page_title, segmented_setting_card, svg_icon,
+    SubtitleTone, active_indicator_bar, cls, fluent_accent_tag, fluent_card, fluent_lucide_icon,
+    fluent_section, fluent_segmented, fluent_stack, fluent_tag, page_title, segmented_setting_card,
+    svg_icon,
 };
 use ime_cue::config::{ImeDetectionMode, ImeRuleTarget};
 use ime_cue::ime::BUILTIN_IME_PROFILES;
@@ -84,7 +83,9 @@ fn build_ime_mode_section(store: ConfigStore) -> AnyElement {
             SegmentedOption::new(ImeDetectionMode::Custom, ImeDetectionMode::Custom.label()),
         ],
         move || cfg_sig.with(|c| c.ime_detection_mode),
-        move |mode| store.commit(|c| c.ime_detection_mode = mode),
+        move |mode| {
+            store.commit(|c| c.ime_detection_mode = mode);
+        },
     );
 
     let custom_base_row = dynamic(move || {
@@ -113,7 +114,9 @@ fn build_ime_mode_section(store: ConfigStore) -> AnyElement {
                     .child(target_toggle_pair(
                         [ImeRuleTarget::En, ImeRuleTarget::Cn],
                         move || cfg_sig.with(|c| c.ime_custom_base_state),
-                        move |t| store.commit(|c| c.ime_custom_base_state = t),
+                        move |t| {
+                            store.commit(|c| c.ime_custom_base_state = t);
+                        },
                     ))
                     .into_element(),
             )
@@ -185,16 +188,16 @@ fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElem
                         ),
                 ),
         )
-        .child(
-            view().mt_0p5().child(dynamic(move || {
-                let icon = if expanded.get() {
+        .child(view().mt_0p5().child(fluent_lucide_icon(
+            move || {
+                if expanded.get() {
                     IconName::ChevronUp
                 } else {
                     IconName::ChevronDown
-                };
-                fluent_lucide_icon(icon, "size-4 text-muted-foreground shrink-0")
-            })),
-        );
+                }
+            },
+            "text-muted-foreground",
+        )));
 
     let body = dynamic(move || {
         expanded.get().then(|| {
@@ -205,7 +208,7 @@ fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElem
                     let pid = profile.id;
                     let is_active =
                         computed(move || live_ime.with(|s| s.identity.builtin_id == Some(pid)));
-                    let divider = if idx > 0 { "border-t border-border" } else { "" };
+                    let has_divider = idx > 0;
                     view()
                         .relative()
                         .w_full()
@@ -217,28 +220,20 @@ fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElem
                         .flex_wrap()
                         .gap_3()
                         .app_class(move || {
-                            if is_active.get() {
-                                Some(SharedString::from(format!(
-                                    "{divider} bg-primary/6 transition-colors"
-                                )))
-                            } else {
-                                Some(SharedString::from(format!(
-                                    "{divider} bg-transparent hover:bg-accent/45 transition-colors"
-                                )))
-                            }
+                            cls(match (has_divider, is_active.get()) {
+                                (true, true) => "border-t border-border bg-primary/6 transition-colors",
+                                (false, true) => "bg-primary/6 transition-colors",
+                                (true, false) => {
+                                    "border-t border-border bg-transparent hover:bg-accent/45 \
+                                     transition-colors"
+                                }
+                                (false, false) => {
+                                    "bg-transparent hover:bg-accent/45 transition-colors"
+                                }
+                            })
                         })
                         .child(dynamic(move || {
-                            is_active.get().then(|| {
-                                view()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(10.0))
-                                    .bottom(px(10.0))
-                                    .w(px(3.0))
-                                    .pointer_events(PointerEvents::None)
-                                    .app_class(cls("rounded-r-full bg-primary"))
-                                    .into_element()
-                            })
+                            is_active.get().then(|| active_indicator_bar(10.0, Err(10.0)))
                         }))
                         .child(
                             view()

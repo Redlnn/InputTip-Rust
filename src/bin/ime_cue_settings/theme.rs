@@ -1,24 +1,15 @@
-use crate::widgets::format_hex;
+use crate::widgets::{format_hex, hsla_to_rgb};
 use ime_cue::config::{SystemBackdropSupport, system_backdrop_support};
 use nsh_core::desktop::Backdrop;
+use nsh_core::prelude::AdaptiveColor;
 use nsh_shadcn::theme::{self, BaseColor, Radius, ThemeColor, ThemeConfig};
-use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DWMWINDOWATTRIBUTE, DwmGetWindowAttribute, DwmSetWindowAttribute,
-};
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
-};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
 /// Official Windows 11 Fluent 2 default accent shades (`SystemAccentColorDark1` / `Light2`).
 const DEFAULT_LIGHT_ACCENT: [u8; 3] = [0x00, 0x67, 0xC0];
 const DEFAULT_DARK_ACCENT: [u8; 3] = [0x60, 0xCD, 0xFF];
-
-const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
-const DWMSBT_MAINWINDOW: i32 = 2; // Standard Win11 Mica (same material as Windows 11 Settings)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FluentAccentPalette {
@@ -37,20 +28,16 @@ impl Default for FluentAccentPalette {
     }
 }
 
-/// Parses Windows' 32-byte `Explorer\Accent\AccentPalette` binary blob into
-/// `(Dark1 for light mode, Light2 for dark mode)`.
-///
-/// Layout is 8 × RGBA entries: `[Light3, Light2, Light1, Base, Dark1, Dark2, Dark3, Unused]`.
-fn parse_accent_palette_bytes(bytes: &[u8]) -> Option<FluentAccentPalette> {
-    if bytes.len() < 20 {
-        return None;
+impl FluentAccentPalette {
+    fn from_adaptive(ac: AdaptiveColor) -> Option<Self> {
+        let light = hsla_to_rgb(ac.light);
+        let dark = hsla_to_rgb(ac.dark);
+        if light == [0, 0, 0] && dark == [0, 0, 0] {
+            None
+        } else {
+            Some(Self { light, dark })
+        }
     }
-    let dark = [bytes[4], bytes[5], bytes[6]];
-    let light = [bytes[16], bytes[17], bytes[18]];
-    if light == [0, 0, 0] && dark == [0, 0, 0] {
-        return None;
-    }
-    Some(FluentAccentPalette { light, dark })
 }
 
 /// Derives light/dark accent shades from a single `DWM\AccentColor` (`0xAABBGGRR`) DWORD.
@@ -86,27 +73,14 @@ fn derive_palette_from_dwm_dword(abgr: u32) -> FluentAccentPalette {
     }
 }
 
-/// Reads the active Windows accent palette from the user registry, falling back cleanly
-/// to official Windows 11 blue (`#0067C0` / `#60CDFF`) when unavailable.
-pub(crate) fn read_windows_accent_palette() -> FluentAccentPalette {
+/// Resolves the active Windows accent palette directly from NSH's `accent_color()` (which already
+/// reads `Explorer\Accent\AccentPalette` Dark1 / Light2), falling back to `DWM\AccentColor`
+/// and official Windows 11 blue (`#0067C0` / `#60CDFF`) when unavailable.
+fn resolve_windows_accent_palette(system_accent: Option<AdaptiveColor>) -> FluentAccentPalette {
+    if let Some(palette) = system_accent.and_then(FluentAccentPalette::from_adaptive) {
+        return palette;
+    }
     unsafe {
-        let mut buf = [0u8; 32];
-        let mut size = buf.len() as u32;
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
-            w!("AccentPalette"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-        .is_ok()
-            && let Some(palette) = parse_accent_palette_bytes(&buf[..(size as usize).min(buf.len())])
-        {
-            return palette;
-        }
-
         let mut dwm_val: u32 = 0;
         let mut dwm_size = size_of::<u32>() as u32;
         if RegGetValueW(
@@ -181,6 +155,7 @@ pub(crate) fn build_fluent_theme_css(palette: FluentAccentPalette) -> String {
   --accent: rgba(0, 0, 0, 0.045);
   --accent-foreground: rgba(0, 0, 0, 0.895);
   --destructive: #C42B1C;
+  --destructive-foreground: #FFFFFF;
   --border: rgba(0, 0, 0, 0.062);
   --input: rgba(0, 0, 0, 0.085);
   --ring: {light_accent};
@@ -210,6 +185,7 @@ pub(crate) fn build_fluent_theme_css(palette: FluentAccentPalette) -> String {
   --accent: rgba(255, 255, 255, 0.068);
   --accent-foreground: rgba(255, 255, 255, 0.95);
   --destructive: #FF99A4;
+  --destructive-foreground: #000000;
   --border: rgba(255, 255, 255, 0.075);
   --input: rgba(255, 255, 255, 0.09);
   --ring: {dark_accent};
@@ -242,40 +218,9 @@ pub(crate) fn initial_settings_backdrop() -> Backdrop {
     preferred_settings_backdrop(system_backdrop_support())
 }
 
-/// Verifies that standard Mica (`DWMSBT_MAINWINDOW = 2`) actually activated on `hwnd`; if DWM
-/// rejects it at runtime, falls back cleanly to `Backdrop::None` (solid Fluent 2 canvas).
-pub(crate) fn verify_or_fallback_backdrop(hwnd: HWND) -> Backdrop {
-    unsafe {
-        let mut current: i32 = 0;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &mut current as *mut i32 as *mut c_void,
-            size_of::<i32>() as u32,
-        )
-        .is_ok()
-            && current == DWMSBT_MAINWINDOW
-        {
-            return Backdrop::Window;
-        }
-
-        if DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &DWMSBT_MAINWINDOW as *const i32 as *const c_void,
-            size_of::<i32>() as u32,
-        )
-        .is_ok()
-        {
-            return Backdrop::Window;
-        }
-    }
-    Backdrop::None
-}
-
 /// Applies the Windows 11 Fluent 2 design token sheet synced with the user's Windows accent color.
-pub(crate) fn apply_fluent_theme() {
-    let palette = read_windows_accent_palette();
+pub(crate) fn apply_fluent_theme(system_accent: Option<AdaptiveColor>) {
+    let palette = resolve_windows_accent_palette(system_accent);
     let css = build_fluent_theme_css(palette);
     if theme::apply_css(&css).is_err() {
         ThemeConfig::new(BaseColor::Neutral)
@@ -288,6 +233,7 @@ pub(crate) fn apply_fluent_theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::rgb_to_hsla;
 
     #[test]
     fn preferred_backdrop_selects_mica_on_win11_22h2_and_solid_otherwise() {
@@ -325,19 +271,16 @@ mod tests {
     }
 
     #[test]
-    fn accent_palette_parsing_and_contrast_selection_match_winui3() {
-        let mut raw = [0u8; 32];
-        // Light2 (index 1, bytes 4..7) = #60CDFF
-        raw[4] = 0x60;
-        raw[5] = 0xCD;
-        raw[6] = 0xFF;
-        // Dark1 (index 4, bytes 16..19) = #0067C0
-        raw[16] = 0x00;
-        raw[17] = 0x67;
-        raw[18] = 0xC0;
-        let parsed = parse_accent_palette_bytes(&raw).expect("valid palette");
-        assert_eq!(parsed.light, [0x00, 0x67, 0xC0]);
-        assert_eq!(parsed.dark, [0x60, 0xCD, 0xFF]);
+    fn accent_palette_adaptive_conversion_and_contrast_selection_match_winui3() {
+        let adaptive = AdaptiveColor::new(
+            rgb_to_hsla(DEFAULT_LIGHT_ACCENT),
+            rgb_to_hsla(DEFAULT_DARK_ACCENT),
+        );
+        let parsed = FluentAccentPalette::from_adaptive(adaptive).expect("valid palette");
+        for ch in 0..3 {
+            assert!((parsed.light[ch] as i16 - DEFAULT_LIGHT_ACCENT[ch] as i16).abs() <= 2);
+            assert!((parsed.dark[ch] as i16 - DEFAULT_DARK_ACCENT[ch] as i16).abs() <= 2);
+        }
 
         assert_eq!(contrast_fg_hex(DEFAULT_LIGHT_ACCENT), "#FFFFFF");
         assert_eq!(contrast_fg_hex(DEFAULT_DARK_ACCENT), "#000000");

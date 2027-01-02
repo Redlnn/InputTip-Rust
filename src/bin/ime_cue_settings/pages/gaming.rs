@@ -6,8 +6,6 @@ use crate::widgets::{
 use ime_cue::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
 use nsh_core::prelude::*;
 use nsh_shadcn::IconName;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::time::Duration;
 
 const LIST_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -18,69 +16,56 @@ pub(crate) fn build_gaming_page(
     blacklist_text: Signal<String>,
 ) -> AnyElement {
     let cfg_sig = store.cfg;
-    let ac_dirty = Rc::new(Cell::new(false));
-    let bl_dirty = Rc::new(Cell::new(false));
-    let debounce_task: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let ac_dirty = stored(false);
+    let bl_dirty = stored(false);
+    let debounce_task = stored(None::<Spawned<()>>);
 
-    let flush_if_changed = {
-        let ac_dirty = Rc::clone(&ac_dirty);
-        let bl_dirty = Rc::clone(&bl_dirty);
-        let debounce_task = Rc::clone(&debounce_task);
-        move || {
-            let _ = debounce_task.borrow_mut().take();
-            let want_ac = ac_dirty.replace(false);
-            let want_bl = bl_dirty.replace(false);
-            if !want_ac && !want_bl {
-                return;
-            }
-            let ac_parsed = want_ac.then(|| parse_process_lines(&anticheat_text.get_untracked()));
-            let bl_parsed = want_bl.then(|| parse_process_lines(&blacklist_text.get_untracked()));
-            let (need_ac, need_bl) = cfg_sig.with_untracked(|c| {
-                (
-                    ac_parsed
-                        .as_ref()
-                        .is_some_and(|v| *v != c.anticheat_processes),
-                    bl_parsed
-                        .as_ref()
-                        .is_some_and(|v| *v != c.blacklist_processes),
-                )
+    let flush_if_changed = move || {
+        let _ = debounce_task.replace(None);
+        let want_ac = ac_dirty.replace(false);
+        let want_bl = bl_dirty.replace(false);
+        if !want_ac && !want_bl {
+            return;
+        }
+        let ac_parsed = want_ac.then(|| parse_process_lines(&anticheat_text.get_untracked()));
+        let bl_parsed = want_bl.then(|| parse_process_lines(&blacklist_text.get_untracked()));
+        let (need_ac, need_bl) = cfg_sig.with_untracked(|c| {
+            (
+                ac_parsed
+                    .as_ref()
+                    .is_some_and(|v| *v != c.anticheat_processes),
+                bl_parsed
+                    .as_ref()
+                    .is_some_and(|v| *v != c.blacklist_processes),
+            )
+        });
+        if need_ac || need_bl {
+            store.commit(|c| {
+                if need_ac && let Some(v) = ac_parsed {
+                    c.anticheat_processes = v;
+                }
+                if need_bl && let Some(v) = bl_parsed {
+                    c.blacklist_processes = v;
+                }
             });
-            if need_ac || need_bl {
-                store.commit(|c| {
-                    if need_ac && let Some(v) = ac_parsed {
-                        c.anticheat_processes = v;
-                    }
-                    if need_bl && let Some(v) = bl_parsed {
-                        c.blacklist_processes = v;
-                    }
-                });
-            }
         }
     };
 
     // One-shot debounced save via `set_timeout`: 0 idle wakeups when not actively editing.
-    let schedule_debounced_save = {
-        let debounce_task = Rc::clone(&debounce_task);
-        let flush = flush_if_changed.clone();
-        move || {
-            if let Some(prev) = debounce_task.borrow_mut().take() {
-                prev.cancel();
-            }
-            let flush_run = flush.clone();
-            *debounce_task.borrow_mut() = Some(set_timeout(LIST_SAVE_DEBOUNCE, flush_run));
+    let schedule_debounced_save = move || {
+        let next = set_timeout(LIST_SAVE_DEBOUNCE, flush_if_changed);
+        if let Some(prev) = debounce_task.replace(Some(next)) {
+            prev.cancel();
         }
     };
 
-    {
-        let debounce_task = Rc::clone(&debounce_task);
-        let flush = flush_if_changed.clone();
-        cleanup(move || {
-            if let Some(prev) = debounce_task.borrow_mut().take() {
-                prev.cancel();
-            }
-            flush();
-        });
-    }
+    // Flush any pending unsaved edits when leaving this page.
+    cleanup(move || {
+        if let Some(prev) = debounce_task.replace(None) {
+            prev.cancel();
+        }
+        flush_if_changed();
+    });
 
     let strategy_card = segmented_setting_card(
         svg_icon(ICON_SHIELD_SVG, 20.0, "text-muted-foreground shrink-0"),
@@ -105,7 +90,9 @@ pub(crate) fn build_gaming_page(
             SegmentedOption::new(AnticheatAction::Exit, "直接退出"),
         ],
         move || cfg_sig.with(|c| c.anticheat_action()),
-        move |action| store.commit(|c| c.set_anticheat_action(action)),
+        move |action| {
+            store.commit(|c| c.set_anticheat_action(action));
+        },
     );
 
     let protection_cards = fluent_stack(vec![
@@ -115,23 +102,20 @@ pub(crate) fn build_gaming_page(
             "全屏窗口自动静默",
             Some("独占或无边框全屏游戏及全屏视频时暂停弹出提示；关闭后若启用“在鼠标旁显示”，全屏下将改为跟随鼠标弹出"),
             move || cfg_sig.with(|c| c.pause_on_fullscreen),
-            move |v| store.commit(|c| c.pause_on_fullscreen = v),
+            move |v| {
+                store.commit(|c| c.pause_on_fullscreen = v);
+            },
         ),
         switch_setting_card(
             None,
             "鼠标锁定时自动静默",
             Some("窗口化 3D/FPS 游戏锁定视角或隐藏指针时暂停弹出提示"),
             move || cfg_sig.with(|c| c.pause_on_mouse_lock),
-            move |v| store.commit(|c| c.pause_on_mouse_lock = v),
+            move |v| {
+                store.commit(|c| c.pause_on_mouse_lock = v);
+            },
         ),
     ]);
-
-    let ac_dirty_reset = Rc::clone(&ac_dirty);
-    let ac_dirty_edit = Rc::clone(&ac_dirty);
-    let bl_dirty_reset = Rc::clone(&bl_dirty);
-    let bl_dirty_edit = Rc::clone(&bl_dirty);
-    let schedule_ac = schedule_debounced_save.clone();
-    let schedule_bl = schedule_debounced_save;
 
     let lists_cards = fluent_stack(vec![
         process_list_card(
@@ -142,14 +126,14 @@ pub(crate) fn build_gaming_page(
             IconName::RotateCcw,
             anticheat_text,
             move || {
-                ac_dirty_reset.set(false);
+                ac_dirty.replace(false);
                 let defaults = default_anticheat_processes();
                 anticheat_text.set(defaults.join("\n"));
                 store.commit(|c| c.anticheat_processes = defaults);
             },
             move || {
-                ac_dirty_edit.set(true);
-                schedule_ac();
+                ac_dirty.replace(true);
+                schedule_debounced_save();
             },
         ),
         process_list_card(
@@ -160,7 +144,7 @@ pub(crate) fn build_gaming_page(
             IconName::Plus,
             blacklist_text,
             move || {
-                bl_dirty_reset.set(false);
+                bl_dirty.replace(false);
                 let mut cur = parse_process_lines(&blacklist_text.get_untracked());
                 for g in default_game_blacklist() {
                     if !cur.contains(&g) {
@@ -171,8 +155,8 @@ pub(crate) fn build_gaming_page(
                 store.commit(|c| c.blacklist_processes = cur);
             },
             move || {
-                bl_dirty_edit.set(true);
-                schedule_bl();
+                bl_dirty.replace(true);
+                schedule_debounced_save();
             },
         ),
     ]);
@@ -207,29 +191,6 @@ fn process_list_card(
     on_action: impl Fn() + 'static,
     on_dirty: impl Fn() + 'static,
 ) -> AnyElement {
-    process_list_card_inner(
-        title,
-        description,
-        placeholder,
-        action_label,
-        action_icon,
-        text_sig,
-        Box::new(on_action),
-        Box::new(on_dirty),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_list_card_inner(
-    title: &'static str,
-    description: &'static str,
-    placeholder: &'static str,
-    action_label: &'static str,
-    action_icon: IconName,
-    text_sig: Signal<String>,
-    on_action: Box<dyn Fn()>,
-    on_dirty: Box<dyn Fn()>,
-) -> AnyElement {
     fluent_card(
         "p-4",
         view()
@@ -259,7 +220,7 @@ fn process_list_card_inner(
                     )
                     .child(fluent_button(
                         action_label,
-                        Some(fluent_lucide_icon(action_icon, "size-4")),
+                        Some(fluent_lucide_icon(action_icon, "")),
                         || FluentButtonStyle::Standard,
                         || false,
                         true,
@@ -269,7 +230,7 @@ fn process_list_card_inner(
             .child(fluent_textarea(
                 move || text_sig.get(),
                 placeholder,
-                "h-36",
+                144.0,
                 move |val| {
                     text_sig.set(val.to_string());
                     on_dirty();

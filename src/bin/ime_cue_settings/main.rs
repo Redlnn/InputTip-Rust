@@ -8,13 +8,12 @@ use ime_cue::config::{
     APP_USER_MODEL_ID, ARG_FROM_DAEMON, AppConfig, DaemonRuntimeState, SETTINGS_MUTEX_NAME,
     SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex,
     find_current_process_settings_window, find_daemon_window, focus_existing_settings_window,
-    focus_existing_settings_window_with_retry, init_process_app_user_model_id, notify_daemon_exit,
-    notify_daemon_open_settings,
+    focus_existing_settings_window_with_retry, notify_daemon_exit, notify_daemon_open_settings,
 };
 use ime_cue::ime::ImeRuleConfig;
 use nsh_core::{
     desktop::{
-        Backdrop, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
+        Backdrop, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowLevel,
         WindowPosition,
     },
     element::{ImageSrc, desktop},
@@ -28,12 +27,9 @@ use pages::behavior::build_behavior_page;
 use pages::gaming::build_gaming_page;
 use pages::input_method::{
     LiveImeBackgroundPoller, LiveImeSnapshot, RuleEditorSignals, build_input_method_page,
-    set_settings_window_topmost,
 };
 use pages::status::{DaemonStatusInfo, build_status_page, query_daemon_status};
-use std::cell::Cell;
 use std::env;
-use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use widgets::{
@@ -41,26 +37,19 @@ use widgets::{
     NAV_APPEARANCE_FILLED_SVG, NAV_APPEARANCE_OUTLINE_SVG, NAV_BEHAVIOR_FILLED_SVG,
     NAV_BEHAVIOR_OUTLINE_SVG, NAV_GAMING_FILLED_SVG, NAV_GAMING_OUTLINE_SVG,
     NAV_INPUT_METHOD_FILLED_SVG, NAV_INPUT_METHOD_OUTLINE_SVG, NAV_STATUS_FILLED_SVG,
-    NAV_STATUS_OUTLINE_SVG, RADIUS_SUBCARD, app_icon, build_confirm_dialog_overlay, cls,
-    fluent_card, fluent_icon_btn, fluent_lucide_icon, rgb_col,
+    NAV_STATUS_OUTLINE_SVG, RADIUS_SUBCARD, active_indicator_bar, app_icon,
+    build_confirm_dialog_overlay, cls, fluent_card, fluent_icon_btn, fluent_lucide_icon, rgb_col,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnableMenuItem, GetCursorPos, GetSystemMenu, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED,
     PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
     SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    TrackPopupMenu, WM_CLOSE, WM_SYSCOMMAND,
+    TrackPopupMenu, WM_NULL, WM_SYSCOMMAND,
 };
 
 fn main() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-    init_process_app_user_model_id();
     run_settings_window();
 }
 
@@ -165,20 +154,20 @@ impl NavSection {
 
 #[component]
 fn SettingsRoot() -> impl IntoElement {
-    theme::apply_fluent_theme();
+    let initial_accent = accent_color();
+    theme::apply_fluent_theme(initial_accent);
 
     // Hot-sync Windows accent color changes while the settings window is open.
-    let last_accent = stored(accent_color());
+    let last_accent = stored(initial_accent);
     effect(move || {
         let cur = accent_color();
         if cur != last_accent.get() {
             last_accent.replace(cur);
-            theme::apply_fluent_theme();
+            theme::apply_fluent_theme(cur);
         }
     });
 
     let initial_backdrop = theme::initial_settings_backdrop();
-    let active_backdrop = signal(initial_backdrop);
 
     let fixed_size = size(px(960.0), px(680.0));
     let mut title_bar = TitleBarOptions::default();
@@ -201,25 +190,24 @@ fn SettingsRoot() -> impl IntoElement {
         .default_position(WindowPosition::Center)
         .restore_bounds(false)
         .attributes(attrs)
-        .attributes(move || {
-            let mut a = WindowAttributes::default();
-            let cur = active_backdrop.get();
-            if cur != initial_backdrop {
-                a.backdrop = Some(cur);
-            }
-            a
-        })
-        .content(move || settings_shell(active_backdrop))
+        .content(move || settings_shell(initial_backdrop))
 }
 
-fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
+fn settings_shell(backdrop: Backdrop) -> impl IntoElement {
     let initial_cfg = AppConfig::load();
-    let cfg_sig = signal(initial_cfg.clone());
+    let anticheat_text = signal(initial_cfg.anticheat_processes.join("\n"));
+    let blacklist_text = signal(initial_cfg.blacklist_processes.join("\n"));
+    let shared_rules = Arc::new(RwLock::new(Arc::new(ImeRuleConfig::from_app_config(
+        &initial_cfg,
+    ))));
+    let cfg_sig = signal(initial_cfg);
+    let commit_rev = signal(0u64);
     let last_mtime = signal(AppConfig::config_mtime());
     let last_local_commit = signal(None::<Instant>);
     let save_error = signal(None::<String>);
     let store = ConfigStore {
         cfg: cfg_sig,
+        commit_rev,
         last_mtime,
         last_local_commit,
         save_error,
@@ -228,8 +216,6 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
     let confirm_dialog = signal(None::<ConfirmDialogKind>);
     let preview_idx = signal(0usize);
     let preview_text = signal("点击这里输入文字或移动光标，测试浮窗跟随效果".to_string());
-    let anticheat_text = signal(initial_cfg.anticheat_processes.join("\n"));
-    let blacklist_text = signal(initial_cfg.blacklist_processes.join("\n"));
     let initial_status = query_daemon_status();
     let saw_daemon_running = signal(initial_status.is_daemon_running());
     let daemon_status = signal(initial_status);
@@ -241,12 +227,12 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
     let ime_test_text = signal(String::new());
     let rule_editor = RuleEditorSignals::new();
 
-    // Share rule configuration with the background MTA IME poller via `Arc` and memoize on IME
-    // fields only so dragging appearance sliders never clones rules or locks `shared_rules`.
-    let shared_rules = Arc::new(RwLock::new(Arc::new(ImeRuleConfig::from_app_config(
-        &initial_cfg,
-    ))));
-    let ime_rules_memo = computed(move || cfg_sig.with(ImeRuleConfig::from_app_config));
+    // Gate IME rule syncing on `commit_rev` (never bumped during drag previews), so dragging
+    // appearance sliders never clones `Vec<ImeCustomRule>` or locks `shared_rules`.
+    let ime_rules_memo = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(ImeRuleConfig::from_app_config)
+    });
     {
         let shared_rules_sync = Arc::clone(&shared_rules);
         effect(move || {
@@ -257,40 +243,43 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
         });
     }
 
-    // Scope "置顶" strictly to the InputMethod page and reset on unmount.
+    // Scope "置顶" strictly to the InputMethod page using NSH's native `WindowLevel` API.
+    let win_handle = desktop::current_window();
     effect(move || {
         let should_pin = active_nav.get() == NavSection::InputMethod && monitor_pinned.get();
-        set_settings_window_topmost(should_pin);
+        let mut attrs = WindowAttributes::default();
+        attrs.level = Some(if should_pin {
+            WindowLevel::Floating
+        } else {
+            WindowLevel::Normal
+        });
+        win_handle.set(attrs);
     });
-    cleanup(|| set_settings_window_topmost(false));
 
-    // Only keep the background MTA IME worker alive while viewing InputMethod and unpaused;
-    // switching to any other page stops and joins the worker thread (0% idle CPU, zero UI COM/IPC).
+    // Only keep the background MTA IME worker alive while viewing InputMethod and unpaused
+    // (`effect` automatically cancels its `set_interval` and runs `cleanup` on re-run / unmount).
     let live_poll_active = computed(move || {
         active_nav.get() == NavSection::InputMethod && !monitor_paused.get()
     });
-    let live_poll_hook = dynamic(move || {
+    effect(move || {
         if live_poll_active.get() {
             let poller = Arc::new(LiveImeBackgroundPoller::start(Arc::clone(&shared_rules)));
             let poller_tick = Arc::clone(&poller);
             set_interval(Duration::from_millis(150), move || {
-                if let Some(snap) = poller_tick.take_latest()
-                    && live_ime.with_untracked(|cur| **cur != *snap)
-                {
+                if let Some(snap) = poller_tick.take_latest() {
                     live_ime.set(snap);
                 }
             });
             cleanup(move || poller.request_stop());
         }
-        Option::<AnyElement>::None
     });
 
-    // Detect daemon exit, sync tray toggle/preset edits & auto-pause state live.
+    // Detect daemon exit, sync tray toggle/preset edits & auto-pause state live (non-blocking read).
     set_interval(Duration::from_millis(1500), move || {
         let cur_mtime = AppConfig::config_mtime();
         if cur_mtime.is_some()
             && cur_mtime != last_mtime.get_untracked()
-            && let Some(reloaded) = AppConfig::try_load()
+            && let Some(reloaded) = AppConfig::try_load_no_retry()
         {
             last_mtime.set(cur_mtime);
             let (changed, ac_changed, bl_changed, rules_changed) = cfg_sig.with_untracked(|cur| {
@@ -312,14 +301,13 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
                     rule_editor.close();
                 }
                 cfg_sig.set(reloaded);
+                store.bump_commit_rev();
             }
         }
 
         let status = query_daemon_status();
         if status.is_daemon_running() {
-            if !saw_daemon_running.get_untracked() {
-                saw_daemon_running.set(true);
-            }
+            saw_daemon_running.set(true);
             if !store.recently_committed() {
                 let runtime_enabled = match &status.state {
                     DaemonRuntimeState::Paused => Some(false),
@@ -337,30 +325,8 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
             return;
         }
 
-        if daemon_status.with_untracked(|old| *old != status) {
-            daemon_status.set(status);
-        }
+        daemon_status.set(status);
     });
-
-    // Event-driven Mica verification: reacts to NSH's `WindowEvent::State` when the HWND
-    // becomes visible (zero timers / zero polling), falling back to solid if DWM rejects Mica.
-    if active_backdrop.get_untracked() != Backdrop::None {
-        let verified = stored(false);
-        let win = desktop::current_window();
-        effect(move || {
-            let _state = win.state();
-            if verified.get() {
-                return;
-            }
-            if let Some(hwnd) = find_current_process_settings_window() {
-                verified.replace(true);
-                let resolved = theme::verify_or_fallback_backdrop(hwnd);
-                if resolved != active_backdrop.get_untracked() {
-                    active_backdrop.set(resolved);
-                }
-            }
-        });
-    }
 
     let save_error_banner = dynamic(move || {
         save_error.get().map(|err| {
@@ -380,7 +346,7 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
                         .app_class(cls("text-xs flex-1 min-w-0")),
                 )
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::X, "size-4"),
+                    fluent_lucide_icon(IconName::X, ""),
                     false,
                     true,
                     move || save_error.set(None),
@@ -404,19 +370,18 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
         },
     );
 
+    let root_bg_class = if backdrop == Backdrop::None {
+        "bg-background text-foreground"
+    } else {
+        "bg-transparent text-foreground"
+    };
+
     view()
         .relative()
         .flex_1()
         .flex_col()
         .size_full()
-        .app_class(move || {
-            if active_backdrop.get() == Backdrop::None {
-                cls("bg-background text-foreground")
-            } else {
-                cls("bg-transparent text-foreground")
-            }
-        })
-        .child(live_poll_hook)
+        .app_class(cls(root_bg_class))
         .child(build_title_bar())
         .child(save_error_banner)
         .child(
@@ -476,7 +441,12 @@ fn settings_shell(active_backdrop: Signal<Backdrop>) -> impl IntoElement {
 }
 
 /// Shows the native Win32 window system menu (`移动 / 最小化 / 关闭`) at the cursor position.
-fn show_window_system_menu(hwnd: HWND) {
+/// MUST run on the HWND-owning `"nsh-ui"` thread via `run_on_main_thread` (Win32 thread affinity);
+/// resolves the live HWND on that thread so stale cross-thread handles are impossible.
+fn show_window_system_menu_on_ui_thread() {
+    let Some(hwnd) = find_current_process_settings_window() else {
+        return;
+    };
     unsafe {
         let hmenu = GetSystemMenu(hwnd, false);
         if hmenu.is_invalid() {
@@ -504,6 +474,8 @@ fn show_window_system_menu(hwnd: HWND) {
             hwnd,
             None,
         );
+        // KB135788: flush a benign WM_NULL after TrackPopupMenu so subsequent menu clicks register.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         if cmd.0 != 0 {
             let _ = PostMessageW(
                 Some(hwnd),
@@ -519,8 +491,8 @@ fn show_window_system_menu(hwnd: HWND) {
 /// Leaves `desktop::title_bar().right` clear for NSH's native Minimize & Close caption buttons.
 /// Supports native Win32 icon behaviors: double-click app icon to close, right-click for window menu.
 fn build_title_bar() -> AnyElement {
-    let last_icon_click: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let icon_click_ref = Rc::clone(&last_icon_click);
+    let last_icon_click = stored(None::<Instant>);
+    let win_handle = desktop::current_window();
 
     let icon_target = view()
         .w(px(28.0))
@@ -532,25 +504,17 @@ fn build_title_bar() -> AnyElement {
         .on_press(move || {
             let now = Instant::now();
             let threshold_ms = unsafe { GetDoubleClickTime() }.clamp(150, 1200) as u64;
-            if let Some(prev) = icon_click_ref.get()
+            if let Some(prev) = last_icon_click.get()
                 && now.saturating_duration_since(prev) <= Duration::from_millis(threshold_ms)
             {
-                icon_click_ref.set(None);
-                if let Some(hwnd) = find_current_process_settings_window() {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                } else {
-                    desktop::quit();
-                }
+                last_icon_click.replace(None);
+                win_handle.close();
             } else {
-                icon_click_ref.set(Some(now));
+                last_icon_click.replace(Some(now));
             }
         })
         .on_context_menu(move |_: &ContextMenuEvent| {
-            if let Some(hwnd) = find_current_process_settings_window() {
-                show_window_system_menu(hwnd);
-            }
+            drop(run_on_main_thread(show_window_system_menu_on_ui_thread));
         })
         .child(app_icon(16.0));
 
@@ -592,7 +556,7 @@ fn build_sidebar(
                 .gap_3()
                 .h(px(36.0))
                 .px_3()
-                .rounded_md()
+                .rounded_sm()
                 .cursor_pointer()
                 .app_class(move || {
                     if active.get() {
@@ -603,18 +567,7 @@ fn build_sidebar(
                 })
                 .on_press(move || active_nav.set(sec))
                 .child(dynamic(move || {
-                    active.get().then(|| {
-                        view()
-                            .absolute()
-                            .left_0()
-                            .top(px(10.0))
-                            .w(px(3.0))
-                            .h(px(16.0))
-                            .rounded_full()
-                            .pointer_events(PointerEvents::None)
-                            .app_class(cls("bg-primary"))
-                            .into_element()
-                    })
+                    active.get().then(|| active_indicator_bar(10.0, Ok(16.0)))
                 }))
                 .child(
                     svg(move || ImageSrc::svg_markup(sec.icon_svg(active.get())))
@@ -856,6 +809,7 @@ mod tests {
     fn SliderAndSwitchHarness() -> impl IntoElement {
         let store = ConfigStore {
             cfg: signal(AppConfig::default()),
+            commit_rev: signal(0),
             last_mtime: signal(None),
             last_local_commit: signal(None),
             save_error: signal(None),

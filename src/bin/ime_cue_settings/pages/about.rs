@@ -1,14 +1,12 @@
 use crate::widgets::{
-    CAPS_ARROW_SVG, ConfirmDialogKind, FluentButtonStyle, app_icon, cls, fluent_button,
-    fluent_card, fluent_icon_btn, fluent_lucide_icon, fluent_section, fluent_stack, fluent_tag,
-    page_title, svg_icon,
+    CAPS_ARROW_SVG, ConfirmDialogKind, FLUENT_TAG_CLASS, FluentButtonStyle, app_icon, cls,
+    fluent_button, fluent_card, fluent_icon_btn, fluent_lucide_icon, fluent_section, fluent_stack,
+    fluent_tag, page_title, svg_icon,
 };
 use ime_cue::config::AppConfig;
 use ime_cue::tray;
 use nsh_core::prelude::*;
-use nsh_shadcn::IconName;
-use std::cell::RefCell;
-use std::rc::Rc;
+use nsh_shadcn::{self as ui, IconName};
 use std::time::Duration;
 
 pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>) -> AnyElement {
@@ -21,24 +19,13 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
     };
 
     let copied = signal(false);
-    let copy_timer: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
-    let copy_timer_cleanup = Rc::clone(&copy_timer);
-    cleanup(move || {
-        if let Some(t) = copy_timer_cleanup.borrow_mut().take() {
-            t.cancel();
-        }
-    });
+    // `set_timeout` auto-cancels when this page's `Owner` disposes; `stored` avoids `Rc<RefCell>`.
+    let copy_timer = stored(None::<Spawned<()>>);
 
     let caps_tag = view()
         .flex_row()
-        .items_center()
         .gap_1()
-        .h(px(22.0))
-        .px_2()
-        .rounded_md()
-        .app_class(cls(
-            "border border-border bg-accent text-muted-foreground text-[11.5px] shrink-0",
-        ))
+        .app_class(cls(FLUENT_TAG_CLASS))
         .child(text("中 / a / A / EN /"))
         .child(svg_icon(CAPS_ARROW_SVG, 11.0, "shrink-0"));
 
@@ -102,7 +89,7 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
                     .min_w_0()
                     .child(fluent_lucide_icon(
                         IconName::Folder,
-                        "size-5 text-muted-foreground shrink-0",
+                        "size-5 text-muted-foreground",
                     ))
                     .child(
                         view()
@@ -136,11 +123,18 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
                     .gap_1p5()
                     .app_class(cls("shrink-0"))
                     .child(fluent_icon_btn(
-                        dynamic(move || {
+                        ui::icon(move || {
                             if copied.get() {
-                                fluent_lucide_icon(IconName::Check, "size-4 text-[#10B981]")
+                                IconName::Check
                             } else {
-                                fluent_lucide_icon(IconName::Copy, "size-4")
+                                IconName::Copy
+                            }
+                        })
+                        .app_class(move || {
+                            if copied.get() {
+                                cls("text-[#10B981]")
+                            } else {
+                                None
                             }
                         })
                         .into_element(),
@@ -149,18 +143,17 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
                         move || {
                             drop(set_clipboard_text(copy_path_str.clone()));
                             copied.set(true);
-                            if let Some(prev) = copy_timer.borrow_mut().take() {
+                            let next = set_timeout(Duration::from_millis(1600), move || {
+                                copied.set(false);
+                            });
+                            if let Some(prev) = copy_timer.replace(Some(next)) {
                                 prev.cancel();
                             }
-                            *copy_timer.borrow_mut() =
-                                Some(set_timeout(Duration::from_millis(1600), move || {
-                                    copied.set(false);
-                                }));
                         },
                     ))
                     .child(fluent_button(
                         "打开目录",
-                        Some(fluent_lucide_icon(IconName::ExternalLink, "size-4")),
+                        Some(fluent_lucide_icon(IconName::ExternalLink, "")),
                         || FluentButtonStyle::Standard,
                         || false,
                         false,
@@ -186,7 +179,7 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
                     .min_w_0()
                     .child(fluent_lucide_icon(
                         IconName::RotateCcw,
-                        "size-5 text-muted-foreground shrink-0",
+                        "size-5 text-muted-foreground",
                     ))
                     .child(
                         view()

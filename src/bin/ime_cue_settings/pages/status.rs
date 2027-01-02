@@ -126,15 +126,16 @@ pub(crate) fn build_status_page(
                         .gap_2()
                         .child(fluent_button(
                             "启用提示",
-                            Some(fluent_lucide_icon(IconName::CircleCheck, "size-4")),
+                            Some(fluent_lucide_icon(IconName::CircleCheck, "")),
                             || FluentButtonStyle::Accent,
                             move || is_auto_paused.get() || cfg_sig.with(|c| c.enabled),
                             false,
                             move || {
-                                store.commit(|c| c.enabled = true);
-                                daemon_status.set(DaemonStatusInfo::from_runtime(
-                                    DaemonRuntimeState::Running,
-                                ));
+                                if store.commit(|c| c.enabled = true) {
+                                    daemon_status.set(DaemonStatusInfo::from_runtime(
+                                        DaemonRuntimeState::Running,
+                                    ));
+                                }
                             },
                         ))
                         .child(fluent_button(
@@ -144,16 +145,17 @@ pub(crate) fn build_status_page(
                             move || is_auto_paused.get() || cfg_sig.with(|c| !c.enabled),
                             false,
                             move || {
-                                store.commit(|c| c.enabled = false);
-                                daemon_status.set(DaemonStatusInfo::from_runtime(
-                                    DaemonRuntimeState::Paused,
-                                ));
+                                if store.commit(|c| c.enabled = false) {
+                                    daemon_status.set(DaemonStatusInfo::from_runtime(
+                                        DaemonRuntimeState::Paused,
+                                    ));
+                                }
                             },
                         )),
                 )
                 .child(fluent_button(
                     "退出程序",
-                    Some(fluent_lucide_icon(IconName::LogOut, "size-4")),
+                    Some(fluent_lucide_icon(IconName::LogOut, "")),
                     || FluentButtonStyle::DangerText,
                     || false,
                     false,
@@ -170,7 +172,7 @@ pub(crate) fn build_status_page(
                 .pt_4()
                 .child(fluent_button(
                     "启动后台服务",
-                    Some(fluent_lucide_icon(IconName::CircleCheck, "size-4")),
+                    Some(fluent_lucide_icon(IconName::CircleCheck, "")),
                     || FluentButtonStyle::Accent,
                     || false,
                     false,
@@ -178,7 +180,7 @@ pub(crate) fn build_status_page(
                 ))
                 .child(fluent_button(
                     "退出设置",
-                    Some(fluent_lucide_icon(IconName::LogOut, "size-4")),
+                    Some(fluent_lucide_icon(IconName::LogOut, "")),
                     || FluentButtonStyle::DangerText,
                     || false,
                     false,
@@ -218,7 +220,9 @@ pub(crate) fn build_status_page(
                 "开机自动启动",
                 Some("随 Windows 登录自动在系统托盘启动 ImeCue 后台服务"),
                 move || cfg_sig.with(|c| c.launch_at_startup),
-                move |v| store.commit_with_autostart(|c| c.launch_at_startup = v),
+                move |v| {
+                    store.commit_with_autostart(|c| c.launch_at_startup = v);
+                },
             ),
         ))
         .into_element()

@@ -1,9 +1,9 @@
 use super::monitor::LiveImeSnapshot;
 use super::target_toggle_pair;
 use crate::widgets::{
-    ConfigStore, FLUENT_CARD_CLASS, FluentButtonStyle, cls, fluent_accent_tag, fluent_button,
-    fluent_chip, fluent_icon_btn, fluent_lucide_icon, fluent_section, fluent_text_input,
-    native_switch, rgb_col,
+    ConfigStore, FLUENT_CARD_CLASS, FluentButtonStyle, active_indicator_bar, cls,
+    fluent_accent_tag, fluent_button, fluent_chip, fluent_icon_btn, fluent_lucide_icon,
+    fluent_section, fluent_text_input, native_switch, rgb_col,
 };
 use ime_cue::config::{ImeCustomRule, ImeRuleTarget};
 use ime_cue::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
@@ -83,19 +83,13 @@ impl RuleEditorSignals {
         if cur == Some(removed) {
             self.close();
         } else {
-            let next = remap_index_on_remove(cur, removed);
-            if next != cur {
-                self.editing_index.set(next);
-            }
+            self.editing_index.set(remap_index_on_remove(cur, removed));
         }
     }
 
     fn on_rules_swapped(self, a: usize, b: usize) {
         let cur = self.editing_index.get_untracked();
-        let next = remap_index_on_swap(cur, a, b);
-        if next != cur {
-            self.editing_index.set(next);
-        }
+        self.editing_index.set(remap_index_on_swap(cur, a, b));
     }
 }
 
@@ -105,11 +99,19 @@ pub(crate) fn build_custom_ime_rules_card(
     editor: RuleEditorSignals,
 ) -> AnyElement {
     let cfg_sig = store.cfg;
-    let rules_memo = computed(move || cfg_sig.with(|c| c.ime_custom_rules.clone()));
+    let commit_rev = store.commit_rev;
+    // Key rows by stable slot index (`0..len`) gated on `commit_rev` so dragging appearance
+    // sliders never clones `Vec<ImeCustomRule>` and toggling a rule switch preserves its 150ms
+    // thumb animation in place.
+    let rule_count = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(|c| c.ime_custom_rules.len())
+    });
+    let rule_indices = computed(move || (0..rule_count.get()).collect::<Vec<usize>>());
 
     let add_btn = fluent_button(
         "添加规则",
-        Some(fluent_lucide_icon(IconName::Plus, "size-4")),
+        Some(fluent_lucide_icon(IconName::Plus, "")),
         || FluentButtonStyle::Accent,
         || false,
         false,
@@ -132,9 +134,8 @@ pub(crate) fn build_custom_ime_rules_card(
                 .then(|| build_inline_rule_editor(store, live_ime, editor))
         }))
         .child(dynamic(move || {
-            let rules = rules_memo.get();
-            if rules.is_empty() {
-                return view()
+            (rule_count.get() == 0).then(|| {
+                view()
                     .flex_col()
                     .items_center()
                     .justify_center()
@@ -150,17 +151,16 @@ pub(crate) fn build_custom_ime_rules_card(
                         text("常见主流输入法已由下方内置特征表自动适配；若遇到特殊输入法，可点击上方“捕获当前码值”或“添加规则”快速覆盖。")
                             .app_class(cls("text-xs text-muted-foreground")),
                     )
-                    .into_element();
-            }
-
-            let total = rules.len();
-            let rows: Vec<AnyElement> = rules
-                .into_iter()
-                .enumerate()
-                .map(|(idx, rule)| build_custom_rule_row(store, live_ime, editor, idx, total, rule))
-                .collect();
-            view().flex_col().children(rows).into_element()
+                    .into_element()
+            })
         }))
+        .child(each(
+            move || rule_indices.get(),
+            |idx| *idx,
+            move |idx_sig, _| {
+                build_custom_rule_row(store, live_ime, editor, idx_sig.get_untracked(), rule_count)
+            },
+        ))
         .into_element();
 
     fluent_section(
@@ -186,27 +186,6 @@ fn code_rule_field(
     err_memo: Memo<Option<&'static str>>,
     presets: &'static [(&'static str, &'static str)],
     on_fill: impl Fn() + 'static,
-) -> AnyElement {
-    code_rule_field_inner(
-        title,
-        fill_label,
-        placeholder,
-        rule_sig,
-        err_memo,
-        presets,
-        Box::new(on_fill),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn code_rule_field_inner(
-    title: &'static str,
-    fill_label: &'static str,
-    placeholder: &'static str,
-    rule_sig: Signal<String>,
-    err_memo: Memo<Option<&'static str>>,
-    presets: &'static [(&'static str, &'static str)],
-    on_fill: Box<dyn Fn()>,
 ) -> AnyElement {
     let chips: Vec<AnyElement> = presets
         .iter()
@@ -326,6 +305,10 @@ fn build_inline_rule_editor(
     let has_err = computed(move || open_err.get().is_some() || conv_err.get().is_some());
 
     let draft_match_text = computed(move || {
+        // Short-circuit invalid syntax BEFORE subscribing to `live_ime` or re-running validation.
+        if has_err.get() {
+            return ("规则表达式格式有误".to_string(), false);
+        }
         let target = editor.target.get();
         live_ime.with(|snap| {
             editor.ime_filter.with(|filter| {
@@ -344,16 +327,7 @@ fn build_inline_rule_editor(
         .gap_3()
         .p_4()
         .app_class(cls("border-b border-border bg-muted"))
-        .child(
-            view()
-                .absolute()
-                .left_0()
-                .top(px(10.0))
-                .bottom(px(10.0))
-                .w(px(3.0))
-                .pointer_events(PointerEvents::None)
-                .app_class(cls("rounded-r-full bg-primary")),
-        )
+        .child(active_indicator_bar(10.0, Err(10.0)))
         .child(
             view()
                 .flex_row()
@@ -368,7 +342,7 @@ fn build_inline_rule_editor(
                     .app_class(cls("text-sm text-foreground")),
                 )
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::X, "size-4"),
+                    fluent_lucide_icon(IconName::X, ""),
                     false,
                     true,
                     move || editor.close(),
@@ -496,7 +470,7 @@ fn build_inline_rule_editor(
                         ))
                         .child(fluent_button(
                             "保存规则",
-                            Some(fluent_lucide_icon(IconName::Check, "size-4")),
+                            Some(fluent_lucide_icon(IconName::Check, "")),
                             || FluentButtonStyle::Accent,
                             move || has_err.get(),
                             true,
@@ -530,28 +504,60 @@ fn build_custom_rule_row(
     live_ime: Signal<Arc<LiveImeSnapshot>>,
     editor: RuleEditorSignals,
     idx: usize,
-    total: usize,
-    rule: ImeCustomRule,
+    rule_count: Memo<usize>,
 ) -> AnyElement {
+    let cfg_sig = store.cfg;
+    let commit_rev = store.commit_rev;
     let is_live_hit = computed(move || live_ime.with(|s| s.matched_rule_idx == Some(idx)));
-    let scope_label = if rule.ime_filter.is_empty() {
-        "全部中文输入法".to_string()
-    } else {
-        rule.ime_filter.clone()
-    };
-    let rule_spec = format!(
-        "open: {}  ·  conv: {}",
-        describe_code_rule(&rule.open_rule),
-        describe_code_rule(&rule.conv_rule)
-    );
-    let badge_rgb = store.cfg.with_untracked(|c| match rule.target {
-        ImeRuleTarget::Cn => c.color_cn,
-        ImeRuleTarget::En => c.color_en,
+    let is_enabled = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(|c| c.ime_custom_rules.get(idx).is_some_and(|r| r.enabled))
     });
-    let rule_for_edit = rule.clone();
-    let is_enabled = rule.enabled;
-
-    let divider = if idx > 0 { "border-t border-border" } else { "" };
+    let target_memo = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(|c| {
+            c.ime_custom_rules
+                .get(idx)
+                .map_or(ImeRuleTarget::Cn, |r| r.target)
+        })
+    });
+    // Reactive badge color stays in sync even after external `config.toml` reloads.
+    let badge_rgb = computed(move || {
+        let target = target_memo.get();
+        cfg_sig.with(|c| match target {
+            ImeRuleTarget::Cn => c.color_cn,
+            ImeRuleTarget::En => c.color_en,
+        })
+    });
+    let scope_label = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(|c| {
+            c.ime_custom_rules
+                .get(idx)
+                .filter(|r| !r.ime_filter.is_empty())
+                .map_or_else(
+                    || SharedString::from("全部中文输入法"),
+                    |r| SharedString::from(r.ime_filter.clone()),
+                )
+        })
+    });
+    let rule_spec = computed(move || {
+        let _ = commit_rev.get();
+        cfg_sig.with_untracked(|c| {
+            c.ime_custom_rules.get(idx).map_or_else(
+                || SharedString::from(""),
+                |r| {
+                    SharedString::from(format!(
+                        "open: {}  ·  conv: {}",
+                        describe_code_rule(&r.open_rule),
+                        describe_code_rule(&r.conv_rule)
+                    ))
+                },
+            )
+        })
+    });
+    let can_move_down = computed(move || idx + 1 < rule_count.get());
+    let has_divider = idx > 0;
 
     view()
         .relative()
@@ -563,32 +569,23 @@ fn build_custom_rule_row(
         .px_4()
         .py_3()
         .app_class(move || {
-            if is_live_hit.get() {
-                Some(SharedString::from(format!(
-                    "{divider} bg-primary/6 transition-colors"
-                )))
-            } else if !is_enabled {
-                Some(SharedString::from(format!(
-                    "{divider} bg-transparent opacity-55 transition-colors"
-                )))
-            } else {
-                Some(SharedString::from(format!(
-                    "{divider} bg-transparent hover:bg-accent/45 transition-colors"
-                )))
-            }
+            cls(match (has_divider, is_live_hit.get(), is_enabled.get()) {
+                (true, true, _) => "border-t border-border bg-primary/6 transition-colors",
+                (false, true, _) => "bg-primary/6 transition-colors",
+                (true, false, false) => {
+                    "border-t border-border bg-transparent opacity-55 transition-colors"
+                }
+                (false, false, false) => "bg-transparent opacity-55 transition-colors",
+                (true, false, true) => {
+                    "border-t border-border bg-transparent hover:bg-accent/45 transition-colors"
+                }
+                (false, false, true) => "bg-transparent hover:bg-accent/45 transition-colors",
+            })
         })
         .child(dynamic(move || {
-            is_live_hit.get().then(|| {
-                view()
-                    .absolute()
-                    .left_0()
-                    .top(px(10.0))
-                    .bottom(px(10.0))
-                    .w(px(3.0))
-                    .pointer_events(PointerEvents::None)
-                    .app_class(cls("rounded-r-full bg-primary"))
-                    .into_element()
-            })
+            is_live_hit
+                .get()
+                .then(|| active_indicator_bar(10.0, Err(10.0)))
         }))
         .child(
             view()
@@ -603,7 +600,7 @@ fn build_custom_rule_row(
                         .app_class(cls("text-xs font-mono text-muted-foreground w-5 shrink-0")),
                 )
                 .child(native_switch(
-                    move || rule.enabled,
+                    move || is_enabled.get(),
                     move |v| {
                         store.commit(|c| {
                             if let Some(r) = c.ime_custom_rules.get_mut(idx) {
@@ -616,13 +613,13 @@ fn build_custom_rule_row(
                     view()
                         .w(px(26.0))
                         .h(px(22.0))
-                        .rounded_md()
+                        .rounded_sm()
                         .items_center()
                         .justify_center()
                         .app_class(cls("shrink-0"))
-                        .bg(rgb_col(badge_rgb))
+                        .bg(move || rgb_col(badge_rgb.get()))
                         .child(
-                            text(rule.target.short_glyph())
+                            text(move || target_memo.get().short_glyph())
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb_col([255, 255, 255]))
                                 .app_class(cls("text-xs")),
@@ -640,7 +637,7 @@ fn build_custom_rule_row(
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    text(scope_label)
+                                    text(move || scope_label.get())
                                         .font_weight(FontWeight::MEDIUM)
                                         .app_class(cls("text-[13px] text-foreground truncate")),
                                 )
@@ -649,7 +646,7 @@ fn build_custom_rule_row(
                                 })),
                         )
                         .child(
-                            text(rule_spec)
+                            text(move || rule_spec.get())
                                 .app_class(cls("text-xs font-mono text-muted-foreground truncate")),
                         ),
                 ),
@@ -661,7 +658,7 @@ fn build_custom_rule_row(
                 .gap_0p5()
                 .app_class(cls("shrink-0"))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::ArrowUp, "size-4"),
+                    fluent_lucide_icon(IconName::ArrowUp, ""),
                     idx == 0,
                     true,
                     move || {
@@ -675,31 +672,39 @@ fn build_custom_rule_row(
                         }
                     },
                 ))
+                .child(dynamic(move || {
+                    fluent_icon_btn(
+                        fluent_lucide_icon(IconName::ArrowDown, ""),
+                        !can_move_down.get(),
+                        true,
+                        move || {
+                            let mut swapped = false;
+                            store.commit(|c| {
+                                if idx + 1 < c.ime_custom_rules.len() {
+                                    c.ime_custom_rules.swap(idx, idx + 1);
+                                    swapped = true;
+                                }
+                            });
+                            if swapped {
+                                editor.on_rules_swapped(idx, idx + 1);
+                            }
+                        },
+                    )
+                }))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::ArrowDown, "size-4"),
-                    idx + 1 >= total,
+                    fluent_lucide_icon(IconName::SquarePen, ""),
+                    false,
                     true,
                     move || {
-                        let mut swapped = false;
-                        store.commit(|c| {
-                            if idx + 1 < c.ime_custom_rules.len() {
-                                c.ime_custom_rules.swap(idx, idx + 1);
-                                swapped = true;
-                            }
-                        });
-                        if swapped {
-                            editor.on_rules_swapped(idx, idx + 1);
+                        let rule_opt =
+                            cfg_sig.with_untracked(|c| c.ime_custom_rules.get(idx).cloned());
+                        if let Some(r) = rule_opt {
+                            editor.open_edit(idx, &r);
                         }
                     },
                 ))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::SquarePen, "size-4"),
-                    false,
-                    true,
-                    move || editor.open_edit(idx, &rule_for_edit),
-                ))
-                .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::Trash2, "size-4 text-destructive"),
+                    fluent_lucide_icon(IconName::Trash2, "text-destructive"),
                     false,
                     true,
                     move || {
