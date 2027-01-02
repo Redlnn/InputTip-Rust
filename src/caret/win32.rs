@@ -5,9 +5,7 @@ use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromWindow, IAccessible, ObjectFromLresult,
-};
+use windows::Win32::UI::Accessibility::{IAccessible, ObjectFromLresult};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
@@ -157,28 +155,21 @@ pub(super) fn extract_msaa_caret(hwnd: HWND) -> Option<ScreenRect> {
         return None;
     }
 
-    if res != 0 {
-        let mut raw: *mut c_void = null_mut();
-        let ok = unsafe {
-            ObjectFromLresult(
-                LRESULT(res as isize),
-                &IAccessible::IID,
-                WPARAM(0),
-                &mut raw,
-            )
-            .is_ok()
-        };
-        if ok && !raw.is_null() {
-            let acc = unsafe { IAccessible::from_raw(raw) };
-            return read_accessible_caret_rect(&acc);
-        }
+    if res == 0 || (res as isize) < 0 {
+        // 0 = default Win32 caret proxy (GetGUIThreadInfo, already queried in Stage 1);
+        // negative LRESULT = COM error HRESULT per MSDN WM_GETOBJECT spec (never pass to ObjectFromLresult).
         return None;
     }
 
-    // Window replied promptly with 0 (default Win32 caret proxy): safe to ask oleacc for OBJID_CARET.
     let mut raw: *mut c_void = null_mut();
     let ok = unsafe {
-        AccessibleObjectFromWindow(hwnd, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw).is_ok()
+        ObjectFromLresult(
+            LRESULT(res as isize),
+            &IAccessible::IID,
+            WPARAM(0),
+            &mut raw,
+        )
+        .is_ok()
     };
     if ok && !raw.is_null() {
         let acc = unsafe { IAccessible::from_raw(raw) };

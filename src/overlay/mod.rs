@@ -279,6 +279,7 @@ pub struct BadgeOverlay {
     hold_ms: u32,
     is_shown: bool,
     shadow_shown: bool,
+    vsync_driven: bool,
     phase: AnimPhase,
 }
 
@@ -415,8 +416,34 @@ impl BadgeOverlay {
             hold_ms: 1200,
             is_shown: false,
             shadow_shown: false,
+            vsync_driven: false,
             phase: AnimPhase::Hidden,
         })
+    }
+
+    /// Coordinates animation ownership with `MouseFollowPacer`: while VSync drives mouse-follow
+    /// frames, suppress `TIMER_ID_ANIM` to avoid competing double `UpdateLayeredWindow` calls.
+    pub fn set_vsync_driven(&mut self, timer_owner: HWND, driven: bool) {
+        if self.vsync_driven == driven {
+            return;
+        }
+        self.vsync_driven = driven;
+        unsafe {
+            if driven {
+                let _ = KillTimer(Some(timer_owner), TIMER_ID_ANIM);
+            } else if self.is_animating() {
+                let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, 8, None);
+            }
+        }
+    }
+
+    #[inline]
+    fn arm_anim_timer(&self, timer_owner: HWND, interval_ms: u32) {
+        if !self.vsync_driven {
+            unsafe {
+                let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, interval_ms, None);
+            }
+        }
     }
 
     /// Invalidates cached Windows light/dark theme and monitor geometry/DPI detection so the
@@ -428,13 +455,13 @@ impl BadgeOverlay {
         self.cached_monitor = None;
     }
 
-    fn effective_font_family(&mut self, cfg: &AppConfig) -> String {
+    fn effective_font_family<'a>(&'a mut self, cfg: &'a AppConfig) -> &'a str {
         if !cfg.font_family.is_empty() {
-            cfg.font_family.clone()
+            cfg.font_family.as_str()
         } else {
             self.cached_system_font
                 .get_or_insert_with(resolve_system_ui_font)
-                .clone()
+                .as_str()
         }
     }
 
@@ -590,20 +617,14 @@ impl BadgeOverlay {
                         .is_ok()
                 }
                 SystemBackdropSupport::MicaOnly => {
+                    // Win11 21H2 (22000..22620) only supports attribute 1029 (attribute 38 arrived in 22H2).
                     DwmSetWindowAttribute(
                         self.hwnd,
-                        DWMWINDOWATTRIBUTE(38),
-                        &sbt_mica as *const _ as *const c_void,
+                        DWMWINDOWATTRIBUTE(1029),
+                        &mica_21h2_on as *const _ as *const c_void,
                         size_of::<i32>() as u32,
                     )
                     .is_ok()
-                        || DwmSetWindowAttribute(
-                            self.hwnd,
-                            DWMWINDOWATTRIBUTE(1029),
-                            &mica_21h2_on as *const _ as *const c_void,
-                            size_of::<i32>() as u32,
-                        )
-                        .is_ok()
                 }
                 SystemBackdropSupport::Unsupported => false,
             };
@@ -877,27 +898,53 @@ impl BadgeOverlay {
             dpi_scale,
         );
 
-        let font_family = self.effective_font_family(cfg);
-        let key = RenderKey {
-            text,
-            is_caps_arrow,
-            bg,
-            fg: visual.effective_fg,
-            theme: cfg.theme,
-            system_material_active: self.system_material_active,
-            dwm_native_border: self.dwm_native_border,
-            inner_border: cfg.inner_border,
-            is_dark,
-            dpi,
-            badge_height_deci: (cfg.badge_height * 10.0).round() as u32,
-            font_family,
-            font_size_deci: (cfg.font_size * 10.0).round() as u32,
-            aspect_ratio_milli: (cfg.aspect_ratio * 1000.0).round() as u32,
-            corner_radius_milli: (cfg.corner_radius * 1000.0).round() as u32,
+        let badge_height_deci = (cfg.badge_height * 10.0).round() as u32;
+        let font_size_deci = (cfg.font_size * 10.0).round() as u32;
+        let aspect_ratio_milli = (cfg.aspect_ratio * 1000.0).round() as u32;
+        let corner_radius_milli = (cfg.corner_radius * 1000.0).round() as u32;
+        let system_material_active = self.system_material_active;
+        let dwm_native_border = self.dwm_native_border;
+        let inner_border = cfg.inner_border;
+        let theme = cfg.theme;
+
+        let font_family_matches = |k: &RenderKey, font_family: &str| {
+            k.text == text
+                && k.is_caps_arrow == is_caps_arrow
+                && k.bg == bg
+                && k.fg == visual.effective_fg
+                && k.theme == theme
+                && k.system_material_active == system_material_active
+                && k.dwm_native_border == dwm_native_border
+                && k.inner_border == inner_border
+                && k.is_dark == is_dark
+                && k.dpi == dpi
+                && k.badge_height_deci == badge_height_deci
+                && k.font_size_deci == font_size_deci
+                && k.aspect_ratio_milli == aspect_ratio_milli
+                && k.corner_radius_milli == corner_radius_milli
+                && k.font_family == font_family
         };
 
-        if self.active_key.as_ref() != Some(&key) {
-            if let Some(hit_idx) = self.badge_cache.iter().position(|c| c.key == key) {
+        // Ensure system font cache is populated before borrowing `self.active_key` / `badge_cache`.
+        if cfg.font_family.is_empty() && self.cached_system_font.is_none() {
+            let _ = self.effective_font_family(cfg);
+        }
+        let font_family_ref = if !cfg.font_family.is_empty() {
+            cfg.font_family.as_str()
+        } else {
+            self.cached_system_font.as_deref().unwrap_or("Segoe UI")
+        };
+
+        if self
+            .active_key
+            .as_ref()
+            .is_none_or(|k| !font_family_matches(k, font_family_ref))
+        {
+            if let Some(hit_idx) = self
+                .badge_cache
+                .iter()
+                .position(|c| font_family_matches(&c.key, font_family_ref))
+            {
                 if hit_idx != 0 {
                     let entry = self.badge_cache.remove(hit_idx);
                     self.badge_cache.insert(0, entry);
@@ -914,11 +961,30 @@ impl BadgeOverlay {
                     return false;
                 };
                 surf.buf.copy_from_slice(&self.badge_cache[0].pixels);
-                if !self.sync_external_shadow(&key, card_w, card_h) {
+                let hit_key = self.badge_cache[0].key.clone();
+                if !self.sync_external_shadow(&hit_key, card_w, card_h) {
                     self.active_key = None;
                     return false;
                 }
+                self.active_key = Some(hit_key);
             } else {
+                let key = RenderKey {
+                    text,
+                    is_caps_arrow,
+                    bg,
+                    fg: visual.effective_fg,
+                    theme,
+                    system_material_active,
+                    dwm_native_border,
+                    inner_border,
+                    is_dark,
+                    dpi,
+                    badge_height_deci,
+                    font_family: font_family_ref.to_owned(),
+                    font_size_deci,
+                    aspect_ratio_milli,
+                    corner_radius_milli,
+                };
                 if !self.render_surface(&key, &visual) {
                     self.active_key = None;
                     return false;
@@ -942,8 +1008,8 @@ impl BadgeOverlay {
                         pixels: recycled,
                     },
                 );
+                self.active_key = Some(key);
             }
-            self.active_key = Some(key);
             self.last_committed = None;
         }
         self.last_status = Some(status);
@@ -1007,14 +1073,7 @@ impl BadgeOverlay {
                     duration_ms: 80.0,
                 };
                 self.commit_layered_frame(start_alpha, self.float_px, true);
-                // When driven by DWM VSync (mouse follow), VSync ticks FadeIn smoothly; keep
-                // TIMER_ID_ANIM as a low-cost backup in case VSync is unavailable.
-                let _ = SetTimer(
-                    Some(timer_owner),
-                    TIMER_ID_ANIM,
-                    if no_float { 16 } else { 8 },
-                    None,
-                );
+                self.arm_anim_timer(timer_owner, if no_float { 16 } else { 8 });
             }
         }
     }
@@ -1146,8 +1205,8 @@ impl BadgeOverlay {
                 from_alpha: self.current_alpha.max(0.05),
                 drift_px: 0,
             };
-            let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, 8, None);
         }
+        self.arm_anim_timer(timer_owner, 8);
     }
 
     pub fn fade_out_normal(&mut self, timer_owner: HWND) {
@@ -1167,8 +1226,8 @@ impl BadgeOverlay {
                 from_alpha: self.current_alpha.max(0.06),
                 drift_px,
             };
-            let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, 8, None);
         }
+        self.arm_anim_timer(timer_owner, 8);
     }
 
     pub fn hide_immediate(&mut self, timer_owner: HWND) {
@@ -1209,7 +1268,7 @@ impl BadgeOverlay {
                     from_alpha: self.current_alpha.max(0.1),
                     drift_px,
                 };
-                let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, 8, None);
+                self.arm_anim_timer(timer_owner, 8);
             }
         }
     }

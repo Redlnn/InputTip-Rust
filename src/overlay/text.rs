@@ -1,5 +1,5 @@
 use super::sdf::{RectF, SurfaceMut, blend_over};
-use ime_cue::config::{BadgeTheme, relative_luminance, resolve_system_ui_font};
+use ime_cue::config::{BadgeTheme, relative_luminance};
 use std::ffi::c_void;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -237,12 +237,7 @@ impl TextFormatCache {
         }) {
             return self.slots[pos].as_ref().map(|c| &c.format);
         }
-        let effective_family: std::borrow::Cow<'_, str> = if font_family.trim().is_empty() {
-            std::borrow::Cow::Owned(resolve_system_ui_font())
-        } else {
-            std::borrow::Cow::Borrowed(font_family)
-        };
-        let wide_family: Vec<u16> = effective_family
+        let wide_family: Vec<u16> = font_family
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();

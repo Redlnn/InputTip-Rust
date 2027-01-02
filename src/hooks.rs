@@ -49,10 +49,11 @@ fn classify_active_watch_event(
     event: u32,
     hwnd_raw: isize,
     id_object: i32,
+    id_child: i32,
     watched_fg: isize,
     watched_focus: isize,
 ) -> Option<OverlayWatchEvent> {
-    if watched_fg == 0 && watched_focus == 0 {
+    if (watched_fg == 0 && watched_focus == 0) || id_child != 0 {
         return None;
     }
     let matches_fg = watched_fg != 0 && hwnd_raw == watched_fg;
@@ -85,13 +86,14 @@ unsafe extern "system" fn active_watch_event_proc(
     event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
     let fg = WATCHED_FG_HWND_RAW.load(Ordering::Relaxed);
     let focus = WATCHED_FOCUS_HWND_RAW.load(Ordering::Relaxed);
-    let Some(watch_ev) = classify_active_watch_event(event, hwnd.0 as isize, id_object, fg, focus)
+    let Some(watch_ev) =
+        classify_active_watch_event(event, hwnd.0 as isize, id_object, id_child, fg, focus)
     else {
         return;
     };
@@ -498,7 +500,7 @@ impl RawInputTracker {
         flags: u16,
         async_mods: u8,
     ) -> RawInputAction {
-        self.process_key_event_lazy(vk, make_code, flags, || async_mods)
+        self.process_key_event_lazy(vk, make_code, flags, |_| async_mods)
     }
 
     fn process_key_event_lazy(
@@ -506,7 +508,7 @@ impl RawInputTracker {
         vk: u16,
         make_code: u16,
         flags: u16,
-        get_async_mods: impl FnOnce() -> u8,
+        get_async_mods: impl FnOnce(u8) -> u8,
     ) -> RawInputAction {
         let is_up = (flags & (RI_KEY_BREAK as u16)) != 0;
         let is_e0 = (flags & (RI_KEY_E0 as u16)) != 0;
@@ -561,7 +563,7 @@ impl RawInputTracker {
             let was_clean = !self.dirty_combo;
             self.held_mods &= !mod_bit;
             // Self-heal only if another modifier still appears stuck (avoids syscalls on solo Shift up)
-            if self.held_mods != 0 && get_async_mods() == 0 {
+            if self.held_mods != 0 && get_async_mods(0) == 0 {
                 self.held_mods = 0;
             }
             if self.held_mods == 0 {
@@ -579,7 +581,7 @@ impl RawInputTracker {
             return RawInputAction::None;
         }
 
-        let effective_mods = self.held_mods | get_async_mods();
+        let effective_mods = self.held_mods | get_async_mods(self.held_mods);
 
         // 3. Space key: Ctrl+Space / Win+Space / Shift+Space toggles IME; plain Space is typing
         if vk == 0x20 {
@@ -694,7 +696,6 @@ fn is_typing_vkey(vk: u16) -> bool {
     matches!(
         vk,
         0x08 // Backspace
-        | 0x0D // Enter
         | 0x2E // Delete
         | 0x30..=0x39 // 0-9
         | 0x41..=0x5A // A-Z
@@ -704,20 +705,22 @@ fn is_typing_vkey(vk: u16) -> bool {
     )
 }
 
-fn query_async_modifier_mask() -> u8 {
+fn query_async_modifier_mask(already_held: u8) -> u8 {
     unsafe {
         let down = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
         let mut mask = 0u8;
-        if down(VK_SHIFT.0 as i32) {
+        if (already_held & MOD_SHIFT_ANY) == 0 && down(VK_SHIFT.0 as i32) {
             mask |= MOD_SHIFT_ANY;
         }
-        if down(VK_CONTROL.0 as i32) {
+        if (already_held & MOD_CTRL_ANY) == 0 && down(VK_CONTROL.0 as i32) {
             mask |= MOD_CTRL_ANY;
         }
-        if down(VK_MENU.0 as i32) {
+        if (already_held & MOD_ALT_ANY) == 0 && down(VK_MENU.0 as i32) {
             mask |= MOD_ALT_ANY;
         }
-        if down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32) {
+        if (already_held & MOD_WIN_ANY) == 0
+            && (down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32))
+        {
             mask |= MOD_WIN_ANY;
         }
         mask
@@ -897,47 +900,78 @@ mod tests {
         let focus = 0x2000isize;
         let other = 0x3000isize;
 
-        // Window destroyed / hidden / minimized / moved -> InstantHide
+        // Window destroyed / hidden / minimized / moved -> InstantHide (CHILDID_SELF == 0 only)
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, 0, fg, focus),
             Some(OverlayWatchEvent::InstantHide)
         );
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_HIDE, focus, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(EVENT_OBJECT_HIDE, focus, OBJID_WINDOW.0, 0, fg, focus),
             Some(OverlayWatchEvent::InstantHide)
         );
         assert_eq!(
-            classify_active_watch_event(EVENT_SYSTEM_MINIMIZESTART, fg, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(
+                EVENT_SYSTEM_MINIMIZESTART,
+                fg,
+                OBJID_WINDOW.0,
+                0,
+                fg,
+                focus
+            ),
             Some(OverlayWatchEvent::InstantHide)
         );
         assert_eq!(
-            classify_active_watch_event(EVENT_SYSTEM_MOVESIZESTART, fg, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(
+                EVENT_SYSTEM_MOVESIZESTART,
+                fg,
+                OBJID_WINDOW.0,
+                0,
+                fg,
+                focus
+            ),
             Some(OverlayWatchEvent::InstantHide)
+        );
+
+        // Child MSAA/NC events (`id_child != 0`) must NEVER falsely dismiss the overlay
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_HIDE, fg, OBJID_WINDOW.0, 3, fg, focus),
+            None
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, focus, OBJID_WINDOW.0, 1, fg, focus),
+            None
         );
 
         // Unrelated child/sibling window in the same process is ignored for OBJID_WINDOW
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_DESTROY, other, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, other, OBJID_WINDOW.0, 0, fg, focus),
             None
         );
 
         // Caret hide/destroy or top-level window title change -> VerifyInput
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_HIDE, other, OBJID_CARET.0, fg, focus),
+            classify_active_watch_event(EVENT_OBJECT_HIDE, other, OBJID_CARET.0, 0, fg, focus),
             Some(OverlayWatchEvent::VerifyInput)
         );
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_NAMECHANGE, fg, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(EVENT_OBJECT_NAMECHANGE, fg, OBJID_WINDOW.0, 0, fg, focus),
             Some(OverlayWatchEvent::VerifyInput)
         );
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_NAMECHANGE, focus, OBJID_WINDOW.0, fg, focus),
+            classify_active_watch_event(
+                EVENT_OBJECT_NAMECHANGE,
+                focus,
+                OBJID_WINDOW.0,
+                0,
+                fg,
+                focus
+            ),
             None
         );
 
         // Disabled watcher (0, 0) emits nothing
         assert_eq!(
-            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, 0, 0),
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, 0, 0, 0),
             None
         );
     }

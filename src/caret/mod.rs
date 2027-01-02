@@ -12,7 +12,7 @@ use ime_cue::ime::{
 use ime_cue::logger;
 use ime_cue::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone)]
 pub struct WorkerGuardConfig {
-    pub blacklist_processes: Vec<String>,
+    pub blacklist_processes: HashSet<String>,
     pub pause_on_fullscreen: bool,
     pub pause_on_mouse_lock: bool,
     pub allows_mouse_fallback: bool,
@@ -55,7 +55,11 @@ pub struct WorkerGuardConfig {
 impl WorkerGuardConfig {
     pub fn from_app_config(cfg: &AppConfig) -> Self {
         Self {
-            blacklist_processes: cfg.blacklist_processes.clone(),
+            blacklist_processes: cfg
+                .blacklist_processes
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
             pause_on_fullscreen: cfg.pause_on_fullscreen,
             pause_on_mouse_lock: cfg.pause_on_mouse_lock,
             allows_mouse_fallback: cfg.anchor_target.allows_mouse_fallback(),
@@ -69,10 +73,11 @@ impl WorkerGuardConfig {
             return false;
         }
         is_builtin_blacklisted_process(process_name)
-            || self
-                .blacklist_processes
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(process_name))
+            || self.blacklist_processes.contains(process_name)
+            || (process_name.bytes().any(|b| b.is_ascii_uppercase())
+                && self
+                    .blacklist_processes
+                    .contains(&process_name.to_ascii_lowercase()))
     }
 }
 
@@ -85,7 +90,7 @@ pub enum KvmPrecheckOutcome {
     KvmInputSettled(u32),
 }
 
-pub fn query_last_input_tick() -> Option<u32> {
+fn query_last_input_tick() -> Option<u32> {
     let mut lii = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -305,6 +310,7 @@ pub fn spawn_caret_worker(
             };
 
             let mut state = ProbeWorkerState::new(unsafe { GetCurrentProcessId() });
+            let mut anticheat_detected = false;
 
             while let Ok(first_req) = req_rx.recv() {
                 let mut active_probe: Option<ProbeRequest> = None;
@@ -315,6 +321,8 @@ pub fn spawn_caret_worker(
                         apply_suspend_change(s, &mut is_suspended);
                         if s {
                             state.reset_on_suspend();
+                        } else {
+                            anticheat_detected = false;
                         }
                     }
                     ProbeRequest::ScanAnticheat(list) => pending_ac_scan = Some(list),
@@ -337,6 +345,8 @@ pub fn spawn_caret_worker(
                             if s {
                                 active_probe = None;
                                 state.reset_on_suspend();
+                            } else {
+                                anticheat_detected = false;
                             }
                         }
                         ProbeRequest::ScanAnticheat(list) => {
@@ -384,6 +394,12 @@ pub fn spawn_caret_worker(
                 // relies on them to detect when the game / anti-cheat exits).
                 if let Some(list) = pending_ac_scan.take() {
                     let hit = list.detect_running();
+                    anticheat_detected = hit.is_some();
+                    if anticheat_detected {
+                        // Drop any queued probe immediately in this same batch without waiting for
+                        // the UI thread round-trip to send `SetSuspended(true)`.
+                        active_probe = None;
+                    }
                     let notify_raw = hwnd_for_worker.load(Ordering::Acquire);
                     if notify_raw != 0 && ac_res_tx.send(hit).is_ok() {
                         let dst = HWND(notify_raw as *mut c_void);
@@ -393,35 +409,34 @@ pub fn spawn_caret_worker(
                     }
                 }
 
-                let Some(mut req) = active_probe else {
+                let Some(req) = active_probe else {
                     continue;
                 };
-                if is_suspended && !matches!(req, ProbeRequest::Preview(_)) {
+                if (is_suspended || anticheat_detected) && !matches!(req, ProbeRequest::Preview(_)) {
                     continue;
                 }
 
-                if let ProbeRequest::ModeSync { hkl_changed } = req {
-                    if should_promote_mode_sync(&guard_cfg, hkl_changed, &mut state) {
-                        req = ProbeRequest::ModeProbe;
-                    } else {
-                        continue;
+                let (trigger, forced_status, mode_sync_hkl_changed) = match req {
+                    ProbeRequest::FocusChanged => (TriggerKind::FocusChanged, None, None),
+                    ProbeRequest::ModeProbe => (TriggerKind::ModeProbe, None, None),
+                    ProbeRequest::ModeSync { hkl_changed } => {
+                        (TriggerKind::ModeProbe, None, Some(hkl_changed))
                     }
-                }
-
-                let (trigger, forced_status) = match req {
-                    ProbeRequest::FocusChanged => (TriggerKind::FocusChanged, None),
-                    ProbeRequest::ModeProbe => (TriggerKind::ModeProbe, None),
-                    ProbeRequest::CaretFollow => (TriggerKind::CaretFollow, None),
-                    ProbeRequest::Preview(st) => (TriggerKind::Preview, st),
-                    ProbeRequest::ModeSync { .. }
-                    | ProbeRequest::ScanAnticheat(_)
+                    ProbeRequest::CaretFollow => (TriggerKind::CaretFollow, None, None),
+                    ProbeRequest::Preview(st) => (TriggerKind::Preview, st, None),
+                    ProbeRequest::ScanAnticheat(_)
                     | ProbeRequest::SetSuspended(_)
                     | ProbeRequest::Shutdown => continue,
                 };
 
-                if let Some(mut snap) =
-                    execute_probe(trigger, &guard_cfg, &res, &mut state, &caps_dirty)
-                {
+                if let Some(mut snap) = execute_probe(
+                    trigger,
+                    mode_sync_hkl_changed,
+                    &guard_cfg,
+                    &res,
+                    &mut state,
+                    &caps_dirty,
+                ) {
                     if trigger != TriggerKind::CaretFollow {
                         if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
                             state.last_observed_mode = Some((snap.focus_hwnd, snap.status));
@@ -458,58 +473,6 @@ pub fn spawn_caret_worker(
         worker_exited,
         join_handle: Some(join_handle),
     }
-}
-
-fn should_promote_mode_sync(
-    guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
-    hkl_changed: bool,
-    state: &mut ProbeWorkerState,
-) -> bool {
-    let Some((prev_hwnd_raw, prev_status)) = state.last_observed_mode else {
-        return false;
-    };
-
-    // Only verify foreground target & game guards after the daemon timer observed an HKL change
-    // or settled synthetic KVM input.
-    let Some(target) = resolve_focus_target(&mut state.proc_cache) else {
-        return false;
-    };
-    if target.pid == state.self_pid || (target.focus_hwnd.0 as isize) != prev_hwnd_raw {
-        return false;
-    }
-    let fg_class = target.fg_class.as_str();
-    if !guard::has_process_ui_access()
-        && guard::is_elevated_shell_search_surface(&target.process_name, fg_class)
-    {
-        return false;
-    }
-    let ime_rules = if let Ok(g) = guard_cfg.read() {
-        if g.is_blacklisted(&target.process_name) {
-            return false;
-        }
-        if g.pause_on_fullscreen
-            && guard::is_window_fullscreen(target.fg_hwnd, fg_class, &target.process_name)
-        {
-            return false;
-        }
-        if g.pause_on_mouse_lock
-            && guard::is_mouse_captured_or_locked(target.fg_hwnd, fg_class, &target.gti)
-        {
-            return false;
-        }
-        Arc::clone(&g.ime_rules)
-    } else {
-        Arc::new(ImeRuleConfig::default())
-    };
-
-    if hkl_changed {
-        return true;
-    }
-
-    state
-        .ime_detector
-        .detect_status(target.focus_hwnd, CapsRefreshMode::Force, &ime_rules)
-        .is_some_and(|now_status| now_status != prev_status)
 }
 
 fn empty_snapshot(
@@ -566,6 +529,9 @@ fn evaluate_guard_bypass(
         && guard::is_elevated_shell_search_surface(&target.process_name, fg_class)
     {
         Some("shell_no_uiaccess")
+    } else if trigger == TriggerKind::CaretFollow {
+        // CaretFollow only relocates an already-visible badge; skip fullscreen/mouse-lock checks.
+        None
     } else if g.pause_on_fullscreen && is_fullscreen {
         Some("fullscreen")
     } else if g.pause_on_mouse_lock
@@ -929,12 +895,22 @@ fn try_native_win32_edit_fast_path(
 
 fn execute_probe(
     trigger: TriggerKind,
+    mode_sync_hkl_changed: Option<bool>,
     guard_cfg: &Arc<RwLock<WorkerGuardConfig>>,
     res: &UiaWorkerResources,
     state: &mut ProbeWorkerState,
     caps_dirty: &AtomicU8,
 ) -> Option<ProbeSnapshot> {
+    let mode_sync_prev = if mode_sync_hkl_changed.is_some() {
+        Some(state.last_observed_mode?)
+    } else {
+        None
+    };
+
     let Some(target) = resolve_focus_target(&mut state.proc_cache) else {
+        if mode_sync_hkl_changed.is_some() {
+            return None;
+        }
         return Some(empty_snapshot(
             trigger,
             0,
@@ -947,16 +923,27 @@ fn execute_probe(
     if target.pid == state.self_pid && trigger != TriggerKind::Preview {
         return None;
     }
+    if let Some((prev_hwnd_raw, _)) = mode_sync_prev
+        && (target.focus_hwnd.0 as isize) != prev_hwnd_raw
+    {
+        return None;
+    }
 
     let fg_hwnd_raw = target.fg_hwnd.0 as isize;
     let is_shell_search = guard::is_shell_search_host_process(&target.process_name);
-    let is_fullscreen =
-        guard::is_window_fullscreen(target.fg_hwnd, &target.fg_class, &target.process_name);
+    let is_fullscreen = if trigger == TriggerKind::CaretFollow {
+        false
+    } else {
+        guard::is_window_fullscreen(target.fg_hwnd, &target.fg_class, &target.process_name)
+    };
     let guard_eval =
         evaluate_guard_bypass(trigger, guard_cfg, &target, &target.fg_class, is_fullscreen);
 
     // Early game/fullscreen/mouse-lock guard BEFORE sending any IME / UIA / MSAA cross-process queries!
     if let Some(reason) = guard_eval.bypass_reason {
+        if mode_sync_hkl_changed.is_some() {
+            return None;
+        }
         if logger::is_enabled() {
             logger::log_fmt(
                 "guard",
@@ -977,28 +964,42 @@ fn execute_probe(
         ));
     }
 
-    let status = match resolve_probe_ime_status(
-        trigger,
-        &target,
-        is_shell_search,
-        &guard_eval.ime_rules,
-        caps_dirty,
-        state,
-    ) {
-        ImeResolution::Status(st) => st,
-        ImeResolution::DropSilently => return None,
-        ImeResolution::EmitInactive { retry_shell } => {
-            let fallback = state
-                .last_observed_mode
-                .map(|(_, s)| s)
-                .unwrap_or(InputStatus::EnglishLayout);
-            return Some(empty_snapshot(
-                trigger,
-                fg_hwnd_raw,
-                target.process_name,
-                retry_shell,
-                fallback,
-            ));
+    // Single-pass ModeSync verification: check IME status once and abort silently if unchanged.
+    let status = if let Some(hkl_changed) = mode_sync_hkl_changed {
+        let (_, prev_status) = mode_sync_prev?;
+        let now_status = state.ime_detector.detect_status(
+            target.focus_hwnd,
+            CapsRefreshMode::Force,
+            &guard_eval.ime_rules,
+        )?;
+        if !hkl_changed && now_status == prev_status {
+            return None;
+        }
+        now_status
+    } else {
+        match resolve_probe_ime_status(
+            trigger,
+            &target,
+            is_shell_search,
+            &guard_eval.ime_rules,
+            caps_dirty,
+            state,
+        ) {
+            ImeResolution::Status(st) => st,
+            ImeResolution::DropSilently => return None,
+            ImeResolution::EmitInactive { retry_shell } => {
+                let fallback = state
+                    .last_observed_mode
+                    .map(|(_, s)| s)
+                    .unwrap_or(InputStatus::EnglishLayout);
+                return Some(empty_snapshot(
+                    trigger,
+                    fg_hwnd_raw,
+                    target.process_name,
+                    retry_shell,
+                    fallback,
+                ));
+            }
         }
     };
 
@@ -1120,7 +1121,8 @@ fn run_full_caret_probe(
 
     let any_readonly = win32_readonly || uia_out.readonly;
     let is_password = win32_password || uia_out.password;
-    let suppress_msaa = any_readonly || (is_password && ignore_password);
+    let suppress_msaa =
+        any_readonly || (is_password && ignore_password) || uia_out.non_editable_control;
 
     // Validate shared-HWND GUI caret against UIA FocusedElement bounds (rejects stale Win32 carets!)
     let gui_caret = raw_gui_caret.filter(|gc| {

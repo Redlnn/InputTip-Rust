@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AnchorTarget, AppConfig};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,41 +340,16 @@ impl Win8StateMachine {
         let should_show = (focus_entered && cfg.show_on_focus)
             || (mode_switched && cfg.show_on_mode_change);
 
-        if should_show {
-            if cfg.anchor_target.always_mouse() {
-                if let Some((mx, my)) = cursor_pos {
-                    return StateAction::ShowBadge {
-                        status: snap.status,
-                        rect: mouse_anchor_rect(mx, my),
-                        anchor_mode: BadgeAnchorMode::Mouse,
-                        full_monitor_clamp: snap.is_fullscreen,
-                    };
-                }
-                if let Some(rect) = resolved_caret {
-                    return StateAction::ShowBadge {
-                        status: snap.status,
-                        rect,
-                        anchor_mode: BadgeAnchorMode::Caret,
-                        full_monitor_clamp: snap.is_fullscreen,
-                    };
-                }
-            } else if let Some(rect) = resolved_caret {
-                return StateAction::ShowBadge {
-                    status: snap.status,
-                    rect,
-                    anchor_mode: BadgeAnchorMode::Caret,
-                    full_monitor_clamp: snap.is_fullscreen,
-                };
-            } else if cfg.anchor_target.allows_mouse_fallback()
-                && let Some((mx, my)) = cursor_pos
-            {
-                return StateAction::ShowBadge {
-                    status: snap.status,
-                    rect: mouse_anchor_rect(mx, my),
-                    anchor_mode: BadgeAnchorMode::Mouse,
-                    full_monitor_clamp: snap.is_fullscreen,
-                };
-            }
+        if should_show
+            && let Some(action) = Self::resolve_anchor_action(
+                snap.status,
+                cfg.anchor_target,
+                resolved_caret,
+                cursor_pos,
+                snap.is_fullscreen,
+            )
+        {
+            return action;
         }
 
         let has_mouse_anchor = cfg.anchor_target.allows_mouse_fallback() && cursor_pos.is_some();
@@ -388,39 +363,77 @@ impl Win8StateMachine {
         StateAction::None
     }
 
+    /// Unified mouse-anchor badge builder shared by `AlwaysMouse`, `CaretOrMouse` fallback
+    /// (missing caret / fullscreen / non-editable mode switch), and Preview.
+    fn show_mouse_badge(
+        status: InputStatus,
+        cursor_pos: Option<(i32, i32)>,
+        full_monitor_clamp: bool,
+    ) -> Option<StateAction> {
+        cursor_pos.map(|(mx, my)| StateAction::ShowBadge {
+            status,
+            rect: mouse_anchor_rect(mx, my),
+            anchor_mode: BadgeAnchorMode::Mouse,
+            full_monitor_clamp,
+        })
+    }
+
+    /// Unified anchor resolver: `CaretOrMouse` falls directly into `AlwaysMouse`'s mouse-anchor
+    /// builder whenever no valid text caret is available.
+    fn resolve_anchor_action(
+        status: InputStatus,
+        anchor_target: AnchorTarget,
+        caret_rect: Option<ScreenRect>,
+        cursor_pos: Option<(i32, i32)>,
+        full_monitor_clamp: bool,
+    ) -> Option<StateAction> {
+        let caret_action = || {
+            caret_rect.map(|rect| StateAction::ShowBadge {
+                status,
+                rect,
+                anchor_mode: BadgeAnchorMode::Caret,
+                full_monitor_clamp,
+            })
+        };
+        let mouse_action = || Self::show_mouse_badge(status, cursor_pos, full_monitor_clamp);
+        match anchor_target {
+            AnchorTarget::AlwaysMouse => mouse_action().or_else(caret_action),
+            AnchorTarget::CaretOrMouse => caret_action().or_else(mouse_action),
+            AnchorTarget::CaretOnly => caret_action(),
+        }
+    }
+
     fn handle_preview(
         snap: &ProbeSnapshot,
         cfg: &AppConfig,
         last_mouse_click: Option<(i32, i32, Instant)>,
         cursor_pos: Option<(i32, i32)>,
     ) -> StateAction {
-        let (rect, anchor_mode) = if cfg.anchor_target.always_mouse()
-            && let Some((mx, my)) = cursor_pos
-        {
-            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
-        } else if let Some(r) = snap.caret_rect.filter(|r| r.is_valid()) {
-            (r, BadgeAnchorMode::Caret)
-        } else if let Some((mx, my)) = cursor_pos {
-            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
-        } else if let Some((mx, my, _)) = last_mouse_click {
-            (mouse_anchor_rect(mx, my), BadgeAnchorMode::Mouse)
+        let preview_target = if cfg.anchor_target.always_mouse() {
+            AnchorTarget::AlwaysMouse
         } else {
-            (
-                ScreenRect {
-                    left: 500,
-                    top: 400,
-                    right: 502,
-                    bottom: 420,
-                },
-                BadgeAnchorMode::Caret,
-            )
+            AnchorTarget::CaretOrMouse
         };
-        StateAction::ShowBadge {
+        let valid_caret = snap.caret_rect.filter(|r| r.is_valid());
+        let fallback_cursor = cursor_pos.or_else(|| last_mouse_click.map(|(x, y, _)| (x, y)));
+        Self::resolve_anchor_action(
+            snap.status,
+            preview_target,
+            valid_caret,
+            fallback_cursor,
+            snap.is_fullscreen,
+        )
+        .unwrap_or(StateAction::ShowBadge {
             status: snap.status,
-            rect,
-            anchor_mode,
+            rect: ScreenRect {
+                left: 500,
+                top: 400,
+                right: 502,
+                bottom: 420,
+            },
+            anchor_mode: BadgeAnchorMode::Caret,
             full_monitor_clamp: snap.is_fullscreen,
-        }
+        })
     }
 
     fn handle_fullscreen_mouse(
@@ -463,13 +476,10 @@ impl Win8StateMachine {
 
         let should_show = (focus_entered && cfg.show_on_focus)
             || (mode_switched && cfg.show_on_mode_change);
-        if should_show && let Some((mx, my)) = cursor_pos {
-            return StateAction::ShowBadge {
-                status: snap.status,
-                rect: mouse_anchor_rect(mx, my),
-                anchor_mode: BadgeAnchorMode::Mouse,
-                full_monitor_clamp: true,
-            };
+        if should_show
+            && let Some(action) = Self::show_mouse_badge(snap.status, cursor_pos, true)
+        {
+            return action;
         }
         StateAction::None
     }
@@ -511,14 +521,10 @@ impl Win8StateMachine {
             if snap.trigger == TriggerKind::ModeProbe
                 && cfg.show_on_mode_change
                 && prev_status.is_some_and(|prev| prev != snap.status)
-                && let Some((mx, my)) = cursor_pos
+                && let Some(action) =
+                    Self::show_mouse_badge(snap.status, cursor_pos, snap.is_fullscreen)
             {
-                return StateAction::ShowBadge {
-                    status: snap.status,
-                    rect: mouse_anchor_rect(mx, my),
-                    anchor_mode: BadgeAnchorMode::Mouse,
-                    full_monitor_clamp: snap.is_fullscreen,
-                };
+                return action;
             }
         } else {
             self.last_non_editable_status = None;

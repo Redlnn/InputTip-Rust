@@ -6,7 +6,7 @@ mod overlay;
 
 use caret::{
     CaretWorkerHandle, KvmPrecheckOutcome, ProbeRequest, WM_APP_SNAPSHOT_READY, WorkerGuardConfig,
-    evaluate_kvm_or_hkl_precheck, query_last_input_tick, spawn_caret_worker,
+    evaluate_kvm_or_hkl_precheck, spawn_caret_worker,
 };
 use hooks::{
     ActiveWindowWatchGuard, OverlayWatchEvent, RawInputAction, RawInputTracker,
@@ -17,9 +17,9 @@ use ime_cue::config::{
     ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
     DAEMON_WINDOW_CLASS, SETTINGS_MUTEX_NAME, SingleInstanceLock, WM_APP_ANTICHEAT_RESULT,
     WM_APP_MOUSE_VSYNC, acquire_single_instance_mutex, close_settings_window,
-    format_daemon_window_title, init_process_app_user_model_id, is_single_instance_running,
-    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config, notify_daemon_exit,
-    notify_daemon_open_settings, sync_autostart,
+    format_daemon_window_title, init_process_app_user_model_id, is_builtin_blacklisted_process,
+    is_single_instance_running, msg_exit_daemon, msg_open_settings, msg_preview_badge,
+    msg_reload_config, notify_daemon_exit, notify_daemon_open_settings, sync_autostart,
 };
 use ime_cue::guard::{self, CompiledAnticheatList};
 use ime_cue::ime::{CAPS_DIRTY_CAPS, query_keyboard_layout_hkl};
@@ -30,6 +30,7 @@ use ime_cue::state_machine::{
 use ime_cue::tray;
 use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::env;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
@@ -45,11 +46,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -188,16 +189,28 @@ impl MouseFollowPacer {
                     let raw = shared.daemon_hwnd.load(Ordering::Acquire);
                     if raw != 0 && !shared.pending_msg.swap(true, Ordering::AcqRel) {
                         let dst = HWND(raw as *mut c_void);
-                        let _ = unsafe {
+                        if unsafe {
                             PostMessageW(Some(dst), WM_APP_MOUSE_VSYNC, WPARAM(0), LPARAM(0))
-                        };
+                        }
+                        .is_err()
+                        {
+                            // Reset pending flag so a transient queue-full failure never permanently
+                            // stalls subsequent VSync frames.
+                            shared.pending_msg.store(false, Ordering::Release);
+                        }
                     }
                 }
             })
             .ok();
     }
 
-    fn set_active(&mut self, active: bool, animating: bool, initial_cursor: Option<(i32, i32)>) {
+    /// Activates or deactivates the VSync pacer and returns `true` when the pacer thread is live.
+    fn set_active(
+        &mut self,
+        active: bool,
+        animating: bool,
+        initial_cursor: Option<(i32, i32)>,
+    ) -> bool {
         self.shared.animating.store(animating, Ordering::Release);
         if let Some((mx, my)) = initial_cursor {
             self.shared
@@ -207,7 +220,7 @@ impl MouseFollowPacer {
         if !active {
             self.shared.pending_msg.store(false, Ordering::Release);
             if self.join_handle.is_none() {
-                return;
+                return false;
             }
         } else {
             self.ensure_thread_spawned();
@@ -218,6 +231,7 @@ impl MouseFollowPacer {
         if changed && active {
             self.shared.ctrl.1.notify_one();
         }
+        active && self.join_handle.is_some()
     }
 
     fn set_animating(&self, animating: bool) {
@@ -251,6 +265,7 @@ impl MouseFollowPacer {
 struct DaemonContext {
     hwnd: HWND,
     cfg: AppConfig,
+    compiled_blacklist: HashSet<String>,
     compiled_anticheat: Arc<CompiledAnticheatList>,
     worker_guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
     hook_guard: Option<WinEventHookGuard>,
@@ -265,6 +280,7 @@ struct DaemonContext {
     anticheat_stopped_by: Option<String>,
     anticheat_scan_in_flight: bool,
     last_ac_scan: Instant,
+    last_ac_scan_fg_pid: u32,
     anticheat_timer_ms: u32,
     kvm_timer_on: bool,
     caret_follow_timer_on: bool,
@@ -282,7 +298,7 @@ struct DaemonContext {
     mouse_follow_active: bool,
     mouse_follow_full_monitor: bool,
     caret_follow_started_at: Option<Instant>,
-    caret_follow_last_input_tick: Option<u32>,
+    caret_follow_last_key_tick: u32,
     msg_reload: u32,
     msg_preview: u32,
     msg_exit: u32,
@@ -311,12 +327,42 @@ impl DaemonContext {
         }
     }
 
+    fn is_process_blacklisted(&self, process_name: &str) -> bool {
+        if process_name.is_empty() {
+            return false;
+        }
+        is_builtin_blacklisted_process(process_name)
+            || self.compiled_blacklist.contains(process_name)
+            || (process_name.bytes().any(|b| b.is_ascii_uppercase())
+                && self
+                    .compiled_blacklist
+                    .contains(&process_name.to_ascii_lowercase()))
+    }
+
+    /// Unified mouse-follow activation shared identically by `AlwaysMouse` and `CaretOrMouse`
+    /// fallback (missing caret, fullscreen, or non-editable mode switch).
+    fn start_mouse_follow(&mut self, full_monitor_clamp: bool, cursor_pos: Option<(i32, i32)>) {
+        self.mouse_follow_active = true;
+        self.mouse_follow_full_monitor = full_monitor_clamp;
+        let vsync_live = self
+            .mouse_pacer
+            .set_active(true, self.overlay.is_animating(), cursor_pos);
+        self.overlay.set_vsync_driven(self.hwnd, vsync_live);
+        self.stop_caret_follow_timer();
+        unsafe {
+            // Low-frequency liveness/touch-suppression check; movement and fade animation run
+            // locked to DWM VSync via `mouse_pacer`.
+            let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 120, None);
+        }
+    }
+
     fn stop_mouse_follow(&mut self) {
         if !self.mouse_follow_active {
             return;
         }
         self.mouse_follow_active = false;
         self.mouse_pacer.set_active(false, false, None);
+        self.overlay.set_vsync_driven(self.hwnd, false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW);
         }
@@ -388,7 +434,7 @@ impl DaemonContext {
         self.stop_mouse_follow();
         self.stop_active_overlay_watch();
         self.caret_follow_started_at = None;
-        self.caret_follow_last_input_tick = None;
+        self.caret_follow_last_key_tick = 0;
         self.stop_caret_follow_timer();
     }
 
@@ -411,7 +457,7 @@ impl DaemonContext {
         self.stop_mouse_follow();
         self.stop_active_overlay_watch();
         self.caret_follow_started_at = None;
-        self.caret_follow_last_input_tick = None;
+        self.caret_follow_last_key_tick = 0;
         self.stop_caret_follow_timer();
         unsafe {
             for tid in [
@@ -492,8 +538,24 @@ impl DaemonContext {
         if self.anticheat_scan_in_flight {
             return;
         }
-        if !force && self.last_ac_scan.elapsed() < Duration::from_millis(800) {
-            return;
+        if !force {
+            let mut fg_pid = 0u32;
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_invalid() && !fg.0.is_null() {
+                unsafe {
+                    let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                }
+            }
+            // Skip repeated Toolhelp32 + SCM scans when switching windows inside the same PID
+            // or within a 2.5s cooldown window.
+            if (fg_pid != 0 && fg_pid == self.last_ac_scan_fg_pid)
+                || self.last_ac_scan.elapsed() < Duration::from_millis(2500)
+            {
+                return;
+            }
+            if fg_pid != 0 {
+                self.last_ac_scan_fg_pid = fg_pid;
+            }
         }
         self.last_ac_scan = Instant::now();
         self.anticheat_scan_in_flight = true;
@@ -634,6 +696,12 @@ impl DaemonContext {
             return;
         };
         self.cfg = reloaded;
+        self.compiled_blacklist = self
+            .cfg
+            .blacklist_processes
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         self.compiled_anticheat =
             Arc::new(CompiledAnticheatList::from_list(&self.cfg.anticheat_processes));
         if let Ok(mut wg) = self.worker_guard_cfg.write() {
@@ -707,7 +775,7 @@ impl DaemonContext {
         let decoded = self
             .raw_tracker
             .decode_raw_input(lparam, &self.caps_dirty);
-        if decoded.is_input {
+        if decoded.is_input && (decoded.is_keyboard || self.kvm_timer_on) {
             let tick = unsafe { GetTickCount() };
             self.last_raw_input_tick = tick;
             if decoded.is_keyboard {
@@ -715,7 +783,7 @@ impl DaemonContext {
             }
         }
         match decoded.action {
-            RawInputAction::TypingKey => {
+            RawInputAction::TypingKey | RawInputAction::EnterKey => {
                 if matches!(
                     self.state_machine.on_typing_key(&self.cfg),
                     StateAction::FadeOutFast
@@ -723,17 +791,7 @@ impl DaemonContext {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_fast(self.hwnd);
                     self.stop_caret_follow_timer();
-                }
-            }
-            RawInputAction::EnterKey => {
-                if matches!(
-                    self.state_machine.on_typing_key(&self.cfg),
-                    StateAction::FadeOutFast
-                ) {
-                    self.stop_mouse_follow();
-                    self.overlay.fade_out_fast(self.hwnd);
-                    self.stop_caret_follow_timer();
-                } else {
+                } else if matches!(decoded.action, RawInputAction::EnterKey) {
                     // When hide_on_typing is off, Enter may still submit a form / navigate away.
                     self.schedule_visible_nav_verify(40);
                 }
@@ -847,13 +905,11 @@ impl DaemonContext {
                     let in_settle_window = self
                         .caret_follow_started_at
                         .is_none_or(|ts| ts.elapsed() < Duration::from_millis(260));
-                    let cur_input = query_last_input_tick();
-                    let input_moved = match (cur_input, self.caret_follow_last_input_tick) {
-                        (Some(cur), Some(prev)) => cur != prev,
-                        _ => true,
-                    };
-                    if in_settle_window || input_moved {
-                        self.caret_follow_last_input_tick = cur_input;
+                    // Gate post-settle CaretFollow strictly on keyboard activity (not GetLastInputInfo,
+                    // which fires on every mouse wiggle and caused 12Hz idle UIA/MSAA probes).
+                    let key_moved = self.last_key_activity_tick != self.caret_follow_last_key_tick;
+                    if in_settle_window || key_moved {
+                        self.caret_follow_last_key_tick = self.last_key_activity_tick;
                         let _ = self.worker.req_tx.send(ProbeRequest::CaretFollow);
                     }
                 } else {
@@ -915,7 +971,7 @@ impl DaemonContext {
             let snap_fg_hwnd = snap.fg_hwnd;
             let snap_focus_hwnd = snap.focus_hwnd;
             if trigger != TriggerKind::Preview {
-                let is_blacklisted = self.cfg.is_process_blacklisted(&snap.process_name);
+                let is_blacklisted = self.is_process_blacklisted(&snap.process_name);
                 if is_blacklisted {
                     // Unregister Raw Input while a blacklisted process owns the foreground window
                     // (0 wakeups/sec on 1000Hz–8000Hz mice in CS2/Valorant/Apex). Re-check live
@@ -1001,6 +1057,13 @@ impl DaemonContext {
                         }
                     }
                     let is_mouse_anchor = anchor_mode == BadgeAnchorMode::Mouse;
+                    // Configure mouse-follow / VSync ownership BEFORE `show_at` so VSync-driven
+                    // frames never arm a competing `TIMER_ID_ANIM`.
+                    if is_mouse_anchor {
+                        self.start_mouse_follow(full_monitor_clamp, cursor_pos);
+                    } else {
+                        self.stop_mouse_follow();
+                    }
                     self.overlay.show_at(
                         self.hwnd,
                         status,
@@ -1009,37 +1072,24 @@ impl DaemonContext {
                         full_monitor_clamp,
                         is_mouse_anchor,
                     );
-                    if !self.overlay.is_hidden() && trigger != TriggerKind::Preview {
-                        self.active_badge_fg_hwnd = snap_fg_hwnd;
-                        ActiveWindowWatchGuard::watch_or_update(
-                            &mut self.active_watch,
-                            snap_fg_hwnd,
-                            snap_focus_hwnd,
-                        );
-                    } else if self.overlay.is_hidden() {
+                    if self.overlay.is_hidden() {
+                        self.stop_mouse_follow();
                         self.stop_active_overlay_watch();
-                    }
-                    match anchor_mode {
-                        BadgeAnchorMode::Caret => {
-                            self.stop_mouse_follow();
-                            self.caret_follow_started_at = Some(Instant::now());
-                            self.caret_follow_last_input_tick = query_last_input_tick();
-                            self.start_caret_follow_timer(85);
-                        }
-                        BadgeAnchorMode::Mouse => {
-                            self.mouse_follow_active = true;
-                            self.mouse_follow_full_monitor = full_monitor_clamp;
-                            self.mouse_pacer.set_active(
-                                true,
-                                self.overlay.is_animating(),
-                                cursor_pos,
+                    } else {
+                        if trigger != TriggerKind::Preview {
+                            self.active_badge_fg_hwnd = snap_fg_hwnd;
+                            ActiveWindowWatchGuard::watch_or_update(
+                                &mut self.active_watch,
+                                snap_fg_hwnd,
+                                snap_focus_hwnd,
                             );
-                            self.stop_caret_follow_timer();
-                            unsafe {
-                                // Low-frequency liveness/touch-suppression check; movement and
-                                // fade animation run locked to DWM VSync via `mouse_pacer`.
-                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 120, None);
-                            }
+                        }
+                        if is_mouse_anchor {
+                            self.mouse_pacer.set_animating(self.overlay.is_animating());
+                        } else {
+                            self.caret_follow_started_at = Some(Instant::now());
+                            self.caret_follow_last_key_tick = self.last_key_activity_tick;
+                            self.start_caret_follow_timer(85);
                         }
                     }
                 }
@@ -1317,10 +1367,16 @@ fn run_daemon(args: &[String]) {
         (None, false)
     };
 
+    let compiled_blacklist: HashSet<String> = cfg
+        .blacklist_processes
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     let initial_title = format_daemon_window_title(cfg.enabled, initial_ac.as_deref());
     let mut ctx = DaemonContext {
         hwnd,
         cfg,
+        compiled_blacklist,
         compiled_anticheat,
         worker_guard_cfg,
         hook_guard,
@@ -1335,6 +1391,7 @@ fn run_daemon(args: &[String]) {
         anticheat_stopped_by: initial_ac,
         anticheat_scan_in_flight: false,
         last_ac_scan: Instant::now(),
+        last_ac_scan_fg_pid: 0,
         anticheat_timer_ms: 0,
         kvm_timer_on: false,
         caret_follow_timer_on: false,
@@ -1352,21 +1409,27 @@ fn run_daemon(args: &[String]) {
         mouse_follow_active: false,
         mouse_follow_full_monitor: false,
         caret_follow_started_at: None,
-        caret_follow_last_input_tick: None,
+        caret_follow_last_key_tick: 0,
         msg_reload: msg_reload_config(),
         msg_preview: msg_preview_badge(),
         msg_exit: msg_exit_daemon(),
         msg_open_settings: msg_open_settings(),
     };
-    // Allow settings/daemon IPC messages across UIPI (required when built with IMECUE_UIACCESS=1).
-    for ipc_msg in [
-        ctx.msg_reload,
-        ctx.msg_preview,
-        ctx.msg_exit,
-        ctx.msg_open_settings,
-    ] {
-        unsafe {
-            let _ = ChangeWindowMessageFilterEx(hwnd, ipc_msg, MSGFLT_ALLOW, None);
+    // Only relax UIPI when running under UIAccess (elevated above Medium-integrity settings UI);
+    // keep default UIPI protection at Medium integrity so Low/AppContainer sandboxes cannot send
+    // exit/reload/open-settings messages.
+    if guard::has_process_ui_access() {
+        for ipc_msg in [
+            ctx.msg_reload,
+            ctx.msg_preview,
+            ctx.msg_exit,
+            ctx.msg_open_settings,
+        ] {
+            if ipc_msg != 0 {
+                unsafe {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, ipc_msg, MSGFLT_ALLOW, None);
+                }
+            }
         }
     }
     ctx.sync_anticheat_timer();

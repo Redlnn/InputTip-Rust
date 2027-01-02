@@ -21,12 +21,19 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Character, TextUnit_Line, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
-    UIA_GroupControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
-    UIA_PaneControlTypeId, UIA_RuntimeIdPropertyId, UIA_TextEditPatternId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
+    UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
     UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -149,6 +156,7 @@ pub(super) enum ChromiumA11yState {
 pub(super) struct UiaProbeOutcome {
     pub succeeded: bool,
     pub editable: bool,
+    pub non_editable_control: bool,
     pub password: bool,
     pub readonly: bool,
     pub element_hash: u64,
@@ -161,6 +169,33 @@ pub(super) struct UiaProbeOutcome {
     pub chromium_a11y_state: ChromiumA11yState,
     pub ctrl_type: i32,
     pub uia_class: String,
+}
+
+fn is_definitely_non_editable_control_type(ctrl_type: UIA_CONTROLTYPE_ID) -> bool {
+    const NON_EDITABLE_TYPES: &[UIA_CONTROLTYPE_ID] = &[
+        UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_TabControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_MenuControlTypeId,
+        UIA_MenuBarControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_ToolBarControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_ProgressBarControlTypeId,
+        UIA_StatusBarControlTypeId,
+        UIA_TitleBarControlTypeId,
+        UIA_ToolTipControlTypeId,
+        UIA_SeparatorControlTypeId,
+        UIA_ThumbControlTypeId,
+        UIA_HeaderControlTypeId,
+        UIA_HeaderItemControlTypeId,
+    ];
+    NON_EDITABLE_TYPES.contains(&ctrl_type)
 }
 
 fn is_native_chromium_framework(framework_id: &str) -> bool {
@@ -342,6 +377,36 @@ pub(super) fn probe_uia_focused_element(
         return out;
     }
 
+    let cached_tp2 =
+        unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }.ok();
+
+    // Short-circuit definite non-editable UIA leaf controls (buttons, links, tabs, menus, etc.)
+    // BEFORE issuing any cross-process MSAA, EnumChildWindows, or TextPattern RPCs.
+    if out.chromium_a11y_state == ChromiumA11yState::Active
+        && is_definitely_non_editable_control_type(ctrl_type)
+        && cached_tp2.is_none()
+        && !has_text_edit_pattern
+        && !matches!(input.win32_class, "ConsoleWindowClass" | "mintty")
+    {
+        out.non_editable_control = true;
+        return out;
+    }
+
+    // Native Chromium `RootWebArea` / `Document` editability depends exclusively on
+    // `DocumentRange.IsReadOnly == false`; short-circuit read-only web documents immediately.
+    let is_native_chromium_doc =
+        is_native_chromium_uia && (is_root_web_area || ctrl_type == UIA_DocumentControlTypeId);
+    let doc_range_writable = if is_native_chromium_doc {
+        let writable = is_document_range_writable(&el);
+        if !writable {
+            out.non_editable_control = true;
+            return out;
+        }
+        true
+    } else {
+        false
+    };
+
     let margin = scaled_margin(input.dpi_scale, 16.0);
     // Check if raw_gui_caret is already valid within this focused UIA element's bounds
     let valid_gui_in_el = input.raw_gui_caret.filter(|gc| {
@@ -354,8 +419,7 @@ pub(super) fn probe_uia_focused_element(
     // Check TextPattern2 first: GetCaretRange tells us BOTH active editability AND caret range
     let mut tp2_active = false;
     let mut active_caret_range: Option<IUIAutomationTextRange> = None;
-    if let Ok(tp2) = unsafe { el.GetCachedPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
-    {
+    if let Some(tp2) = cached_tp2 {
         let mut is_active = BOOL(0);
         if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
             tp2_active = is_active.as_bool();
@@ -414,10 +478,6 @@ pub(super) fn probe_uia_focused_element(
             active_caret_range = Some(range);
         }
     }
-
-    let doc_range_writable = is_native_chromium_uia
-        && (is_root_web_area || ctrl_type == UIA_DocumentControlTypeId)
-        && is_document_range_writable(&el);
 
     let (base_editable, is_terminal_cls) = classify_uia_editable_and_terminal(
         ctrl_type,
@@ -689,14 +749,15 @@ fn safearray_rect(
     unsafe {
         let mut out = None;
         let valid_layout = (*psa).cDims == 1 && (*psa).cbElements as usize == size_of::<f64>();
-        let lbound = SafeArrayGetLBound(psa, 1).unwrap_or(0);
-        let ubound = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
-        let count = ubound
-            .checked_sub(lbound)
-            .and_then(|d| d.checked_add(1))
-            .unwrap_or(0);
-        let rect_count = (count / 4) as usize;
-        if valid_layout && rect_count >= 1 {
+        let valid_bounds = match (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1)) {
+            (Ok(lbound), Ok(ubound)) => ubound
+                .checked_sub(lbound)
+                .and_then(|d| d.checked_add(1))
+                .filter(|&count| (4..=4096).contains(&count))
+                .map(|count| (count / 4) as usize),
+            _ => None,
+        };
+        if valid_layout && let Some(rect_count) = valid_bounds {
             let mut data_ptr: *mut c_void = null_mut();
             if SafeArrayAccessData(psa, &mut data_ptr).is_ok() {
                 if !data_ptr.is_null() {
