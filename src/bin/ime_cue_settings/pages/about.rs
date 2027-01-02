@@ -160,7 +160,7 @@ pub(crate) fn build_about_page(confirm_dialog: Signal<Option<ConfirmDialogKind>>
                     ))
                     .child(fluent_button(
                         "打开目录",
-                        Some(fluent_lucide_icon(IconName::ExternalLink, "size-3.5")),
+                        Some(fluent_lucide_icon(IconName::ExternalLink, "size-4")),
                         || FluentButtonStyle::Standard,
                         || false,
                         false,

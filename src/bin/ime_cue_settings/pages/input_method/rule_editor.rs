@@ -1,9 +1,9 @@
 use super::monitor::LiveImeSnapshot;
 use super::target_toggle_pair;
 use crate::widgets::{
-    ConfigStore, FLUENT_RADIO_SELECTED_CLASS, FluentButtonStyle, RADIUS_SUBCARD, cls,
-    fluent_accent_tag, fluent_button, fluent_card, fluent_chip, fluent_icon_btn,
-    fluent_lucide_icon, fluent_section, fluent_text_input, native_switch, rgb_col,
+    ConfigStore, FLUENT_CARD_CLASS, FluentButtonStyle, cls, fluent_accent_tag, fluent_button,
+    fluent_chip, fluent_icon_btn, fluent_lucide_icon, fluent_section, fluent_text_input,
+    native_switch, rgb_col,
 };
 use ime_cue::config::{ImeCustomRule, ImeRuleTarget};
 use ime_cue::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
@@ -109,7 +109,7 @@ pub(crate) fn build_custom_ime_rules_card(
 
     let add_btn = fluent_button(
         "添加规则",
-        Some(fluent_lucide_icon(IconName::Plus, "size-3.5")),
+        Some(fluent_lucide_icon(IconName::Plus, "size-4")),
         || FluentButtonStyle::Accent,
         || false,
         false,
@@ -125,7 +125,6 @@ pub(crate) fn build_custom_ime_rules_card(
 
     let body = view()
         .flex_col()
-        .gap_3()
         .child(dynamic(move || {
             editor
                 .open
@@ -140,7 +139,7 @@ pub(crate) fn build_custom_ime_rules_card(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .py_5()
+                    .py_7()
                     .px_4()
                     .child(
                         text("暂无自定义覆盖规则")
@@ -160,7 +159,7 @@ pub(crate) fn build_custom_ime_rules_card(
                 .enumerate()
                 .map(|(idx, rule)| build_custom_rule_row(store, live_ime, editor, idx, total, rule))
                 .collect();
-            view().flex_col().gap_1p5().children(rows).into_element()
+            view().flex_col().children(rows).into_element()
         }))
         .into_element();
 
@@ -168,7 +167,13 @@ pub(crate) fn build_custom_ime_rules_card(
         "自定义规则覆盖",
         Some("按从上到下顺序匹配，命中的第一条生效。支持单值 (1)、多值 (1/1025)、odd (奇数)、even (偶数)、位掩码 (&1) 或留空表示不限制。"),
         Some(add_btn),
-        fluent_card("p-4", body),
+        view()
+            .flex_col()
+            .app_class(Some(SharedString::from(format!(
+                "{FLUENT_CARD_CLASS} overflow-hidden"
+            ))))
+            .child(body)
+            .into_element(),
     )
 }
 
@@ -334,11 +339,21 @@ fn build_inline_rule_editor(
     });
 
     view()
+        .relative()
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded(px(RADIUS_SUBCARD))
-        .app_class(cls("border border-primary/45 bg-muted"))
+        .app_class(cls("border-b border-border bg-muted"))
+        .child(
+            view()
+                .absolute()
+                .left_0()
+                .top(px(10.0))
+                .bottom(px(10.0))
+                .w(px(3.0))
+                .pointer_events(PointerEvents::None)
+                .app_class(cls("rounded-r-full bg-primary")),
+        )
         .child(
             view()
                 .flex_row()
@@ -353,7 +368,7 @@ fn build_inline_rule_editor(
                     .app_class(cls("text-sm text-foreground")),
                 )
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::X, "size-3.5"),
+                    fluent_lucide_icon(IconName::X, "size-4"),
                     false,
                     true,
                     move || editor.close(),
@@ -481,7 +496,7 @@ fn build_inline_rule_editor(
                         ))
                         .child(fluent_button(
                             "保存规则",
-                            Some(fluent_lucide_icon(IconName::Check, "size-3.5")),
+                            Some(fluent_lucide_icon(IconName::Check, "size-4")),
                             || FluentButtonStyle::Accent,
                             move || has_err.get(),
                             true,
@@ -536,23 +551,45 @@ fn build_custom_rule_row(
     let rule_for_edit = rule.clone();
     let is_enabled = rule.enabled;
 
+    let divider = if idx > 0 { "border-t border-border" } else { "" };
+
     view()
+        .relative()
+        .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_3()
-        .px_3()
-        .py_2p5()
-        .rounded(px(RADIUS_SUBCARD))
+        .px_4()
+        .py_3()
         .app_class(move || {
             if is_live_hit.get() {
-                cls(FLUENT_RADIO_SELECTED_CLASS)
+                Some(SharedString::from(format!(
+                    "{divider} bg-primary/6 transition-colors"
+                )))
             } else if !is_enabled {
-                cls("border border-border bg-muted opacity-55")
+                Some(SharedString::from(format!(
+                    "{divider} bg-transparent opacity-55 transition-colors"
+                )))
             } else {
-                cls("border border-border bg-muted")
+                Some(SharedString::from(format!(
+                    "{divider} bg-transparent hover:bg-accent/45 transition-colors"
+                )))
             }
         })
+        .child(dynamic(move || {
+            is_live_hit.get().then(|| {
+                view()
+                    .absolute()
+                    .left_0()
+                    .top(px(10.0))
+                    .bottom(px(10.0))
+                    .w(px(3.0))
+                    .pointer_events(PointerEvents::None)
+                    .app_class(cls("rounded-r-full bg-primary"))
+                    .into_element()
+            })
+        }))
         .child(
             view()
                 .flex_row()
@@ -624,7 +661,7 @@ fn build_custom_rule_row(
                 .gap_0p5()
                 .app_class(cls("shrink-0"))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::ArrowUp, "size-3.5"),
+                    fluent_lucide_icon(IconName::ArrowUp, "size-4"),
                     idx == 0,
                     true,
                     move || {
@@ -639,7 +676,7 @@ fn build_custom_rule_row(
                     },
                 ))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::ArrowDown, "size-3.5"),
+                    fluent_lucide_icon(IconName::ArrowDown, "size-4"),
                     idx + 1 >= total,
                     true,
                     move || {
@@ -656,13 +693,13 @@ fn build_custom_rule_row(
                     },
                 ))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::SquarePen, "size-3.5"),
+                    fluent_lucide_icon(IconName::SquarePen, "size-4"),
                     false,
                     true,
                     move || editor.open_edit(idx, &rule_for_edit),
                 ))
                 .child(fluent_icon_btn(
-                    fluent_lucide_icon(IconName::Trash2, "size-3.5 text-destructive"),
+                    fluent_lucide_icon(IconName::Trash2, "size-4 text-destructive"),
                     false,
                     true,
                     move || {

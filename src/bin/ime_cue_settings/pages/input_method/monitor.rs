@@ -256,7 +256,7 @@ pub(crate) fn build_live_ime_monitor_card(
         .gap_1p5()
         .child(fluent_button(
             "置顶",
-            Some(fluent_lucide_icon(IconName::Bookmark, "size-3.5")),
+            Some(fluent_lucide_icon(IconName::Bookmark, "size-4")),
             move || {
                 if monitor_pinned.get() {
                     FluentButtonStyle::Toggled
@@ -272,6 +272,7 @@ pub(crate) fn build_live_ime_monitor_card(
             view()
                 .flex_row()
                 .items_center()
+                .justify_center()
                 .gap_1p5()
                 .h(px(28.0))
                 .px_2p5()
@@ -279,12 +280,15 @@ pub(crate) fn build_live_ime_monitor_card(
                 .cursor_pointer()
                 .app_class(move || {
                     if monitor_paused.get() {
-                        cls("border border-primary/45 bg-primary/10 text-primary text-xs \
-                             font-medium hover:bg-primary/15 transition-colors")
-                    } else {
-                        cls("border border-input border-b-foreground/20 bg-secondary \
-                             text-foreground text-xs hover:bg-popover/95 active:bg-accent \
+                        cls("inline-flex flex-row items-center justify-center shrink-0 \
+                             whitespace-nowrap border border-primary/45 bg-primary/10 \
+                             text-primary text-[12px] font-medium hover:bg-primary/15 \
                              transition-colors")
+                    } else {
+                        cls("inline-flex flex-row items-center justify-center shrink-0 \
+                             whitespace-nowrap border border-input border-b-foreground/20 \
+                             bg-secondary text-foreground text-[12px] hover:bg-popover/95 \
+                             active:bg-accent transition-colors")
                     }
                 })
                 .on_press(move || monitor_paused.set(!monitor_paused.get_untracked()))
@@ -294,7 +298,7 @@ pub(crate) fn build_live_ime_monitor_card(
                     } else {
                         IconName::EyeOff
                     };
-                    fluent_lucide_icon(icon, "size-3.5")
+                    fluent_lucide_icon(icon, "size-4")
                 }))
                 .child(text(move || if monitor_paused.get() { "已冻结" } else { "冻结" })),
         )
@@ -465,7 +469,7 @@ pub(crate) fn build_live_ime_monitor_card(
     let capture_btn = |label: &'static str, target: ImeRuleTarget| {
         fluent_button(
             label,
-            Some(fluent_lucide_icon(IconName::Plus, "size-3.5")),
+            Some(fluent_lucide_icon(IconName::Plus, "size-4")),
             || FluentButtonStyle::Standard,
             || false,
             true,

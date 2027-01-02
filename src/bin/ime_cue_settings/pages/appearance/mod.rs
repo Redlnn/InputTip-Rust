@@ -9,10 +9,9 @@ pub(crate) use preview::{
 };
 
 use crate::widgets::{
-    ConfigStore, FLUENT_RADIO_IDLE_CLASS, FLUENT_RADIO_SELECTED_CLASS, RADIUS_SUBCARD, cls,
-    disabled_option_card, fluent_card, fluent_chip, fluent_radio_dot, fluent_section, fluent_stack,
-    format_px, format_ratio, page_title, rgb_col, rgba_col, selectable_option_card,
-    slider_setting_card, switch_setting_card,
+    ConfigStore, ICON_LAYERS_SVG, SegmentedOption, SubtitleTone, cls, fluent_chip, fluent_section,
+    fluent_stack, format_px, format_ratio, page_title, rgb_col, rgba_col, segmented_setting_card,
+    slider_setting_card, svg_icon, switch_setting_card,
 };
 use ime_cue::config::{
     AppConfig, BackdropMaterial, BadgeTheme, SystemBackdropSupport, system_backdrop_support,
@@ -62,100 +61,110 @@ fn build_presets_and_material_section(store: ConfigStore) -> AnyElement {
     .into_iter()
     .map(|(preset, desc)| {
         let selected = computed(move || cfg_sig.with(|c| c.theme == preset));
-        let (tw, th, tr, bg, fg, bdr, has_inner) = match preset {
-            BadgeTheme::FluentCapsule if system_supported => (
-                26.0,
-                26.0,
-                6.0,
-                rgba_col([236, 240, 247], 0.92),
-                rgb_col([28, 32, 40]),
-                rgba_col([0, 0, 0], 0.14),
-                false,
-            ),
-            BadgeTheme::FluentCapsule => (
-                26.0,
-                26.0,
-                7.5,
-                rgb_col([0, 120, 212]),
-                rgb_col([255, 255, 255]),
-                rgba_col([255, 255, 255], 0.22),
-                false,
-            ),
-            BadgeTheme::MacOsPill => (
-                34.0,
-                26.0,
-                13.0,
-                rgb_col([0, 122, 255]),
-                rgb_col([255, 255, 255]),
-                rgba_col([255, 255, 255], 0.12),
-                false,
-            ),
-            BadgeTheme::Win8Classic if system_supported => (
-                26.0,
-                26.0,
-                0.0,
-                rgba_col([236, 240, 247], 0.92),
-                rgb_col([28, 32, 40]),
-                rgba_col([0, 0, 0], 0.18),
-                true,
-            ),
-            BadgeTheme::Win8Classic => (
-                26.0,
-                26.0,
-                0.0,
-                rgb_col([0, 120, 212]),
-                rgb_col([255, 255, 255]),
-                rgba_col([255, 255, 255], 0.28),
-                true,
-            ),
+        let thumb = match preset {
+            BadgeTheme::FluentCapsule if system_supported => view()
+                .w(px(34.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .app_class(cls("bg-popover text-foreground border border-input shadow-xs"))
+                .child(
+                    text("中")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+            BadgeTheme::FluentCapsule => view()
+                .w(px(34.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .bg(rgb_col([0, 120, 212]))
+                .border_1()
+                .border_color(rgba_col([255, 255, 255], 0.22))
+                .items_center()
+                .justify_center()
+                .app_class(cls("shadow-xs"))
+                .child(
+                    text("中")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb_col([255, 255, 255])),
+                ),
+            BadgeTheme::MacOsPill => view()
+                .w(px(36.0))
+                .h(px(26.0))
+                .rounded_full()
+                .bg(rgb_col([0, 122, 255]))
+                .items_center()
+                .justify_center()
+                .app_class(cls("shadow-xs"))
+                .child(
+                    text("中")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb_col([255, 255, 255])),
+                ),
+            BadgeTheme::Win8Classic if system_supported => view()
+                .relative()
+                .w(px(26.0))
+                .h(px(26.0))
+                .items_center()
+                .justify_center()
+                .app_class(cls("bg-popover text-foreground border border-foreground/25"))
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(2.5))
+                        .border_1()
+                        .pointer_events(PointerEvents::None)
+                        .app_class(cls("border-foreground/20")),
+                )
+                .child(
+                    text("中")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+            BadgeTheme::Win8Classic => view()
+                .relative()
+                .w(px(26.0))
+                .h(px(26.0))
+                .bg(rgb_col([0, 120, 212]))
+                .border_1()
+                .border_color(rgba_col([255, 255, 255], 0.28))
+                .items_center()
+                .justify_center()
+                .child(
+                    view()
+                        .absolute()
+                        .inset(px(2.5))
+                        .border_1()
+                        .border_color(rgba_col([255, 255, 255], 0.36))
+                        .pointer_events(PointerEvents::None),
+                )
+                .child(
+                    text("中")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb_col([255, 255, 255])),
+                ),
         };
 
-        let mut thumb = view()
-            .relative()
-            .w(px(tw))
-            .h(px(th))
-            .rounded(px(tr))
-            .bg(bg)
-            .border_1()
-            .border_color(bdr)
-            .items_center()
-            .justify_center()
-            .app_class(cls("shadow-sm"));
-        if has_inner {
-            let inner_bdr = if system_supported {
-                rgba_col([0, 0, 0], 0.24)
-            } else {
-                rgba_col([255, 255, 255], 0.36)
-            };
-            thumb = thumb.child(
-                view()
-                    .absolute()
-                    .inset(px(2.5))
-                    .border_1()
-                    .border_color(inner_bdr)
-                    .pointer_events(PointerEvents::None),
-            );
-        }
-        thumb = thumb.child(
-            text("中")
-                .text_size(px(12.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(fg),
-        );
-
+        // De-nested standalone preset card floating directly on Mica (no outer wrapper card).
         view()
             .flex_1()
+            .min_w_0()
             .flex_col()
             .justify_start()
-            .gap_2p5()
             .p_3()
             .rounded_lg()
             .cursor_pointer()
             .app_class(move || {
                 if selected.get() {
-                    cls(FLUENT_RADIO_SELECTED_CLASS)
+                    cls("border border-primary ring-1 ring-inset ring-primary bg-primary/8 \
+                         outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors")
                 } else {
-                    cls(FLUENT_RADIO_IDLE_CLASS)
+                    cls("border border-border bg-card hover:bg-popover/90 outline-none \
+                         focus-visible:ring-2 focus-visible:ring-ring transition-colors")
                 }
             })
             .on_press(move || {
@@ -169,114 +178,77 @@ fn build_presets_and_material_section(store: ConfigStore) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .h(px(48.0))
-                    .rounded(px(RADIUS_SUBCARD))
+                    .h(px(58.0))
+                    .rounded_md()
+                    .mb_2p5()
                     .items_center()
                     .justify_center()
-                    .app_class(cls("border border-border bg-muted"))
+                    .app_class(cls("bg-sidebar-accent"))
                     .child(thumb),
             )
             .child(
-                view()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                text(preset.label())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .app_class(cls("text-[13.5px] text-foreground")),
-                            )
-                            .child(fluent_radio_dot(selected)),
-                    )
-                    .child(text(desc).app_class(cls("text-[11.5px] text-muted-foreground"))),
+                text(preset.label())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .app_class(cls("text-sm leading-snug text-foreground")),
+            )
+            .child(
+                text(desc).app_class(cls("text-xs leading-snug text-muted-foreground mt-0.5")),
             )
             .into_element()
     })
     .collect();
 
-    let presets_card = fluent_card(
-        "p-4",
-        view()
-            .flex_col()
-            .gap_3()
-            .child(
-                text("视觉预设")
-                    .font_weight(FontWeight::MEDIUM)
-                    .app_class(cls("text-[13.5px] text-foreground")),
-            )
-            .child(view().flex_row().items_stretch().gap_2p5().children(preset_cards))
-            .into_element(),
-    );
+    let preset_gallery = view()
+        .flex_row()
+        .items_stretch()
+        .gap_2p5()
+        .children(preset_cards);
 
-    let system_card = match backdrop_support {
-        SystemBackdropSupport::MicaAlt => {
-            let selected = computed(move || {
-                cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::System)
-            });
-            selectable_option_card(
-                BackdropMaterial::System.label(),
-                Some("Win11 原生 Mica Alt 材质，自动跟随系统深浅色"),
-                selected,
-                move || store.commit(|c| c.backdrop = BackdropMaterial::System),
-            )
-        }
-        SystemBackdropSupport::MicaOnly => {
-            let selected = computed(move || {
-                cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::System)
-            });
-            selectable_option_card(
-                BackdropMaterial::System.label(),
-                Some("Win11 原生 Mica 材质（当前系统版本不支持 Mica Alt），跟随系统深浅色"),
-                selected,
-                move || store.commit(|c| c.backdrop = BackdropMaterial::System),
-            )
-        }
-        SystemBackdropSupport::Unsupported => disabled_option_card(
-            BackdropMaterial::System.label(),
-            "仅 Win11",
-            Some("需要 Windows 11 及以上系统，当前系统不支持系统材质"),
-        ),
-    };
-    let solid_selected =
-        computed(move || cfg_sig.with(|c| c.effective_backdrop() == BackdropMaterial::Solid));
-    let solid_card = selectable_option_card(
-        BackdropMaterial::Solid.label(),
-        Some("纯色卡片，支持任意圆角、透明度与柔和投影"),
-        solid_selected,
-        move || store.commit(|c| c.backdrop = BackdropMaterial::Solid),
-    );
-
-    let material_card = fluent_card(
-        "p-4",
-        view()
-            .flex_col()
-            .gap_3()
-            .child(
-                text("背景材质")
-                    .font_weight(FontWeight::MEDIUM)
-                    .app_class(cls("text-[13.5px] text-foreground")),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_stretch()
-                    .gap_2p5()
-                    .child(system_card)
-                    .child(solid_card),
-            )
-            .into_element(),
+    let material_card = segmented_setting_card(
+        svg_icon(ICON_LAYERS_SVG, 20.0, "text-muted-foreground shrink-0"),
+        "背景材质",
+        move || {
+            let eff = cfg_sig.with(|c| c.effective_backdrop());
+            let msg = match (eff, backdrop_support) {
+                (BackdropMaterial::System, SystemBackdropSupport::MicaAlt) => {
+                    "Win11 原生 Mica Alt 材质，自动跟随系统深浅色"
+                }
+                (BackdropMaterial::System, SystemBackdropSupport::MicaOnly) => {
+                    "Win11 原生 Mica 材质（当前系统版本不支持 Mica Alt），跟随系统深浅色"
+                }
+                (_, SystemBackdropSupport::Unsupported) => {
+                    "纯色卡片，支持任意圆角、透明度与柔和投影（系统材质仅支持 Win11）"
+                }
+                (BackdropMaterial::Solid, _) => "纯色卡片，支持任意圆角、透明度与柔和投影",
+            };
+            (msg, SubtitleTone::Normal)
+        },
+        vec![
+            SegmentedOption::with_disabled(
+                BackdropMaterial::System,
+                if system_supported {
+                    "系统材质"
+                } else {
+                    "系统材质 (仅Win11)"
+                },
+                !system_supported,
+            ),
+            SegmentedOption::new(BackdropMaterial::Solid, "纯色卡片"),
+        ],
+        move || cfg_sig.with(|c| c.effective_backdrop()),
+        move |mat| store.commit(|c| c.backdrop = mat),
     );
 
     fluent_section(
-        "预设与材质",
+        "视觉预设与背景材质",
         None,
         None,
-        fluent_stack(vec![presets_card, material_card]),
+        view()
+            .flex_col()
+            .gap_2p5()
+            .child(preset_gallery)
+            .child(material_card)
+            .into_element(),
     )
 }
 

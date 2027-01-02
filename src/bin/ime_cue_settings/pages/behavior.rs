@@ -1,7 +1,8 @@
 use crate::widgets::{
-    ConfigStore, ICON_FOCUS_SVG, ICON_LANGUAGES_SVG, ICON_REPEAT_SVG, cls, fluent_card,
-    fluent_lucide_icon, fluent_section, fluent_stack, page_title, selectable_option_card,
-    slider_setting_card, svg_icon, switch_setting_card,
+    ConfigStore, ICON_FOCUS_SVG, ICON_GRID_QUADRANT_SVG, ICON_LANGUAGES_SVG, ICON_POINTER_SVG,
+    ICON_REPEAT_SVG, SegmentedOption, SubtitleTone, fluent_lucide_icon, fluent_section,
+    fluent_stack, page_title, segmented_setting_card, slider_setting_card, svg_icon,
+    switch_setting_card,
 };
 use ime_cue::config::{AnchorTarget, BadgeAnchor};
 use nsh_core::prelude::*;
@@ -9,12 +10,6 @@ use nsh_shadcn::IconName;
 
 pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
-    let anchor_btn = |anchor: BadgeAnchor| {
-        let selected = computed(move || cfg_sig.with(|c| c.anchor == anchor));
-        selectable_option_card(anchor.label(), None, selected, move || {
-            store.commit(|c| c.anchor = anchor);
-        })
-    };
 
     let trigger_cards = fluent_stack(vec![
         switch_setting_card(
@@ -84,68 +79,54 @@ pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {
         ),
     ]);
 
-    let target_cards: Vec<AnyElement> = [
-        (
-            AnchorTarget::CaretOnly,
-            "仅在获取到文本光标时显示在光标旁",
-        ),
-        (
-            AnchorTarget::CaretOrMouse,
-            "优先贴近文本光标；拿不到光标或全屏未静默时改在鼠标旁弹出并跟随",
-        ),
-        (
-            AnchorTarget::AlwaysMouse,
-            "弹出时始终显示在鼠标指针旁，并在显示期间实时跟随鼠标移动",
-        ),
-    ]
-    .into_iter()
-    .map(|(target, desc)| {
-        let selected = computed(move || cfg_sig.with(|c| c.anchor_target == target));
-        selectable_option_card(target.label(), Some(desc), selected, move || {
-            store.commit(|c| c.anchor_target = target);
-        })
-    })
-    .collect();
-
-    let target_card = fluent_card(
-        "p-4",
-        view()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                text("跟随目标")
-                    .font_weight(FontWeight::MEDIUM)
-                    .app_class(cls("text-sm text-foreground")),
-            )
-            .child(view().flex_row().items_stretch().gap_2p5().children(target_cards))
-            .into_element(),
+    let target_card = segmented_setting_card(
+        svg_icon(ICON_POINTER_SVG, 20.0, "text-muted-foreground shrink-0"),
+        "跟随目标",
+        move || {
+            let desc = match cfg_sig.with(|c| c.anchor_target) {
+                AnchorTarget::CaretOnly => "仅在获取到文本光标时显示在光标旁",
+                AnchorTarget::CaretOrMouse => {
+                    "优先贴近文本光标；拿不到光标或全屏未静默时改在鼠标旁弹出并跟随"
+                }
+                AnchorTarget::AlwaysMouse => {
+                    "弹出时始终显示在鼠标指针旁，并在显示期间实时跟随鼠标移动"
+                }
+            };
+            (desc, SubtitleTone::Normal)
+        },
+        vec![
+            SegmentedOption::new(AnchorTarget::CaretOnly, AnchorTarget::CaretOnly.label()),
+            SegmentedOption::new(AnchorTarget::CaretOrMouse, AnchorTarget::CaretOrMouse.label()),
+            SegmentedOption::new(AnchorTarget::AlwaysMouse, AnchorTarget::AlwaysMouse.label()),
+        ],
+        move || cfg_sig.with(|c| c.anchor_target),
+        move |target| store.commit(|c| c.anchor_target = target),
     );
 
-    let anchor_card = fluent_card(
-        "p-4",
-        view()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                text("停靠象限")
-                    .font_weight(FontWeight::MEDIUM)
-                    .app_class(cls("text-sm text-foreground")),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2p5()
-                    .child(anchor_btn(BadgeAnchor::TopLeft))
-                    .child(anchor_btn(BadgeAnchor::TopRight)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2p5()
-                    .child(anchor_btn(BadgeAnchor::BottomLeft))
-                    .child(anchor_btn(BadgeAnchor::BottomRight)),
-            )
-            .into_element(),
+    let anchor_card = segmented_setting_card(
+        svg_icon(
+            ICON_GRID_QUADRANT_SVG,
+            20.0,
+            "text-muted-foreground shrink-0",
+        ),
+        "停靠象限",
+        move || {
+            let desc = match cfg_sig.with(|c| c.anchor) {
+                BadgeAnchor::TopLeft => "相对锚点停靠在左上方",
+                BadgeAnchor::TopRight => "相对锚点停靠在右上方",
+                BadgeAnchor::BottomLeft => "相对锚点停靠在左下方",
+                BadgeAnchor::BottomRight => "相对锚点停靠在右下方",
+            };
+            (desc, SubtitleTone::Normal)
+        },
+        vec![
+            SegmentedOption::new(BadgeAnchor::TopLeft, "左上"),
+            SegmentedOption::new(BadgeAnchor::TopRight, "右上"),
+            SegmentedOption::new(BadgeAnchor::BottomLeft, "左下"),
+            SegmentedOption::new(BadgeAnchor::BottomRight, "右下"),
+        ],
+        move || cfg_sig.with(|c| c.anchor),
+        move |anchor| store.commit(|c| c.anchor = anchor),
     );
 
     let position_cards = fluent_stack(vec![

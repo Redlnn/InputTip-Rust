@@ -126,7 +126,7 @@ pub(crate) fn build_status_page(
                         .gap_2()
                         .child(fluent_button(
                             "启用提示",
-                            Some(fluent_lucide_icon(IconName::CircleCheck, "size-3.5")),
+                            Some(fluent_lucide_icon(IconName::CircleCheck, "size-4")),
                             || FluentButtonStyle::Accent,
                             move || is_auto_paused.get() || cfg_sig.with(|c| c.enabled),
                             false,
@@ -139,7 +139,7 @@ pub(crate) fn build_status_page(
                         ))
                         .child(fluent_button(
                             "暂停提示",
-                            Some(svg_icon(ICON_PAUSE_CIRCLE_SVG, 14.0, "shrink-0")),
+                            Some(svg_icon(ICON_PAUSE_CIRCLE_SVG, 16.0, "shrink-0")),
                             || FluentButtonStyle::Standard,
                             move || is_auto_paused.get() || cfg_sig.with(|c| !c.enabled),
                             false,
@@ -153,7 +153,7 @@ pub(crate) fn build_status_page(
                 )
                 .child(fluent_button(
                     "退出程序",
-                    Some(fluent_lucide_icon(IconName::LogOut, "size-3.5")),
+                    Some(fluent_lucide_icon(IconName::LogOut, "size-4")),
                     || FluentButtonStyle::DangerText,
                     || false,
                     false,
@@ -170,7 +170,7 @@ pub(crate) fn build_status_page(
                 .pt_4()
                 .child(fluent_button(
                     "启动后台服务",
-                    Some(fluent_lucide_icon(IconName::CircleCheck, "size-3.5")),
+                    Some(fluent_lucide_icon(IconName::CircleCheck, "size-4")),
                     || FluentButtonStyle::Accent,
                     || false,
                     false,
@@ -178,7 +178,7 @@ pub(crate) fn build_status_page(
                 ))
                 .child(fluent_button(
                     "退出设置",
-                    Some(fluent_lucide_icon(IconName::LogOut, "size-3.5")),
+                    Some(fluent_lucide_icon(IconName::LogOut, "size-4")),
                     || FluentButtonStyle::DangerText,
                     || false,
                     false,

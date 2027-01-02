@@ -7,9 +7,9 @@ pub(crate) use monitor::{
 pub(crate) use rule_editor::RuleEditorSignals;
 
 use crate::widgets::{
-    ConfigStore, FLUENT_CARD_CLASS, FLUENT_RADIO_SELECTED_CLASS, RADIUS_SUBCARD, cls,
-    fluent_accent_tag, fluent_card, fluent_chip, fluent_lucide_icon, fluent_section, fluent_stack,
-    fluent_tag, page_title, selectable_option_card,
+    ConfigStore, FLUENT_CARD_CLASS, ICON_DATABASE_SVG, ICON_LANGUAGES_SVG, SegmentedOption,
+    SubtitleTone, cls, fluent_accent_tag, fluent_card, fluent_lucide_icon, fluent_section,
+    fluent_segmented, fluent_stack, fluent_tag, page_title, segmented_setting_card, svg_icon,
 };
 use ime_cue::config::{ImeDetectionMode, ImeRuleTarget};
 use ime_cue::ime::BUILTIN_IME_PROFILES;
@@ -50,13 +50,14 @@ pub(crate) fn target_toggle_pair(
     current: impl Fn() -> ImeRuleTarget + Copy + 'static,
     on_select: impl Fn(ImeRuleTarget) + Copy + 'static,
 ) -> AnyElement {
-    view()
-        .flex_row()
-        .gap_1p5()
-        .children(order.into_iter().map(|t| {
-            fluent_chip(t.label(), move || current() == t, move || on_select(t))
-        }))
-        .into_element()
+    fluent_segmented(
+        order
+            .into_iter()
+            .map(|t| SegmentedOption::new(t, t.label()))
+            .collect(),
+        current,
+        on_select,
+    )
 }
 
 fn build_ime_mode_section(store: ConfigStore) -> AnyElement {
@@ -64,33 +65,26 @@ fn build_ime_mode_section(store: ConfigStore) -> AnyElement {
     let is_custom =
         computed(move || cfg_sig.with(|c| c.ime_detection_mode == ImeDetectionMode::Custom));
 
-    let mode_cards: Vec<AnyElement> = [
-        (
-            ImeDetectionMode::Auto,
-            "优先命中启用的自定义规则；未命中时按 TSF 匹配内置常见输入法特征表，未知输入法自动走差分学习。",
-        ),
-        (
-            ImeDetectionMode::Custom,
-            "严格按下方自定义规则顺序判定，均未命中时回退到默认状态（规则表为空时自动回退智能识别）。",
-        ),
-    ]
-    .into_iter()
-    .map(|(mode, desc)| {
-        let selected = computed(move || cfg_sig.with(|c| c.ime_detection_mode == mode));
-        selectable_option_card(mode.label(), Some(desc), selected, move || {
-            store.commit(|c| c.ime_detection_mode = mode);
-        })
-    })
-    .collect();
-
-    let mode_row = fluent_card(
-        "p-4",
-        view()
-            .flex_row()
-            .items_stretch()
-            .gap_2p5()
-            .children(mode_cards)
-            .into_element(),
+    let mode_row = segmented_setting_card(
+        svg_icon(ICON_LANGUAGES_SVG, 20.0, "text-muted-foreground shrink-0"),
+        "中文输入法识别策略",
+        move || {
+            let desc = match cfg_sig.with(|c| c.ime_detection_mode) {
+                ImeDetectionMode::Auto => {
+                    "优先命中启用的自定义规则；未命中时按 TSF 匹配内置特征表，未知输入法自动走差分学习（推荐）"
+                }
+                ImeDetectionMode::Custom => {
+                    "严格按下方自定义规则顺序判定，均未命中时回退到默认状态（规则表为空时自动回退智能识别）"
+                }
+            };
+            (desc, SubtitleTone::Normal)
+        },
+        vec![
+            SegmentedOption::new(ImeDetectionMode::Auto, ImeDetectionMode::Auto.label()),
+            SegmentedOption::new(ImeDetectionMode::Custom, ImeDetectionMode::Custom.label()),
+        ],
+        move || cfg_sig.with(|c| c.ime_detection_mode),
+        move |mode| store.commit(|c| c.ime_detection_mode = mode),
     );
 
     let custom_base_row = dynamic(move || {
@@ -128,14 +122,15 @@ fn build_ime_mode_section(store: ConfigStore) -> AnyElement {
     .into_element();
 
     fluent_section(
-        "中文输入法识别策略",
-        Some("日常推荐使用“智能识别 + 规则覆盖”；仅当需要完全接管特定冷门输入法时切换纯自定义模式。"),
+        "识别策略",
+        None,
         None,
         fluent_stack(vec![mode_row, custom_base_row]),
     )
 }
 
-/// WinUI 3 `SettingsExpander` for the 13 built-in IME profiles.
+/// Authentic WinUI 3 `SettingsExpander` for the 13 built-in IME profiles: flat full-width rows
+/// separated by 1px hairline dividers over a sunken secondary surface (no nested cards).
 fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElement {
     let expanded = signal(true);
 
@@ -144,78 +139,117 @@ fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElem
         .px_4()
         .py_3p5()
         .flex_row()
-        .items_center()
+        .items_start()
         .justify_between()
-        .gap_3()
+        .gap_4()
         .cursor_pointer()
         .app_class(cls("hover:bg-accent/50 transition-colors"))
         .on_press(move || expanded.set(!expanded.get_untracked()))
         .child(
             view()
-                .flex_col()
-                .gap_0p5()
+                .flex_row()
+                .items_start()
+                .gap_3p5()
                 .flex_1()
                 .min_w_0()
+                .child(svg_icon(
+                    ICON_DATABASE_SVG,
+                    20.0,
+                    "text-muted-foreground shrink-0 mt-0.5",
+                ))
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
                         .child(
-                            text("内置常见输入法特征表")
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .app_class(cls("text-sm text-foreground")),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    text("内置常见输入法特征表")
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .app_class(cls("text-sm text-foreground")),
+                                )
+                                .child(fluent_tag(
+                                    format!("{} 项内置", BUILTIN_IME_PROFILES.len()),
+                                    false,
+                                )),
                         )
-                        .child(fluent_tag(
-                            format!("{} 项内置", BUILTIN_IME_PROFILES.len()),
-                            false,
-                        )),
-                )
-                .child(
-                    text("通过 TSF CLSID、Profile 描述与模块名自动识别以下输入法并隔离学习状态，避免共享 HKL (0x08040804) 导致的多输入法串扰")
-                        .app_class(cls("text-xs text-muted-foreground")),
+                        .child(
+                            text("通过 TSF CLSID、Profile 描述与模块名自动识别以下输入法并隔离学习状态，避免共享 HKL (0x08040804) 导致的多输入法串扰")
+                                .app_class(cls("text-[12.5px] leading-relaxed text-muted-foreground")),
+                        ),
                 ),
         )
-        .child(dynamic(move || {
-            let icon = if expanded.get() {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            };
-            fluent_lucide_icon(icon, "size-4 text-muted-foreground shrink-0")
-        }));
+        .child(
+            view().mt_0p5().child(dynamic(move || {
+                let icon = if expanded.get() {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                fluent_lucide_icon(icon, "size-4 text-muted-foreground shrink-0")
+            })),
+        );
 
     let body = dynamic(move || {
         expanded.get().then(|| {
             let rows: Vec<AnyElement> = BUILTIN_IME_PROFILES
                 .iter()
-                .map(|profile| {
+                .enumerate()
+                .map(|(idx, profile)| {
                     let pid = profile.id;
                     let is_active =
                         computed(move || live_ime.with(|s| s.identity.builtin_id == Some(pid)));
+                    let divider = if idx > 0 { "border-t border-border" } else { "" };
                     view()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded(px(RADIUS_SUBCARD))
+                        .relative()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
                         .app_class(move || {
                             if is_active.get() {
-                                cls(FLUENT_RADIO_SELECTED_CLASS)
+                                Some(SharedString::from(format!(
+                                    "{divider} bg-primary/6 transition-colors"
+                                )))
                             } else {
-                                cls("border border-border bg-muted")
+                                Some(SharedString::from(format!(
+                                    "{divider} bg-transparent hover:bg-accent/45 transition-colors"
+                                )))
                             }
                         })
+                        .child(dynamic(move || {
+                            is_active.get().then(|| {
+                                view()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(10.0))
+                                    .bottom(px(10.0))
+                                    .w(px(3.0))
+                                    .pointer_events(PointerEvents::None)
+                                    .app_class(cls("rounded-r-full bg-primary"))
+                                    .into_element()
+                            })
+                        }))
                         .child(
                             view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_2()
                                         .flex_wrap()
                                         .child(
                                             text(profile.name)
@@ -227,24 +261,24 @@ fn build_builtin_ime_expander(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElem
                                             is_active.get().then(|| fluent_accent_tag("当前活动"))
                                         })),
                                 )
-                                .child(fluent_tag(profile.strategy.label(), false)),
+                                .child(
+                                    text(profile.typical_codes)
+                                        .app_class(cls("text-xs font-mono text-foreground mt-1.5")),
+                                )
+                                .child(
+                                    text(profile.note).app_class(cls(
+                                        "text-xs leading-snug text-muted-foreground mt-0.5",
+                                    )),
+                                ),
                         )
-                        .child(
-                            text(profile.typical_codes)
-                                .app_class(cls("text-xs font-mono text-foreground")),
-                        )
-                        .child(text(profile.note).app_class(cls("text-xs text-muted-foreground")))
+                        .child(fluent_tag(profile.strategy.label(), false))
                         .into_element()
                 })
                 .collect();
 
             view()
                 .flex_col()
-                .gap_1p5()
-                .px_4()
-                .pt_3()
-                .pb_4()
-                .app_class(cls("border-t border-border"))
+                .app_class(cls("border-t border-border bg-muted"))
                 .children(rows)
                 .into_element()
         })

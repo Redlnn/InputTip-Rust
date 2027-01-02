@@ -1,7 +1,7 @@
 use crate::widgets::{
-    ConfigStore, FluentButtonStyle, cls, fluent_button, fluent_card, fluent_lucide_icon,
-    fluent_section, fluent_stack, fluent_textarea, page_title, parse_process_lines,
-    selectable_option_card, switch_setting_card,
+    ConfigStore, FluentButtonStyle, ICON_SHIELD_SVG, SegmentedOption, SubtitleTone, cls,
+    fluent_button, fluent_card, fluent_lucide_icon, fluent_section, fluent_stack, fluent_textarea,
+    page_title, parse_process_lines, segmented_setting_card, svg_icon, switch_setting_card,
 };
 use ime_cue::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
 use nsh_core::prelude::*;
@@ -82,53 +82,30 @@ pub(crate) fn build_gaming_page(
         });
     }
 
-    let ac_action_cards: Vec<AnyElement> = [
-        (
-            AnticheatAction::Disabled,
-            "关闭保护",
-            "不检测反作弊进程或内核驱动，保持常规监听",
-        ),
-        (
-            AnticheatAction::Pause,
-            "自动暂停（推荐）",
-            "命中反作弊时卸载所有钩子，退出游戏后自动恢复",
-        ),
-        (
-            AnticheatAction::Exit,
-            "直接退出",
-            "命中反作弊后立即彻底退出守护进程与设置窗口",
-        ),
-    ]
-    .into_iter()
-    .map(|(action, label, desc)| {
-        let selected = computed(move || cfg_sig.with(|c| c.anticheat_action() == action));
-        selectable_option_card(label, Some(desc), selected, move || {
-            store.commit(|c| c.set_anticheat_action(action));
-        })
-    })
-    .collect();
-
-    let strategy_card = fluent_card(
-        "p-4",
-        view()
-            .flex_col()
-            .gap_3()
-            .child(
-                view()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        text("反作弊检测响应策略")
-                            .font_weight(FontWeight::MEDIUM)
-                            .app_class(cls("text-sm text-foreground")),
-                    )
-                    .child(
-                        text("统一选择命中反作弊时的动作，避免独立开关组合产生冲突")
-                            .app_class(cls("text-xs text-muted-foreground")),
-                    ),
-            )
-            .child(view().flex_row().items_stretch().gap_2p5().children(ac_action_cards))
-            .into_element(),
+    let strategy_card = segmented_setting_card(
+        svg_icon(ICON_SHIELD_SVG, 20.0, "text-muted-foreground shrink-0"),
+        "反作弊检测响应策略",
+        move || match cfg_sig.with(|c| c.anticheat_action()) {
+            AnticheatAction::Disabled => (
+                "不检测反作弊进程或内核驱动，保持常规监听（游玩强反作弊游戏时请谨慎）",
+                SubtitleTone::Caution,
+            ),
+            AnticheatAction::Pause => (
+                "命中反作弊时卸载所有钩子，退出游戏后自动恢复（推荐）",
+                SubtitleTone::Normal,
+            ),
+            AnticheatAction::Exit => (
+                "命中反作弊后立即彻底退出守护进程与设置窗口",
+                SubtitleTone::Danger,
+            ),
+        },
+        vec![
+            SegmentedOption::new(AnticheatAction::Disabled, "关闭保护"),
+            SegmentedOption::new(AnticheatAction::Pause, "自动暂停"),
+            SegmentedOption::new(AnticheatAction::Exit, "直接退出"),
+        ],
+        move || cfg_sig.with(|c| c.anticheat_action()),
+        move |action| store.commit(|c| c.set_anticheat_action(action)),
     );
 
     let protection_cards = fluent_stack(vec![
@@ -282,7 +259,7 @@ fn process_list_card_inner(
                     )
                     .child(fluent_button(
                         action_label,
-                        Some(fluent_lucide_icon(action_icon, "size-3.5")),
+                        Some(fluent_lucide_icon(action_icon, "size-4")),
                         || FluentButtonStyle::Standard,
                         || false,
                         true,
