@@ -1,7 +1,7 @@
 use crate::pages::input_method::RuleEditorSignals;
 use crate::widgets::{ConfigStore, cls, divided_stack, section_card};
-use input_tip::config::AppConfig;
-use input_tip::tray;
+use ime_cue::config::AppConfig;
+use ime_cue::tray;
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
 
@@ -124,7 +124,7 @@ pub(crate) fn build_about_page(
         .flex_col()
         .gap_5()
         .child(section_card(
-            "InputTip",
+            "ImeCue",
             Some("原生 Rust + 纯 CPU SDF / DirectWrite 实现的 Windows 光标旁输入法状态提示工具，常驻守护进程与设置界面解耦，零注入、超低内存占用。"),
             Some(ui::badge(concat!("v", env!("CARGO_PKG_VERSION"))).secondary().into_element()),
             about_badges,

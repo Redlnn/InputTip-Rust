@@ -12,7 +12,7 @@ use crate::widgets::{
     ConfigStore, cls, disabled_option_card, divided_stack, format_px, format_ratio, rgb_col,
     rgba_col, section_card, selectable_option_card, slider_setting_row, switch_setting_row,
 };
-use input_tip::config::{
+use ime_cue::config::{
     AppConfig, BackdropMaterial, BadgeTheme, SystemBackdropSupport, system_backdrop_support,
 };
 use nsh_core::prelude::*;

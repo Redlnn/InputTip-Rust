@@ -1,6 +1,6 @@
 use super::ColorSlot;
 use crate::widgets::{CAPS_ARROW_SVG, cls, rgb_col, rgba_col, section_card};
-use input_tip::config::{AppConfig, BadgeAnchor, BadgeVisualStyle, compute_badge_card_size};
+use ime_cue::config::{AppConfig, BadgeAnchor, BadgeVisualStyle, compute_badge_card_size};
 use nsh_core::{element::ImageSrc, prelude::*};
 use nsh_shadcn as ui;
 

@@ -1,8 +1,8 @@
 use super::monitor::LiveImeSnapshot;
 use super::target_toggle_pair;
 use crate::widgets::{ConfigStore, cls, native_switch, rgb_col, section_card};
-use input_tip::config::{ImeCustomRule, ImeRuleTarget};
-use input_tip::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
+use ime_cue::config::{ImeCustomRule, ImeRuleTarget};
+use ime_cue::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
 use std::sync::Arc;
@@ -672,7 +672,7 @@ fn build_custom_rule_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_tip::ime::{ImeIdentityKey, ResolvedImeIdentity};
+    use ime_cue::ime::{ImeIdentityKey, ResolvedImeIdentity};
 
     #[test]
     fn editing_index_remaps_correctly_on_remove_and_swap() {

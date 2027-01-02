@@ -1,5 +1,5 @@
-use input_tip::ime::FocusTarget;
-use input_tip::state_machine::ScreenRect;
+use ime_cue::ime::FocusTarget;
+use ime_cue::state_machine::ScreenRect;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};

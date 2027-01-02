@@ -1,7 +1,7 @@
 use crate::widgets::{
     ConfigStore, cls, format_hex, hsla_to_rgb, rgb_col, rgb_to_hsla, section_card,
 };
-use input_tip::config::AppConfig;
+use ime_cue::config::AppConfig;
 use nsh_base::{ColorChannel, ColorFormat, ColorPickerEvent, ColorSpace};
 use nsh_core::prelude::*;
 use nsh_shadcn as ui;

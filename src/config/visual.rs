@@ -52,7 +52,7 @@ pub fn compute_badge_card_size(
 }
 
 /// Shared visual model computed once and consumed by both the live CPU overlay renderer
-/// (`src/overlay/mod.rs`) and the settings UI preview (`src/bin/input_tip_settings/`).
+/// (`src/overlay/mod.rs`) and the settings UI preview (`src/bin/ime_cue_settings/`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BadgeVisualStyle {
     pub card_w: i32,

@@ -16,24 +16,24 @@ pub const WM_APP_ANTICHEAT_RESULT: u32 = 0x8000 + 0x46;
 pub const WM_APP_OVERLAY_WATCH: u32 = 0x8000 + 0x47;
 pub const WM_APP_MOUSE_VSYNC: u32 = 0x8000 + 0x48;
 
-pub const APP_USER_MODEL_ID: &str = "Redlnn.InputTip";
-pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.InputTip");
+pub const APP_USER_MODEL_ID: &str = "Redlnn.ImeCue";
+pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.ImeCue");
 pub const ARG_FROM_DAEMON: &str = "--from-daemon";
 pub const ARG_AUTOSTART: &str = "--autostart";
 pub const ARG_SILENT: &str = "--silent";
 pub const ARG_EXIT: &str = "--exit";
 
-pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("InputTipRsDaemonMsgWnd");
-pub const SETTINGS_WINDOW_TITLE: &str = "InputTip 设置";
-pub const SETTINGS_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsSettingsMutex_v1");
-pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\InputTipRsDaemonMutex_v1");
+pub const DAEMON_WINDOW_CLASS: PCWSTR = w!("ImeCueDaemonMsgWnd");
+pub const SETTINGS_WINDOW_TITLE: &str = "ImeCue 设置";
+pub const SETTINGS_MUTEX_NAME: PCWSTR = w!("Local\\ImeCueSettingsMutex_v1");
+pub const DAEMON_MUTEX_NAME: PCWSTR = w!("Local\\ImeCueDaemonMutex_v1");
 
-pub const DAEMON_EXE_NAME: &str = "input-tip.exe";
-pub const SETTINGS_EXE_NAME: &str = "input-tip-settings.exe";
+pub const DAEMON_EXE_NAME: &str = "ime-cue.exe";
+pub const SETTINGS_EXE_NAME: &str = "ime-cue-settings.exe";
 
-const DAEMON_TITLE_RUNNING: &str = "InputTipRsDaemon";
-const DAEMON_TITLE_PAUSED: &str = "InputTipRsDaemon|PAUSED";
-const DAEMON_TITLE_AC_PREFIX: &str = "InputTipRsDaemon|AC:";
+const DAEMON_TITLE_RUNNING: &str = "ImeCueDaemon";
+const DAEMON_TITLE_PAUSED: &str = "ImeCueDaemon|PAUSED";
+const DAEMON_TITLE_AC_PREFIX: &str = "ImeCueDaemon|AC:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRuntimeState {
@@ -80,22 +80,22 @@ pub fn query_daemon_runtime_state() -> DaemonRuntimeState {
 
 pub fn msg_reload_config() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_RELOAD_V1")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_IMECUE_RELOAD_V1")) })
 }
 
 pub fn msg_preview_badge() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_PREVIEW_V1")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_IMECUE_PREVIEW_V1")) })
 }
 
 pub fn msg_exit_daemon() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_EXIT_V1")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_IMECUE_EXIT_V1")) })
 }
 
 pub fn msg_open_settings() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_INPUTTIP_RS_OPEN_SETTINGS_V1")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WM_IMECUE_OPEN_SETTINGS_V1")) })
 }
 
 pub fn notify_daemon_reload() {
@@ -140,7 +140,7 @@ fn find_settings_window_inner(require_current_pid: bool) -> Option<HWND> {
     }
 
     // Only match visible (including minimized) top-level windows titled `SETTINGS_WINDOW_TITLE`
-    // AND owned by `input-tip-settings.exe` (or the current process) so we never match a hidden
+    // AND owned by `ime-cue-settings.exe` (or the current process) so we never match a hidden
     // framework host window or an unrelated process with the same title.
     unsafe extern "system" fn enum_find_visible_settings(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
@@ -220,7 +220,7 @@ pub fn focus_existing_settings_window_with_retry() -> bool {
 }
 
 /// Asks the already-running daemon to open or focus the settings window so that
-/// `input-tip-settings.exe` is spawned as a direct child of the live daemon
+/// `ime-cue-settings.exe` is spawned as a direct child of the live daemon
 /// (preserving parent-child process association in Task Manager and avoiding orphans).
 pub fn notify_daemon_open_settings() -> bool {
     let Some(hwnd) = find_daemon_window() else {
@@ -237,7 +237,7 @@ pub fn notify_daemon_open_settings() -> bool {
 }
 
 /// Sends `WM_CLOSE` ONLY to windows titled `SETTINGS_WINDOW_TITLE` whose owning executable is
-/// verified to be `input-tip-settings.exe`, preventing accidental closure of unrelated windows.
+/// verified to be `ime-cue-settings.exe`, preventing accidental closure of unrelated windows.
 pub fn close_settings_window() {
     unsafe extern "system" fn enum_close_settings(hwnd: HWND, _lparam: LPARAM) -> BOOL {
         let mut buf = [0u16; 128];

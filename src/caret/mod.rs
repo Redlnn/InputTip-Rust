@@ -1,16 +1,16 @@
 mod uia;
 mod win32;
 
-pub use input_tip::config::WM_APP_SNAPSHOT_READY;
+pub use ime_cue::config::WM_APP_SNAPSHOT_READY;
 
-use input_tip::config::{AppConfig, WM_APP_ANTICHEAT_RESULT, is_builtin_blacklisted_process};
-use input_tip::guard::{self, CompiledAnticheatList};
-use input_tip::ime::{
+use ime_cue::config::{AppConfig, WM_APP_ANTICHEAT_RESULT, is_builtin_blacklisted_process};
+use ime_cue::guard::{self, CompiledAnticheatList};
+use ime_cue::ime::{
     CAPS_DIRTY_CAPS, CAPS_DIRTY_SHIFT, CapsRefreshMode, FocusTarget, ImeDetector, ImeRuleConfig,
     ProcessNameCache, get_window_class, query_keyboard_layout_hkl, resolve_focus_target,
 };
-use input_tip::logger;
-use input_tip::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
+use ime_cue::logger;
+use ime_cue::state_machine::{InputStatus, ProbeSnapshot, ScreenRect, TriggerKind};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -269,7 +269,7 @@ pub fn spawn_caret_worker(
 
     // Use the OS default 1 MB lazily-committed stack so deep COM/UIA/RPC and DllMain chains never overflow.
     let join_handle = thread::Builder::new()
-        .name("input-tip-mta-uia".into())
+        .name("ime-cue-mta-uia".into())
         .spawn(move || {
             let _exit_flag = WorkerExitFlag(exited_for_worker);
             let _com_guard = ComUninitGuard(

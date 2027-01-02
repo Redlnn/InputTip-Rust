@@ -86,7 +86,7 @@ pub fn is_single_instance_running(name: PCWSTR) -> bool {
     }
 }
 
-/// Queries the lowercase executable basename (e.g. `"input-tip-settings.exe"`) for `pid`.
+/// Queries the lowercase executable basename (e.g. `"ime-cue-settings.exe"`) for `pid`.
 pub fn query_pid_exe_basename(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -117,8 +117,8 @@ fn resolve_daemon_exe_from_current(cur: &Path) -> Option<PathBuf> {
     if sibling.is_file() {
         return Some(sibling);
     }
-    // Only fall back to `cur` when the running binary itself is `input-tip.exe` (never fall back
-    // to `input-tip-settings.exe` when `input-tip.exe` is missing, avoiding recursive self-spawns).
+    // Only fall back to `cur` when the running binary itself is `ime-cue.exe` (never fall back
+    // to `ime-cue-settings.exe` when `ime-cue.exe` is missing, avoiding recursive self-spawns).
     if cur
         .file_name()
         .and_then(|n| n.to_str())
@@ -130,14 +130,14 @@ fn resolve_daemon_exe_from_current(cur: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Resolves the sibling `input-tip.exe` daemon binary path regardless of whether called from
-/// `input-tip.exe` or `input-tip-settings.exe`.
+/// Resolves the sibling `ime-cue.exe` daemon binary path regardless of whether called from
+/// `ime-cue.exe` or `ime-cue-settings.exe`.
 pub fn daemon_exe_path() -> Option<PathBuf> {
     let cur = env::current_exe().ok()?;
     resolve_daemon_exe_from_current(&cur)
 }
 
-/// Resolves the sibling `input-tip-settings.exe` GUI binary path.
+/// Resolves the sibling `ime-cue-settings.exe` GUI binary path.
 pub fn settings_exe_path() -> Option<PathBuf> {
     let cur = env::current_exe().ok()?;
     let sibling = cur.parent()?.join(SETTINGS_EXE_NAME);
@@ -234,7 +234,7 @@ pub fn detect_system_dark_mode() -> bool {
 pub fn sync_autostart(enable: bool) {
     unsafe {
         let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        let value_name = w!("InputTipRs");
+        let value_name = w!("ImeCue");
         let mut hkey = HKEY::default();
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn daemon_exe_path_never_falls_back_to_settings_binary_when_daemon_missing() {
         let base = std::env::temp_dir().join(format!(
-            "input_tip_exe_resolve_{}",
+            "ime_cue_exe_resolve_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);

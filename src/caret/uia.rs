@@ -1,6 +1,6 @@
 use super::win32::{LazyChromiumRenderHwnd, extract_msaa_caret, rect_within_bounds};
-use input_tip::config::WM_APP_WIN_FOCUS_EVENT;
-use input_tip::state_machine::ScreenRect;
+use ime_cue::config::WM_APP_WIN_FOCUS_EVENT;
+use ime_cue::state_machine::ScreenRect;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ffi::c_void;

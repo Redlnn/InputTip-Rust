@@ -1,5 +1,5 @@
 use crate::widgets::{ConfigStore, cls, rgb_col, section_card, switch_setting_row};
-use input_tip::config::{
+use ime_cue::config::{
     DaemonRuntimeState, notify_daemon_exit, query_daemon_runtime_state, spawn_daemon_subprocess,
 };
 use nsh_core::{element::desktop, prelude::*};
@@ -179,7 +179,7 @@ pub(crate) fn build_status_page(
             None,
             switch_setting_row(
                 "开机自动启动",
-                Some("随 Windows 登录自动在系统托盘启动 InputTip 后台服务"),
+                Some("随 Windows 登录自动在系统托盘启动 ImeCue 后台服务"),
                 move || cfg_sig.with(|c| c.launch_at_startup),
                 move |v| store.commit_with_autostart(|c| c.launch_at_startup = v),
             ),

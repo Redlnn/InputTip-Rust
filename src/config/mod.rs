@@ -18,7 +18,7 @@ use std::time::Duration;
 pub const BUILTIN_BLACKLIST_PROCESSES: &[&str] = &[SETTINGS_EXE_NAME];
 
 /// Filenames placed beside the executables to force portable mode (storing `config.toml` and UI
-/// window state in the application directory instead of `%APPDATA%\InputTipRs`).
+/// window state in the application directory instead of `%APPDATA%\ImeCue`).
 pub const PORTABLE_MARKER_FILES: &[&str] = &[".portable", "portable", "portable.txt"];
 
 pub fn is_builtin_blacklisted_process(process_name: &str) -> bool {
@@ -421,7 +421,7 @@ fn resolve_config_location(exe_dir: Option<&Path>, appdata: Option<&Path>) -> (P
         }
     }
     if let Some(ad) = appdata {
-        return (ad.join("InputTipRs").join("config.toml"), false);
+        return (ad.join("ImeCue").join("config.toml"), false);
     }
     (PathBuf::from("config.toml"), true)
 }
@@ -605,7 +605,7 @@ impl AppConfig {
     }
 
     /// Returns `true` when configuration and settings state are stored beside the executable
-    /// (portable mode), or `false` when stored under `%APPDATA%\InputTipRs` (installed mode).
+    /// (portable mode), or `false` when stored under `%APPDATA%\ImeCue` (installed mode).
     pub fn is_portable_mode() -> bool {
         Self::resolved_config_location().1
     }
@@ -940,7 +940,7 @@ mod tests {
 
     #[test]
     fn single_instance_mutex_prevents_duplicates_and_releases_on_drop() {
-        let name = w!("Local\\InputTipRsUnitTestSingleInstanceMutex_v1");
+        let name = w!("Local\\ImeCueUnitTestSingleInstanceMutex_v1");
         let first = acquire_single_instance_mutex(name);
         let guard = match first {
             SingleInstanceLock::Acquired(g) => g,
@@ -966,7 +966,7 @@ mod tests {
     #[test]
     fn atomic_save_and_corrupt_toml_backup_preserve_user_file() {
         let base = std::env::temp_dir().join(format!(
-            "input_tip_cfg_test_{}",
+            "ime_cue_cfg_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1007,45 +1007,45 @@ mod tests {
             blacklist_processes: Vec::new(),
             ..Default::default()
         };
-        assert!(is_builtin_blacklisted_process("input-tip-settings.exe"));
-        assert!(is_builtin_blacklisted_process("INPUT-TIP-SETTINGS.EXE"));
-        assert!(cfg.is_process_blacklisted("input-tip-settings.exe"));
+        assert!(is_builtin_blacklisted_process("ime-cue-settings.exe"));
+        assert!(is_builtin_blacklisted_process("IME-CUE-SETTINGS.EXE"));
+        assert!(cfg.is_process_blacklisted("ime-cue-settings.exe"));
         assert!(!cfg.is_process_blacklisted("notepad.exe"));
     }
 
     #[test]
     fn portable_and_installed_config_path_detection() {
         let root = std::env::temp_dir().join(format!(
-            "input_tip_portable_detect_{}",
+            "ime_cue_portable_detect_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
         let appdata = root.join("RoamingAppData");
 
         // 1. Standard Program Files & per-user AppData\Local\Programs -> Installed mode
-        let pf_dir = root.join("Program Files").join("InputTip");
+        let pf_dir = root.join("Program Files").join("ImeCue");
         fs::create_dir_all(&pf_dir).unwrap();
         let (path, portable) = resolve_config_location(Some(&pf_dir), Some(&appdata));
         assert!(!portable);
-        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+        assert_eq!(path, appdata.join("ImeCue").join("config.toml"));
 
         let per_user_dir = root
             .join("AppData")
             .join("Local")
             .join("Programs")
-            .join("InputTip");
+            .join("ImeCue");
         fs::create_dir_all(&per_user_dir).unwrap();
         let (path, portable) = resolve_config_location(Some(&per_user_dir), Some(&appdata));
         assert!(!portable);
-        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+        assert_eq!(path, appdata.join("ImeCue").join("config.toml"));
 
         // 2. Custom install path containing Inno Setup uninstaller -> Installed mode
-        let custom_installed = root.join("CustomApps").join("InputTip");
+        let custom_installed = root.join("CustomApps").join("ImeCue");
         fs::create_dir_all(&custom_installed).unwrap();
         fs::write(custom_installed.join("unins000.exe"), b"").unwrap();
         let (path, portable) = resolve_config_location(Some(&custom_installed), Some(&appdata));
         assert!(!portable);
-        assert_eq!(path, appdata.join("InputTipRs").join("config.toml"));
+        assert_eq!(path, appdata.join("ImeCue").join("config.toml"));
 
         // 3. Explicit `.portable` marker overrides installed dir detection -> Portable mode
         fs::write(custom_installed.join(".portable"), b"").unwrap();
@@ -1060,7 +1060,7 @@ mod tests {
         assert_eq!(path, pf_dir.join("config.toml"));
 
         // 5. Ordinary user folder without uninstaller -> Portable mode
-        let plain_dir = root.join("Tools").join("InputTip");
+        let plain_dir = root.join("Tools").join("ImeCue");
         fs::create_dir_all(&plain_dir).unwrap();
         let (path, portable) = resolve_config_location(Some(&plain_dir), Some(&appdata));
         assert!(portable);

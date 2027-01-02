@@ -2,7 +2,7 @@ use crate::widgets::{
     ConfigStore, cls, divided_stack, parse_process_lines, section_card, selectable_option_card,
     switch_setting_row,
 };
-use input_tip::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
+use ime_cue::config::{AnticheatAction, default_anticheat_processes, default_game_blacklist};
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
 use std::cell::{Cell, RefCell};

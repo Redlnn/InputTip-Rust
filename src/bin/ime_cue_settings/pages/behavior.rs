@@ -2,7 +2,7 @@ use crate::widgets::{
     ConfigStore, cls, divided_stack, section_card, selectable_option_card, slider_setting_row,
     switch_setting_row,
 };
-use input_tip::config::{AnchorTarget, BadgeAnchor};
+use ime_cue::config::{AnchorTarget, BadgeAnchor};
 use nsh_core::prelude::*;
 
 pub(crate) fn build_behavior_page(store: ConfigStore) -> AnyElement {

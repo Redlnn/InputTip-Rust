@@ -150,12 +150,12 @@ fn patch_manifest(
 ) -> String {
     let mut patched = base_manifest
         .replace(
-            "name=\"InputTip.Win8CjkIndicator\"",
+            "name=\"ImeCue.Indicator\"",
             &format!("name=\"{assembly_name}\""),
         )
         .replace("version=\"0.1.0.0\"", &format!("version=\"{file_ver_str}\""))
         .replace(
-            "<description>InputTip 输入法状态提示</description>",
+            "<description>ImeCue 输入法状态提示</description>",
             &format!("<description>{description}</description>"),
         );
 
@@ -163,7 +163,7 @@ fn patch_manifest(
         let next = patched.replace("uiAccess=\"false\"", "uiAccess=\"true\"");
         assert!(
             next != patched && next.contains("uiAccess=\"true\"") && !next.contains("uiAccess=\"false\""),
-            "INPUTTIP_UIACCESS=1 requested, but failed to patch uiAccess=\"false\" in assets/app.manifest"
+            "IMECUE_UIACCESS=1 requested, but failed to patch uiAccess=\"false\" in assets/app.manifest"
         );
         patched = next;
     }
@@ -204,7 +204,7 @@ BEGIN
             VALUE "InternalName", "{internal_name}\0"
             VALUE "LegalCopyright", "Copyright © 2026-2027 Redlnn (AGPL-3.0)\0"
             VALUE "OriginalFilename", "{orig_filename}\0"
-            VALUE "ProductName", "InputTip\0"
+            VALUE "ProductName", "ImeCue\0"
             VALUE "ProductVersion", "{product_ver}\0"
         END
     END
@@ -326,7 +326,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=INPUTTIP_UIACCESS");
+    println!("cargo:rerun-if-env-changed=IMECUE_UIACCESS");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -342,7 +342,7 @@ fn main() {
 
     let base_manifest_path = manifest_dir.join("assets").join("app.manifest");
     let base_manifest = fs::read_to_string(&base_manifest_path).expect("read assets/app.manifest");
-    let enable_uiaccess = env::var("INPUTTIP_UIACCESS").as_deref() == Ok("1");
+    let enable_uiaccess = env::var("IMECUE_UIACCESS").as_deref() == Ok("1");
     let strict_resources = env::var("PROFILE").as_deref() == Ok("release") || enable_uiaccess;
 
     let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
@@ -363,22 +363,22 @@ fn main() {
         env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| format!("{major}.{minor}.{patch}"));
 
     let mut bins = vec![BinResourceMeta {
-        bin_name: "input-tip",
-        assembly_name: "InputTip.Daemon",
-        file_description: "InputTip 输入法状态提示",
-        internal_name: "input-tip",
-        original_filename: "input-tip.exe",
+        bin_name: "ime-cue",
+        assembly_name: "ImeCue.Daemon",
+        file_description: "ImeCue 输入法状态提示",
+        internal_name: "ime-cue",
+        original_filename: "ime-cue.exe",
         comments: "Windows 光标旁输入法状态提示后台服务",
         uiaccess_eligible: true,
     }];
     if env::var_os("CARGO_FEATURE_SETTINGS_UI").is_some() {
         bins.push(BinResourceMeta {
-            bin_name: "input-tip-settings",
-            assembly_name: "InputTip.Settings",
-            file_description: "InputTip 设置",
-            internal_name: "input-tip-settings",
-            original_filename: "input-tip-settings.exe",
-            comments: "InputTip 图形化设置面板",
+            bin_name: "ime-cue-settings",
+            assembly_name: "ImeCue.Settings",
+            file_description: "ImeCue 设置",
+            internal_name: "ime-cue-settings",
+            original_filename: "ime-cue-settings.exe",
+            comments: "ImeCue 图形化设置面板",
             uiaccess_eligible: false,
         });
     }

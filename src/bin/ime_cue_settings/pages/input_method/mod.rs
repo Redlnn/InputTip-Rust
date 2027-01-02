@@ -7,8 +7,8 @@ pub(crate) use monitor::{
 pub(crate) use rule_editor::RuleEditorSignals;
 
 use crate::widgets::{ConfigStore, cls, section_card, selectable_option_card};
-use input_tip::config::{ImeDetectionMode, ImeRuleTarget};
-use input_tip::ime::BUILTIN_IME_PROFILES;
+use ime_cue::config::{ImeDetectionMode, ImeRuleTarget};
+use ime_cue::ime::BUILTIN_IME_PROFILES;
 use monitor::build_live_ime_monitor_card;
 use nsh_core::prelude::*;
 use nsh_shadcn as ui;

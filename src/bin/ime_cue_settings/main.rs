@@ -3,13 +3,13 @@
 mod pages;
 mod widgets;
 
-use input_tip::config::{
+use ime_cue::config::{
     APP_USER_MODEL_ID, ARG_FROM_DAEMON, AppConfig, DaemonRuntimeState, SETTINGS_MUTEX_NAME,
     SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex, find_daemon_window,
     focus_existing_settings_window, focus_existing_settings_window_with_retry,
     init_process_app_user_model_id, notify_daemon_open_settings,
 };
-use input_tip::ime::ImeRuleConfig;
+use ime_cue::ime::ImeRuleConfig;
 use nsh_core::{
     desktop::{Backdrop, WindowAttributes, WindowPosition},
     element::{ImageSrc, desktop},
@@ -51,7 +51,7 @@ fn run_settings_window() {
         if focus_existing_settings_window() {
             return;
         }
-        // If the daemon is already running and the user launched input-tip-settings.exe directly,
+        // If the daemon is already running and the user launched ime-cue-settings.exe directly,
         // delegate launch to the live daemon so Task Manager preserves the parent-child tree.
         if find_daemon_window().is_some() && notify_daemon_open_settings() {
             return;
@@ -68,7 +68,7 @@ fn run_settings_window() {
     };
 
     // Store window placement alongside the active config.toml (stays inside the portable folder
-    // in portable mode, and under %APPDATA%\InputTipRs when installed under Program Files).
+    // in portable mode, and under %APPDATA%\ImeCue when installed under Program Files).
     let data_dir = AppConfig::config_path()
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -76,7 +76,7 @@ fn run_settings_window() {
         .or_else(|| {
             env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
-                .map(|d| std::path::PathBuf::from(d).join("InputTipRs"))
+                .map(|d| std::path::PathBuf::from(d).join("ImeCue"))
         });
 
     let _ = run_app(
@@ -85,7 +85,7 @@ fn run_settings_window() {
             app_id: APP_USER_MODEL_ID.to_owned(),
             // Keep the framework's internal hidden root host title distinct from `SETTINGS_WINDOW_TITLE`
             // so `FindWindow`/window enumeration only ever targets the real `desktop::window()`.
-            title: "InputTipSettingsHost".to_owned(),
+            title: "ImeCueSettingsHost".to_owned(),
             size: (880, 640),
             appearance: Appearance::System,
             limits: Limits::standalone(),
@@ -296,7 +296,7 @@ fn settings_shell() -> impl IntoElement {
                 }
             }
         } else if saw_daemon_running.get_untracked() {
-            // Daemon exited (e.g. from tray "退出 InputTip" or exit_on_anticheat): exit settings too
+            // Daemon exited (e.g. from tray "退出 ImeCue" or exit_on_anticheat): exit settings too
             desktop::quit();
             return;
         }
@@ -493,7 +493,7 @@ fn build_sidebar(
                                 ),
                         )
                         .child(
-                            text("InputTip")
+                            text("ImeCue")
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .app_class(cls("text-base text-foreground")),
                         ),

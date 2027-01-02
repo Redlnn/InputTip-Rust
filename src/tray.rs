@@ -79,11 +79,11 @@ impl TrayIcon {
         anticheat_hit: Option<&str>,
     ) -> bool {
         let tip: Cow<'static, str> = if !enabled {
-            Cow::Borrowed("InputTip · 光标输入法状态提示 (已暂停)")
+            Cow::Borrowed("ImeCue · 光标输入法状态提示 (已暂停)")
         } else if let Some(ac) = anticheat_hit {
-            Cow::Owned(format!("InputTip · 自动暂停中 ({ac})"))
+            Cow::Owned(format!("ImeCue · 自动暂停中 ({ac})"))
         } else {
-            Cow::Borrowed("InputTip · 光标输入法状态提示 (运行中)")
+            Cow::Borrowed("ImeCue · 光标输入法状态提示 (运行中)")
         };
 
         if !force_add && self.added && self.last_tip == tip.as_ref() {
@@ -201,7 +201,7 @@ pub fn show_tray_context_menu(hwnd: HWND, cfg: &AppConfig, anticheat_hit: Option
             w!("打开配置文件位置"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 InputTip"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 ImeCue"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

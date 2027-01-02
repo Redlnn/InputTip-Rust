@@ -1,11 +1,11 @@
 mod sdf;
 mod text;
 
-use input_tip::config::{
+use ime_cue::config::{
     AppConfig, BackdropMaterial, BadgeAnchor, BadgeTheme, BadgeVisualStyle, SystemBackdropSupport,
     detect_system_dark_mode, system_backdrop_support,
 };
-use input_tip::state_machine::{InputStatus, ScreenRect};
+use ime_cue::state_machine::{InputStatus, ScreenRect};
 use sdf::{
     RectF, ShadowScratch, SurfaceMut, draw_caps_lock_arrow, draw_filled_rrect, draw_soft_shadow,
     draw_stroked_rrect,
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-const OVERLAY_CLASS_NAME: PCWSTR = w!("InputTipRsOverlayWnd");
+const OVERLAY_CLASS_NAME: PCWSTR = w!("ImeCueOverlayWnd");
 pub const TIMER_ID_ANIM: usize = 0x2001;
 pub const TIMER_ID_HOLD: usize = 0x2002;
 

@@ -1,12 +1,12 @@
 use super::rule_editor::RuleEditorSignals;
 use crate::widgets::{CAPS_ARROW_SVG, cls, rgb_col, section_card};
-use input_tip::config::{AppConfig, ImeRuleTarget, find_current_process_settings_window};
-use input_tip::ime::{
+use ime_cue::config::{AppConfig, ImeRuleTarget, find_current_process_settings_window};
+use ime_cue::ime::{
     ImeDetector, ImeIdentityKey, ImeMatchSource, ImeRuleConfig, ProcessNameCache,
     ResolvedImeIdentity, format_conv_flags, format_hkl_u32, lang_id_short_tag,
     resolve_focus_target,
 };
-use input_tip::state_machine::InputStatus;
+use ime_cue::state_machine::InputStatus;
 use nsh_core::{element::ImageSrc, prelude::*};
 use nsh_shadcn::{self as ui, IconName};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -132,7 +132,7 @@ impl LiveImeBackgroundPoller {
         let latest_bg = Arc::clone(&latest);
 
         let handle = thread::Builder::new()
-            .name("input-tip-settings-ime".to_string())
+            .name("ime-cue-settings-ime".to_string())
             .spawn(move || {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 let _com_guard = ComUninitGuard(com_ok);

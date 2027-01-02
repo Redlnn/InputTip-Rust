@@ -1,4 +1,4 @@
-use input_tip::config::{AppConfig, notify_daemon_reload};
+use ime_cue::config::{AppConfig, notify_daemon_reload};
 use nsh_base::SliderValue;
 use nsh_core::{Color, prelude::*};
 use nsh_shadcn::{self as ui, IconName};

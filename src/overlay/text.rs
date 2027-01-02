@@ -1,5 +1,5 @@
 use super::sdf::{RectF, SurfaceMut, blend_over};
-use input_tip::config::{BadgeTheme, relative_luminance};
+use ime_cue::config::{BadgeTheme, relative_luminance};
 use std::ffi::c_void;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,

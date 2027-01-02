@@ -13,7 +13,7 @@ use hooks::{
     WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT, WinEventHookGuard, register_raw_input,
     unregister_raw_input,
 };
-use input_tip::config::{
+use ime_cue::config::{
     ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
     DAEMON_WINDOW_CLASS, SETTINGS_MUTEX_NAME, SingleInstanceLock, WM_APP_ANTICHEAT_RESULT,
     WM_APP_MOUSE_VSYNC, acquire_single_instance_mutex, close_settings_window,
@@ -21,13 +21,13 @@ use input_tip::config::{
     msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config, notify_daemon_exit,
     notify_daemon_open_settings, sync_autostart,
 };
-use input_tip::guard::{self, CompiledAnticheatList};
-use input_tip::ime::{CAPS_DIRTY_CAPS, query_keyboard_layout_hkl};
-use input_tip::logger;
-use input_tip::state_machine::{
+use ime_cue::guard::{self, CompiledAnticheatList};
+use ime_cue::ime::{CAPS_DIRTY_CAPS, query_keyboard_layout_hkl};
+use ime_cue::logger;
+use ime_cue::state_machine::{
     BadgeAnchorMode, InputStatus, StateAction, TriggerKind, Win8StateMachine, mouse_anchor_rect,
 };
-use input_tip::tray;
+use ime_cue::tray;
 use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
@@ -140,7 +140,7 @@ impl MouseFollowPacer {
         }
         let shared = Arc::clone(&self.shared);
         self.join_handle = thread::Builder::new()
-            .name("input-tip-vsync".into())
+            .name("ime-cue-vsync".into())
             .spawn(move || {
                 let mut last_posted: Option<(i32, i32)> = None;
                 loop {
@@ -430,7 +430,7 @@ impl DaemonContext {
     fn sync_anticheat_timer(&mut self) {
         // Zero idle background polling during normal desktop use: foreground switches, startup,
         // and config reload already trigger on-demand scans. Only poll every 2.5s while auto-paused
-        // so InputTip resumes promptly after the game / anti-cheat exits.
+        // so ImeCue resumes promptly after the game / anti-cheat exits.
         let want_ms = if !self.system_suspended
             && self.cfg.enabled
             && self.cfg.is_anticheat_guard_enabled()
@@ -1269,7 +1269,7 @@ fn run_daemon(args: &[String]) {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             DAEMON_WINDOW_CLASS,
-            w!("InputTipRsDaemon"),
+            w!("ImeCueDaemon"),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -1358,7 +1358,7 @@ fn run_daemon(args: &[String]) {
         msg_exit: msg_exit_daemon(),
         msg_open_settings: msg_open_settings(),
     };
-    // Allow settings/daemon IPC messages across UIPI (required when built with INPUTTIP_UIACCESS=1).
+    // Allow settings/daemon IPC messages across UIPI (required when built with IMECUE_UIACCESS=1).
     for ipc_msg in [
         ctx.msg_reload,
         ctx.msg_preview,

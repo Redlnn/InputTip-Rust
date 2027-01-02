@@ -1,6 +1,6 @@
-pub use input_tip::config::{WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT};
+pub use ime_cue::config::{WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT};
 
-use input_tip::ime::{CAPS_DIRTY_CAPS, CAPS_DIRTY_SHIFT};
+use ime_cue::ime::{CAPS_DIRTY_CAPS, CAPS_DIRTY_SHIFT};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
