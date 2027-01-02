@@ -172,6 +172,22 @@ impl Win8StateMachine {
         self.blurred_in_same_fg_at = None;
     }
 
+    /// Clears active editable tracking when the OS reports the tracked window/input disappeared
+    /// (closed, hidden, minimized, or began moving/resizing) so returning later always re-pops.
+    pub fn on_active_window_vanished(&mut self) {
+        self.active_focus_key = None;
+        self.active_editable = false;
+        self.active_password = false;
+        self.active_fullscreen_mouse = false;
+        self.last_caret = None;
+        self.deferred_terminal_since = None;
+        self.last_editable_fg_hwnd = 0;
+        self.last_editable_key = None;
+        self.last_editable_bounds = None;
+        self.last_editable_status = None;
+        self.blurred_in_same_fg_at = None;
+    }
+
     pub fn is_active_editable(&self) -> bool {
         (self.active_editable && !self.active_password) || self.active_fullscreen_mouse
     }
@@ -478,7 +494,7 @@ impl Win8StateMachine {
         }
 
         if was_showing {
-            StateAction::FadeOutNormal
+            StateAction::HideImmediate
         } else {
             StateAction::None
         }
@@ -686,7 +702,7 @@ mod tests {
         );
         assert!(matches!(a1, StateAction::ShowBadge { .. }));
 
-        // 2. Clicking blank area in same fg_hwnd (5000) blurs momentarily -> smooth FadeOutNormal
+        // 2. Clicking blank area in same fg_hwnd (5000) blurs -> hides immediately
         let mut blank = editable_snap(101, 999, InputStatus::ChineseNative);
         blank.is_editable = false;
         let a2 = sm.on_snapshot_at(
@@ -696,7 +712,7 @@ mod tests {
             None,
             t0 + Duration::from_millis(510),
         );
-        assert!(matches!(a2, StateAction::FadeOutNormal));
+        assert!(matches!(a2, StateAction::HideImmediate));
 
         // 3. 45ms later app JS calls chatInput.focus() -> suppressed!
         let a3 = sm.on_snapshot_at(
@@ -773,14 +789,43 @@ mod tests {
             StateAction::FadeOutNormal
         ));
 
-        // Leaving editable control to another window fades out smoothly
+        // Leaving editable control to another window / page closes badge immediately
         let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
         let mut non_edit = editable_snap(102, 0, InputStatus::EnglishLayout);
         non_edit.fg_hwnd = 9999;
         non_edit.is_editable = false;
         assert!(matches!(
             sm.on_snapshot(non_edit, &cfg, None, None),
-            StateAction::FadeOutNormal
+            StateAction::HideImmediate
+        ));
+    }
+
+    #[test]
+    fn active_window_vanished_clears_focus_and_caret_follow_non_editable_hides_immediately() {
+        let cfg = AppConfig::default();
+        let mut sm = Win8StateMachine::new();
+
+        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
+        assert!(sm.is_active_editable());
+
+        // CaretFollow detecting input disappearance closes badge immediately.
+        let mut gone = editable_snap(101, 999, InputStatus::ChineseNative);
+        gone.trigger = TriggerKind::CaretFollow;
+        gone.is_editable = false;
+        gone.caret_rect = None;
+        assert!(matches!(
+            sm.on_snapshot(gone, &cfg, None, None),
+            StateAction::HideImmediate
+        ));
+        assert!(!sm.is_active_editable());
+
+        // Window vanished event clears suppression state so re-opening the same window pops again.
+        let _ = sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None);
+        sm.on_active_window_vanished();
+        assert!(!sm.is_active_editable());
+        assert!(matches!(
+            sm.on_snapshot(editable_snap(101, 1, InputStatus::ChineseNative), &cfg, None, None),
+            StateAction::ShowBadge { .. }
         ));
     }
 
@@ -930,7 +975,7 @@ mod tests {
         custom_win.caret_rect = None;
         assert!(matches!(
             sm.on_snapshot_at(custom_win.clone(), &cfg, None, cursor, t0 + Duration::from_secs(1)),
-            StateAction::FadeOutNormal
+            StateAction::HideImmediate
         ));
 
         // No-op ModeProbe (status unchanged) does NOT spam
@@ -1011,7 +1056,7 @@ mod tests {
         fs_touch.status = InputStatus::ChineseNative;
         assert!(matches!(
             sm.on_snapshot_at(fs_touch, &cfg, None, None, t0 + Duration::from_secs(2)),
-            StateAction::FadeOutNormal
+            StateAction::HideImmediate
         ));
     }
 

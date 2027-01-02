@@ -212,6 +212,7 @@ struct LastEditableFocus {
     focus_hwnd: isize,
     is_password: bool,
     element_bounds: Option<ScreenRect>,
+    runtime_id_hash: Option<u64>,
     caret_source: CaretSource,
 }
 
@@ -955,6 +956,7 @@ fn try_native_win32_edit_fast_path(
             focus_hwnd: target.focus_hwnd.0 as isize,
             is_password: win32_password,
             element_bounds: None,
+            runtime_id_hash: None,
             caret_source: CaretSource::Gui,
         });
     }
@@ -1041,7 +1043,13 @@ fn try_caret_follow_fast_path(
     let prev = prev_focus.filter(|p| p.focus_hwnd == focus_hwnd_raw && !p.is_password)?;
 
     if prev.caret_source == CaretSource::Msaa {
-        let mc = probe_msaa_fallback(target, chromium_render_hwnd, None, false, margin);
+        let mc = probe_msaa_fallback(
+            target,
+            chromium_render_hwnd,
+            prev.element_bounds,
+            false,
+            margin,
+        )?;
         return Some(ProbeSnapshot {
             trigger: TriggerKind::CaretFollow,
             fg_hwnd: target.fg_hwnd.0 as isize,
@@ -1054,7 +1062,7 @@ fn try_caret_follow_fast_path(
             is_fullscreen,
             terminal_awaiting_prompt: false,
             retry_a11y_probe: false,
-            caret_rect: mc,
+            caret_rect: Some(mc),
             status,
         });
     }
@@ -1069,6 +1077,16 @@ fn try_caret_follow_fast_path(
             dpi_scale,
             raw_gui_caret,
         );
+        // If UIA focus failed or shifted off the tracked control (e.g. SPA modal closed / page
+        // navigated back to RootWebArea), fall through to full probe so disappearance hides fast.
+        if !follow.succeeded {
+            return None;
+        }
+        if let (Some(prev_rid), Some(cur_rid)) = (prev.runtime_id_hash, follow.runtime_id_hash)
+            && prev_rid != cur_rid
+        {
+            return None;
+        }
         let bounds = follow.element_bounds.or(prev.element_bounds);
         let gui_caret = raw_gui_caret.filter(|gc| {
             bounds
@@ -1080,6 +1098,9 @@ fn try_caret_follow_fast_path(
         } else {
             gui_caret.or(follow.caret)
         };
+        if caret_rect.is_none() && !follow.is_password {
+            return None;
+        }
         return Some(ProbeSnapshot {
             trigger: TriggerKind::CaretFollow,
             fg_hwnd: target.fg_hwnd.0 as isize,
@@ -1360,6 +1381,7 @@ fn run_full_caret_probe(
             focus_hwnd: focus_hwnd_raw,
             is_password,
             element_bounds: uia_out.element_bounds,
+            runtime_id_hash: uia_out.runtime_id_hash,
             caret_source,
         });
     }
@@ -1583,6 +1605,7 @@ mod tests {
             focus_hwnd: 0x1234,
             is_password: false,
             element_bounds: Some(bounds),
+            runtime_id_hash: None,
             caret_source: CaretSource::Gui,
         });
 
@@ -1634,6 +1657,7 @@ mod tests {
             focus_hwnd: 0x1234,
             is_password: false,
             element_bounds: Some(bounds),
+            runtime_id_hash: Some(0xABCD),
             caret_source: CaretSource::Uia,
         });
         assert!(!should_fast_path_gui_caret_follow(

@@ -82,6 +82,8 @@ pub(super) fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCa
 pub(super) fn build_follow_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
     unsafe {
         let req = uia.CreateCacheRequest().ok()?;
+        let _ = req.AddProperty(UIA_ControlTypePropertyId);
+        let _ = req.AddProperty(UIA_RuntimeIdPropertyId);
         let _ = req.AddProperty(UIA_IsPasswordPropertyId);
         let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
         let _ = req.AddPattern(UIA_TextPattern2Id);
@@ -125,6 +127,8 @@ fn scaled_margin(dpi_scale: f32, base_px: f32) -> i32 {
 
 #[derive(Default)]
 pub(super) struct UiaFollowOutcome {
+    pub succeeded: bool,
+    pub runtime_id_hash: Option<u64>,
     pub caret: Option<ScreenRect>,
     pub element_bounds: Option<ScreenRect>,
     pub is_password: bool,
@@ -143,6 +147,12 @@ pub(super) fn probe_uia_caret_follow(
     let Ok(el) = (unsafe { uia.GetFocusedElementBuildCache(follow_cache_req) }) else {
         return out;
     };
+
+    out.succeeded = true;
+    let ctrl_type = unsafe { el.CachedControlType() }.unwrap_or_default();
+    out.runtime_id_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
+        .ok()
+        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v));
 
     out.is_password = unsafe { el.CachedIsPassword() }
         .map(|b| b.as_bool())
@@ -250,6 +260,7 @@ pub(super) struct UiaProbeOutcome {
     pub password: bool,
     pub readonly: bool,
     pub element_hash: u64,
+    pub runtime_id_hash: Option<u64>,
     pub caret: Option<ScreenRect>,
     pub msaa_caret: Option<ScreenRect>,
     pub synthesized_edit_caret: Option<ScreenRect>,
@@ -386,20 +397,20 @@ pub(super) fn probe_uia_focused_element(
     }
 
     let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
-    out.element_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
+    out.runtime_id_hash = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }
         .ok()
-        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v))
-        .unwrap_or_else(|| {
-            hash_cached_element_identity(
-                ctrl_type.0,
-                &uia_cls,
-                &auto_id,
-                br_raw.left,
-                br_raw.top,
-                br_raw.right,
-                br_raw.bottom,
-            )
-        });
+        .and_then(|v| hash_cached_runtime_id(ctrl_type.0, &v));
+    out.element_hash = out.runtime_id_hash.unwrap_or_else(|| {
+        hash_cached_element_identity(
+            ctrl_type.0,
+            &uia_cls,
+            &auto_id,
+            br_raw.left,
+            br_raw.top,
+            br_raw.right,
+            br_raw.bottom,
+        )
+    });
 
     let sr = ScreenRect {
         left: br_raw.left,

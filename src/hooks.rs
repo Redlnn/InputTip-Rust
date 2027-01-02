@@ -1,4 +1,4 @@
-pub use input_tip::config::WM_APP_WIN_FOCUS_EVENT;
+pub use input_tip::config::{WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT};
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -13,13 +13,187 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GetCursorPos, PostMessageW, RI_KEY_BREAK,
-    RI_KEY_E0, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZESTART,
+    GetCursorPos, GetWindowThreadProcessId, OBJID_CARET, OBJID_WINDOW, PostMessageW, RI_KEY_BREAK,
+    RI_KEY_E0, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 static DAEMON_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static WATCHED_FG_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static WATCHED_FOCUS_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum OverlayWatchEvent {
+    /// Target window or input HWND was closed, hidden, minimized, or started moving/resizing.
+    InstantHide = 1,
+    /// Caret vanished or top-level window title changed (e.g. browser navigation / tab switch).
+    VerifyInput = 2,
+}
+
+impl OverlayWatchEvent {
+    pub fn from_wparam(wparam: usize) -> Option<Self> {
+        match wparam {
+            1 => Some(Self::InstantHide),
+            2 => Some(Self::VerifyInput),
+            _ => None,
+        }
+    }
+}
+
+fn classify_active_watch_event(
+    event: u32,
+    hwnd_raw: isize,
+    id_object: i32,
+    watched_fg: isize,
+    watched_focus: isize,
+) -> Option<OverlayWatchEvent> {
+    if watched_fg == 0 && watched_focus == 0 {
+        return None;
+    }
+    let matches_fg = watched_fg != 0 && hwnd_raw == watched_fg;
+    let matches_focus = watched_focus != 0 && hwnd_raw == watched_focus;
+    match event {
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MOVESIZESTART => {
+            matches_fg.then_some(OverlayWatchEvent::InstantHide)
+        }
+        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
+            if id_object == OBJID_WINDOW.0 && (matches_fg || matches_focus) {
+                Some(OverlayWatchEvent::InstantHide)
+            } else if id_object == OBJID_CARET.0 {
+                // Scoped strictly to `watched_pid`; verify instead of blind-hiding so native
+                // RichEdit brief HideCaret/ShowCaret repaints never flicker.
+                Some(OverlayWatchEvent::VerifyInput)
+            } else {
+                None
+            }
+        }
+        EVENT_OBJECT_NAMECHANGE => {
+            // Browser page navigation / tab switch updates the top-level window title.
+            (id_object == OBJID_WINDOW.0 && matches_fg).then_some(OverlayWatchEvent::VerifyInput)
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn active_watch_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let fg = WATCHED_FG_HWND_RAW.load(Ordering::Relaxed);
+    let focus = WATCHED_FOCUS_HWND_RAW.load(Ordering::Relaxed);
+    let Some(watch_ev) = classify_active_watch_event(event, hwnd.0 as isize, id_object, fg, focus)
+    else {
+        return;
+    };
+    let dst_raw = DAEMON_HWND_RAW.load(Ordering::Relaxed);
+    if dst_raw != 0 {
+        let dst = HWND(dst_raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(
+                Some(dst),
+                WM_APP_OVERLAY_WATCH,
+                WPARAM(watch_ev as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Visible-only, single-process scoped WinEvent watcher installed strictly while the floating
+/// badge is on screen (and unhooked immediately once hidden). Delivers 0 events when idle and
+/// filters out every unrelated process inside the Windows kernel via `idProcess`.
+pub struct ActiveWindowWatchGuard {
+    pid: u32,
+    hooks: [HWINEVENTHOOK; 5],
+}
+
+impl ActiveWindowWatchGuard {
+    pub fn watch_or_update(
+        slot: &mut Option<Self>,
+        fg_hwnd: isize,
+        focus_hwnd: isize,
+    ) {
+        let target_hwnd_raw = if fg_hwnd != 0 { fg_hwnd } else { focus_hwnd };
+        if target_hwnd_raw == 0 {
+            *slot = None;
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
+        }
+        if pid == 0 {
+            *slot = None;
+            return;
+        }
+
+        // Fast path: switching controls within the same process only updates two atomics (0 syscalls).
+        if let Some(existing) = slot.as_ref()
+            && existing.pid == pid
+        {
+            WATCHED_FG_HWND_RAW.store(fg_hwnd, Ordering::Release);
+            WATCHED_FOCUS_HWND_RAW.store(focus_hwnd, Ordering::Release);
+            return;
+        }
+
+        // Re-install hooks strictly scoped to the new active process.
+        *slot = None;
+        WATCHED_FG_HWND_RAW.store(fg_hwnd, Ordering::Release);
+        WATCHED_FOCUS_HWND_RAW.store(focus_hwnd, Ordering::Release);
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let events = [
+            EVENT_SYSTEM_MOVESIZESTART,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_NAMECHANGE,
+        ];
+        let mut hooks = [HWINEVENTHOOK::default(); 5];
+        for (i, &ev) in events.iter().enumerate() {
+            hooks[i] = unsafe {
+                SetWinEventHook(
+                    ev,
+                    ev,
+                    None,
+                    Some(active_watch_event_proc),
+                    pid,
+                    0,
+                    flags,
+                )
+            };
+        }
+        if hooks.iter().any(|h| !h.is_invalid()) {
+            *slot = Some(Self { pid, hooks });
+        } else {
+            WATCHED_FG_HWND_RAW.store(0, Ordering::Release);
+            WATCHED_FOCUS_HWND_RAW.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ActiveWindowWatchGuard {
+    fn drop(&mut self) {
+        WATCHED_FG_HWND_RAW.store(0, Ordering::Release);
+        WATCHED_FOCUS_HWND_RAW.store(0, Ordering::Release);
+        unsafe {
+            for h in self.hooks {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+        }
+    }
+}
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -161,8 +335,11 @@ pub fn unregister_raw_input() -> Result<(), String> {
 pub enum RawInputAction {
     None,
     TypingKey,
+    EnterKey,
     ModeSwitchTrigger,
     FocusFollowUp,
+    /// Navigation / dismiss key or mouse back/forward button (Esc, Ctrl+W, Ctrl+Tab, Alt+Left, F5, XButton).
+    DismissCheck,
     MouseLeftUp(i32, i32),
 }
 
@@ -306,6 +483,8 @@ impl RawInputTracker {
         if (btn_flags & (RI_MOUSE_LEFT_BUTTON_UP as u16)) != 0 {
             let (x, y) = get_cursor();
             RawInputAction::MouseLeftUp(x, y)
+        } else if (btn_flags & ((RI_MOUSE_BUTTON_4_UP | RI_MOUSE_BUTTON_5_UP) as u16)) != 0 {
+            RawInputAction::DismissCheck
         } else {
             RawInputAction::None
         }
@@ -416,15 +595,31 @@ impl RawInputTracker {
             self.dirty_combo = true;
         }
 
-        // 4. Tab / Shift+Tab navigates between form fields (ignore Alt+Tab / Ctrl+Tab window switches)
+        // 4. Tab / Shift+Tab navigates between form fields; Ctrl+Tab switches browser/editor tabs.
         if vk == 0x09 {
             if is_up && (effective_mods & (MOD_CTRL_ANY | MOD_ALT_ANY | MOD_WIN_ANY)) == 0 {
                 return RawInputAction::FocusFollowUp;
             }
+            if !is_up && (effective_mods & MOD_CTRL_ANY) != 0 {
+                return RawInputAction::DismissCheck;
+            }
             return RawInputAction::None;
         }
 
-        // 5. Printable & text-editing keys -> dismiss floating indicator immediately on key-down
+        // 5. Navigation / modal-dismiss / tab-close shortcuts -> verify visible input once.
+        if !is_up && is_dismiss_or_navigation_shortcut(vk, effective_mods) {
+            return RawInputAction::DismissCheck;
+        }
+
+        // 6. Enter -> typing key that can also submit forms / navigate pages when hide_on_typing is off.
+        if !is_up
+            && vk == 0x0D
+            && (effective_mods & (MOD_CTRL_ANY | MOD_ALT_ANY | MOD_WIN_ANY)) == 0
+        {
+            return RawInputAction::EnterKey;
+        }
+
+        // 7. Printable & text-editing keys -> dismiss floating indicator immediately on key-down
         if !is_up
             && is_typing_vkey(vk)
             && (effective_mods & (MOD_CTRL_ANY | MOD_ALT_ANY | MOD_WIN_ANY)) == 0
@@ -455,6 +650,44 @@ fn modifier_bit(vk: u16, make_code: u16, is_e0: bool) -> Option<u8> {
         0x5C => Some(MOD_RWIN),
         _ => None,
     }
+}
+
+fn is_dismiss_or_navigation_shortcut(vk: u16, mods: u8) -> bool {
+    let ctrl = (mods & MOD_CTRL_ANY) != 0;
+    let alt = (mods & MOD_ALT_ANY) != 0;
+    let win = (mods & MOD_WIN_ANY) != 0;
+    if !ctrl && !alt && !win {
+        return matches!(
+            vk,
+            0x1B // Esc (closes popups, search overlays, dialogs, Omnibox)
+            | 0x74 // F5 (page reload)
+            | 0xA6 // VK_BROWSER_BACK
+            | 0xA7 // VK_BROWSER_FORWARD
+            | 0xA8 // VK_BROWSER_REFRESH
+            | 0xAC // VK_BROWSER_HOME
+        );
+    }
+    if ctrl && !alt && !win {
+        return matches!(
+            vk,
+            0x57 // Ctrl+W (close tab)
+            | 0x73 // Ctrl+F4 (close tab/document)
+            | 0x54 // Ctrl+T (new tab)
+            | 0x4C // Ctrl+L (focus address bar)
+            | 0x52 // Ctrl+R (reload page)
+            | 0x21 // Ctrl+PageUp (prev tab)
+            | 0x22 // Ctrl+PageDown (next tab)
+        );
+    }
+    if alt && !ctrl && !win {
+        return matches!(
+            vk,
+            0x25 // Alt+Left (browser back)
+            | 0x27 // Alt+Right (browser forward)
+            | 0x73 // Alt+F4 (close window)
+        );
+    }
+    false
 }
 
 fn is_typing_vkey(vk: u16) -> bool {
@@ -604,8 +837,27 @@ mod tests {
         assert_eq!(t.process_key_event(0x11, 0x3A, up, 0), RawInputAction::None);
 
         // CapsLock remapped to Esc (vk=0x1B, make_code=0x3A) must NOT trigger CapsLock!
-        assert_eq!(t.process_key_event(0x1B, 0x3A, 0, 0), RawInputAction::None);
+        // It acts as a normal Esc dismiss check (only verified when overlay is visible).
+        assert_eq!(
+            t.process_key_event(0x1B, 0x3A, 0, 0),
+            RawInputAction::DismissCheck
+        );
         assert_eq!(t.process_key_event(0x1B, 0x3A, up, 0), RawInputAction::None);
+
+        // Navigation / tab-close shortcuts fire DismissCheck without false ModeSwitchTrigger
+        assert_eq!(
+            t.process_key_event(0x11, 0x1D, 0, MOD_CTRL_ANY),
+            RawInputAction::None
+        );
+        assert_eq!(
+            t.process_key_event(0x57, 0x11, 0, MOD_CTRL_ANY),
+            RawInputAction::DismissCheck
+        );
+        assert_eq!(t.process_key_event(0x11, 0x1D, up, 0), RawInputAction::None);
+        assert_eq!(
+            t.process_mouse_flags(RI_MOUSE_BUTTON_4_UP as u16, || (0, 0)),
+            RawInputAction::DismissCheck
+        );
 
         // Ctrl + Wheel / Ctrl + Click marks combo dirty so releasing Ctrl stays silent!
         assert_eq!(
@@ -636,5 +888,57 @@ mod tests {
             RawInputAction::None
         );
         assert_eq!(t.process_key_event(0x10, 0x36, up, 0), RawInputAction::None);
+    }
+
+    #[test]
+    fn active_watch_event_classifier_hides_on_window_disappearance_and_verifies_on_title_or_caret()
+    {
+        let fg = 0x1000isize;
+        let focus = 0x2000isize;
+        let other = 0x3000isize;
+
+        // Window destroyed / hidden / minimized / moved -> InstantHide
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, fg, focus),
+            Some(OverlayWatchEvent::InstantHide)
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_HIDE, focus, OBJID_WINDOW.0, fg, focus),
+            Some(OverlayWatchEvent::InstantHide)
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_SYSTEM_MINIMIZESTART, fg, OBJID_WINDOW.0, fg, focus),
+            Some(OverlayWatchEvent::InstantHide)
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_SYSTEM_MOVESIZESTART, fg, OBJID_WINDOW.0, fg, focus),
+            Some(OverlayWatchEvent::InstantHide)
+        );
+
+        // Unrelated child/sibling window in the same process is ignored for OBJID_WINDOW
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, other, OBJID_WINDOW.0, fg, focus),
+            None
+        );
+
+        // Caret hide/destroy or top-level window title change -> VerifyInput
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_HIDE, other, OBJID_CARET.0, fg, focus),
+            Some(OverlayWatchEvent::VerifyInput)
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_NAMECHANGE, fg, OBJID_WINDOW.0, fg, focus),
+            Some(OverlayWatchEvent::VerifyInput)
+        );
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_NAMECHANGE, focus, OBJID_WINDOW.0, fg, focus),
+            None
+        );
+
+        // Disabled watcher (0, 0) emits nothing
+        assert_eq!(
+            classify_active_watch_event(EVENT_OBJECT_DESTROY, fg, OBJID_WINDOW.0, 0, 0),
+            None
+        );
     }
 }

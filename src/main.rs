@@ -9,8 +9,9 @@ use caret::{
     evaluate_kvm_or_hkl_precheck, query_last_input_tick, spawn_caret_worker,
 };
 use hooks::{
-    RawInputAction, RawInputTracker, WM_APP_WIN_FOCUS_EVENT, WinEventHookGuard,
-    register_raw_input, unregister_raw_input,
+    ActiveWindowWatchGuard, OverlayWatchEvent, RawInputAction, RawInputTracker,
+    WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT, WinEventHookGuard, register_raw_input,
+    unregister_raw_input,
 };
 use input_tip::config::{
     ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
@@ -44,10 +45,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, KillTimer, MSG, MSGFLT_ALLOW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowTextW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -62,6 +64,7 @@ const TIMER_ID_CARET_FOLLOW: usize = 0x3008;
 const TIMER_ID_A11Y_RETRY: usize = 0x3009;
 const TIMER_ID_MOUSE_FOLLOW: usize = 0x300A;
 const TIMER_ID_TRAY_RETRY: usize = 0x300B;
+const TIMER_ID_NAV_VERIFY: usize = 0x300C;
 
 fn query_raw_cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
@@ -191,6 +194,8 @@ struct DaemonContext {
     compiled_anticheat: CompiledAnticheatList,
     worker_guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
     hook_guard: Option<WinEventHookGuard>,
+    active_watch: Option<ActiveWindowWatchGuard>,
+    active_badge_fg_hwnd: isize,
     raw_input_registered: bool,
     raw_tracker: RawInputTracker,
     last_raw_input_tick: Arc<AtomicU32>,
@@ -237,8 +242,43 @@ impl DaemonContext {
         }
     }
 
+    fn stop_active_overlay_watch(&mut self) {
+        self.active_watch = None;
+        self.active_badge_fg_hwnd = 0;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_NAV_VERIFY);
+        }
+    }
+
+    fn dismiss_overlay_immediate(&mut self) {
+        self.overlay.hide_immediate(self.hwnd);
+        self.stop_mouse_follow();
+        self.stop_active_overlay_watch();
+        self.caret_follow_started_at = None;
+        self.caret_follow_last_input_tick = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+        }
+    }
+
+    /// Pure local kernel-table liveness check (~1us, zero cross-process IPC).
+    fn is_active_badge_window_gone(&self) -> bool {
+        let fg_raw = self.active_badge_fg_hwnd;
+        if fg_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(fg_raw as *mut c_void);
+        unsafe {
+            !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || GetForegroundWindow() != hwnd
+        }
+    }
+
     fn kill_probe_timers(&mut self) {
         self.stop_mouse_follow();
+        self.stop_active_overlay_watch();
         self.caret_follow_started_at = None;
         self.caret_follow_last_input_tick = None;
         unsafe {
@@ -250,6 +290,7 @@ impl DaemonContext {
                 TIMER_ID_MOUSE_CHECK,
                 TIMER_ID_CARET_FOLLOW,
                 TIMER_ID_A11Y_RETRY,
+                TIMER_ID_NAV_VERIFY,
             ] {
                 let _ = KillTimer(Some(self.hwnd), tid);
             }
@@ -404,7 +445,7 @@ impl DaemonContext {
             let _ = self.worker.req_tx.send(ProbeRequest::SetSuspended(true));
             self.kill_probe_timers();
             self.state_machine.reset();
-            self.overlay.hide_immediate(self.hwnd);
+            self.dismiss_overlay_immediate();
         }
 
         self.sync_anticheat_timer();
@@ -461,12 +502,57 @@ impl DaemonContext {
 
     fn handle_focus_event(&mut self, event: usize, effects: &mut DeferredWndEffects) {
         if event == EVENT_SYSTEM_FOREGROUND as usize {
+            // If the window that owned the visible badge already lost foreground / closed / minimized,
+            // dismiss immediately in 0ms instead of waiting for debounce + cross-process UIA probe.
+            if !self.overlay.is_hidden() && self.is_active_badge_window_gone() {
+                self.dismiss_overlay_immediate();
+            }
             self.sync_runtime_state(true, false, effects);
         }
         if self.is_monitoring_active() {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 16, None);
             }
+        }
+    }
+
+    fn handle_overlay_watch_event(&mut self, wparam: usize) {
+        if self.overlay.is_hidden() {
+            self.stop_active_overlay_watch();
+            return;
+        }
+        match OverlayWatchEvent::from_wparam(wparam) {
+            Some(OverlayWatchEvent::InstantHide) => {
+                self.dismiss_overlay_immediate();
+                self.state_machine.on_active_window_vanished();
+                self.sync_kvm_timer();
+            }
+            Some(OverlayWatchEvent::VerifyInput) => {
+                if self.is_active_badge_window_gone() {
+                    self.dismiss_overlay_immediate();
+                    self.state_machine.on_active_window_vanished();
+                    self.sync_kvm_timer();
+                    return;
+                }
+                if self.is_monitoring_active() {
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 25, None);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn schedule_visible_nav_verify(&self, initial_delay_ms: u32) {
+        if self.overlay.is_hidden() || !self.is_monitoring_active() {
+            return;
+        }
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, initial_delay_ms, None);
+            // Single one-shot follow-up catches async SPA modal closes / page navigations
+            // triggered by links, submit buttons, Enter, Esc, or browser shortcuts (zero polling).
+            let _ = SetTimer(Some(self.hwnd), TIMER_ID_NAV_VERIFY, 220, None);
         }
     }
 
@@ -497,6 +583,24 @@ impl DaemonContext {
                     }
                 }
             }
+            RawInputAction::EnterKey => {
+                if matches!(
+                    self.state_machine.on_typing_key(&self.cfg),
+                    StateAction::FadeOutFast
+                ) {
+                    self.stop_mouse_follow();
+                    self.overlay.fade_out_fast(self.hwnd);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+                    }
+                } else {
+                    // When hide_on_typing is off, Enter may still submit a form / navigate away.
+                    self.schedule_visible_nav_verify(40);
+                }
+            }
+            RawInputAction::DismissCheck => {
+                self.schedule_visible_nav_verify(35);
+            }
             RawInputAction::ModeSwitchTrigger => unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_FAST, 24, None);
                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE, 95, None);
@@ -505,10 +609,15 @@ impl DaemonContext {
             RawInputAction::FocusFollowUp => unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_FOCUS_DEBOUNCE, 35, None);
             },
-            RawInputAction::MouseLeftUp(x, y) => unsafe {
+            RawInputAction::MouseLeftUp(x, y) => {
                 self.last_mouse_click = Some((x, y, Instant::now()));
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_CHECK, 55, None);
-            },
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_CHECK, 55, None);
+                    if !self.overlay.is_hidden() {
+                        let _ = SetTimer(Some(self.hwnd), TIMER_ID_NAV_VERIFY, 220, None);
+                    }
+                }
+            }
             RawInputAction::None => {}
         }
     }
@@ -517,9 +626,15 @@ impl DaemonContext {
         match timer_id {
             TIMER_ID_ANIM => {
                 self.overlay.on_anim_tick(self.hwnd);
+                if self.overlay.is_hidden() {
+                    self.stop_active_overlay_watch();
+                }
             }
             TIMER_ID_HOLD => {
                 self.overlay.on_hold_timeout(self.hwnd);
+                if self.overlay.is_hidden() {
+                    self.stop_active_overlay_watch();
+                }
             }
             TIMER_ID_TRAY_RETRY => {
                 if self.tray.is_added() || self.tray_retry_count >= 10 {
@@ -571,6 +686,10 @@ impl DaemonContext {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
                     }
+                } else if !self.overlay.is_hidden() && self.is_active_badge_window_gone() {
+                    self.dismiss_overlay_immediate();
+                    self.state_machine.on_active_window_vanished();
+                    self.sync_kvm_timer();
                 } else if self.state_machine.is_awaiting_terminal_prompt() {
                     let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
                 } else if self.overlay.is_active_for_follow()
@@ -639,6 +758,20 @@ impl DaemonContext {
                     let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
                 }
             }
+            TIMER_ID_NAV_VERIFY => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ID_NAV_VERIFY);
+                }
+                if self.is_monitoring_active() && !self.overlay.is_hidden() {
+                    if self.is_active_badge_window_gone() {
+                        self.dismiss_overlay_immediate();
+                        self.state_machine.on_active_window_vanished();
+                        self.sync_kvm_timer();
+                    } else {
+                        let _ = self.worker.req_tx.send(ProbeRequest::FocusChanged);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -649,6 +782,8 @@ impl DaemonContext {
                 continue;
             }
             let trigger = snap.trigger;
+            let snap_fg_hwnd = snap.fg_hwnd;
+            let snap_focus_hwnd = snap.focus_hwnd;
             if trigger != TriggerKind::CaretFollow {
                 if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
                     let hkl = query_keyboard_layout_hkl(HWND(snap.focus_hwnd as *mut c_void));
@@ -688,6 +823,16 @@ impl DaemonContext {
                     }
                     self.overlay
                         .show_at(self.hwnd, status, rect, &self.cfg, full_monitor_clamp);
+                    if !self.overlay.is_hidden() && trigger != TriggerKind::Preview {
+                        self.active_badge_fg_hwnd = snap_fg_hwnd;
+                        ActiveWindowWatchGuard::watch_or_update(
+                            &mut self.active_watch,
+                            snap_fg_hwnd,
+                            snap_focus_hwnd,
+                        );
+                    } else if self.overlay.is_hidden() {
+                        self.stop_active_overlay_watch();
+                    }
                     match anchor_mode {
                         BadgeAnchorMode::Caret => {
                             self.stop_mouse_follow();
@@ -733,11 +878,7 @@ impl DaemonContext {
                     }
                 }
                 StateAction::HideImmediate => {
-                    self.overlay.hide_immediate(self.hwnd);
-                    self.stop_mouse_follow();
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.dismiss_overlay_immediate();
                 }
                 StateAction::None => {}
             }
@@ -1001,6 +1142,8 @@ fn run_daemon(args: &[String]) {
         compiled_anticheat,
         worker_guard_cfg,
         hook_guard,
+        active_watch: None,
+        active_badge_fg_hwnd: 0,
         raw_input_registered,
         raw_tracker: RawInputTracker::new(),
         last_raw_input_tick,
@@ -1071,6 +1214,7 @@ fn run_daemon(args: &[String]) {
             let DaemonContext {
                 hwnd: daemon_hwnd,
                 hook_guard,
+                active_watch,
                 raw_input_registered,
                 overlay,
                 worker,
@@ -1078,6 +1222,7 @@ fn run_daemon(args: &[String]) {
                 tray,
                 ..
             } = ctx;
+            drop(active_watch);
             drop(hook_guard);
             if raw_input_registered {
                 let _ = unregister_raw_input();
@@ -1183,6 +1328,10 @@ unsafe extern "system" fn daemon_wnd_proc(
                 ctx.handle_focus_event(wparam.0, &mut effects);
                 Some(LRESULT(0))
             }
+            WM_APP_OVERLAY_WATCH => {
+                ctx.handle_overlay_watch_event(wparam.0);
+                Some(LRESULT(0))
+            }
             WM_APP_ANTICHEAT_RESULT => {
                 ctx.handle_anticheat_results(&mut effects);
                 Some(LRESULT(0))
@@ -1217,7 +1366,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                 ctx.kill_probe_timers();
                 ctx.state_machine.reset();
                 ctx.last_observed_focus_hkl = None;
-                ctx.overlay.hide_immediate(ctx.hwnd);
+                ctx.dismiss_overlay_immediate();
                 ctx.overlay.invalidate_theme_cache();
                 Some(LRESULT(0))
             }
