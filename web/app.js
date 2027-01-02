@@ -23,11 +23,16 @@
     cn_en:   { glyph: 'a',  short: '组合英文', macos: '#3a3a3c', win: '#2a2e36', isCaps: false, isMulti: false },
     cn_caps: { glyph: 'A',  short: '组合大写', macos: '#ff9500', win: '#d46b08', isCaps: false, isMulti: false },
     en:      { glyph: 'EN', short: '纯英文',   macos: '#3a3a3c', win: '#2a2e36', isCaps: false, isMulti: true  },
-    en_caps: { glyph: '⇪',  short: '纯英大写', macos: '#ff9500', win: '#d46b08', isCaps: true,  isMulti: false },
+    en_caps: { glyph: '',   short: '纯英大写', macos: '#ff9500', win: '#d46b08', isCaps: true,  isMulti: false },
     jp:      { glyph: 'あ', short: '日文',     macos: '#34c759', win: '#10893e', isCaps: false, isMulti: false },
     kr:      { glyph: '가', short: '韩文',     macos: '#af52de', win: '#7a38b2', isCaps: false, isMulti: false },
   };
   const STATE_KEYS = Object.keys(STATES);
+  const TRUSTED_DOWNLOAD_PREFIX = 'https://github.com/Redlnn/ImeCue/releases/download/';
+
+  function isTrustedDownloadUrl(url) {
+    return typeof url === 'string' && url.startsWith(TRUSTED_DOWNLOAD_PREFIX);
+  }
 
   // Default backdrop material per preset matches AppConfig::apply_theme_preset in src/config/mod.rs
   const PRESET_DEFAULTS = {
@@ -50,8 +55,10 @@
     }
 
     if (state.isCaps) {
-      el.innerHTML = CAPS_ARROW_SVG;
-    } else {
+      if (!el.firstElementChild) {
+        el.innerHTML = CAPS_ARROW_SVG;
+      }
+    } else if (el.firstElementChild || el.textContent !== state.glyph) {
       el.textContent = state.glyph;
     }
   }
@@ -83,11 +90,13 @@
     try {
       localStorage.setItem('imecue-web-theme', next);
     } catch (_) {}
-    renderHeroBadge();
+    renderHeroDock();
+    renderHeroActiveBadge();
   });
 
   darkMql.addEventListener('change', () => {
-    renderHeroBadge();
+    renderHeroDock();
+    renderHeroActiveBadge();
   });
 
   // =========================================================================
@@ -107,6 +116,8 @@
   let userMovedCaret = false;
   let autoPlay = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let autoTimer = null;
+  let heroVisible = true;
+  let resizeRaf = 0;
 
   function updateBadgePosition() {
     const pos = userMovedCaret
@@ -118,24 +129,29 @@
     liveBadge.style.setProperty('--badge-x', `${x}px`);
   }
 
-  function renderHeroBadge() {
+  // Update the 7 dock chips only when preset or site theme changes (not on every 2.6s tick).
+  function renderHeroDock() {
     const material = PRESET_DEFAULTS[currentHeroStyle].defaultMaterial;
     const onDark = isSiteDark();
-    applyBadgeVisual(liveBadgeChip, currentState, currentHeroStyle, material, onDark);
     dockBadges.forEach((chip) => {
       applyBadgeVisual(chip, chip.dataset.dockBadge, currentHeroStyle, material, onDark);
     });
+  }
+
+  // Update only the floating badge + active button state (zero forced layout/reflow).
+  function renderHeroActiveBadge() {
+    const material = PRESET_DEFAULTS[currentHeroStyle].defaultMaterial;
+    applyBadgeVisual(liveBadgeChip, currentState, currentHeroStyle, material, isSiteDark());
     stateButtons.forEach((btn) => {
       btn.setAttribute('aria-pressed', String(btn.dataset.state === currentState));
     });
-    updateBadgePosition();
   }
 
   stateButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       currentState = btn.dataset.state;
       liveBadge.classList.remove('is-hidden-typing');
-      renderHeroBadge();
+      renderHeroActiveBadge();
     });
   });
 
@@ -144,7 +160,8 @@
       currentHeroStyle = btn.dataset.heroStyle;
       heroStyleButtons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
       liveBadge.classList.remove('is-hidden-typing');
-      renderHeroBadge();
+      renderHeroDock();
+      renderHeroActiveBadge();
     });
   });
 
@@ -155,7 +172,7 @@
     clearTimeout(typingTimer);
     typingTimer = setTimeout(() => {
       liveBadge.classList.remove('is-hidden-typing');
-      renderHeroBadge();
+      renderHeroActiveBadge();
     }, 620);
   });
 
@@ -164,15 +181,32 @@
     updateBadgePosition();
   });
 
-  demoInput.addEventListener('keyup', () => {
-    userMovedCaret = true;
-    updateBadgePosition();
+  // Only reposition on caret-navigation keys (avoid double reflow with `input` on normal typing).
+  demoInput.addEventListener('keyup', (e) => {
+    if (
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'Home' ||
+      e.key === 'End'
+    ) {
+      userMovedCaret = true;
+      updateBadgePosition();
+    }
   });
 
-  window.addEventListener('resize', updateBadgePosition);
-  if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(updateBadgePosition).catch(() => {});
-  }
+  window.addEventListener(
+    'resize',
+    () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        updateBadgePosition();
+      });
+    },
+    { passive: true }
+  );
 
   // WCAG 2.2.2 Pause / Play control
   const autoBtn = document.getElementById('autoPlayToggle');
@@ -184,27 +218,41 @@
     autoText.textContent = autoPlay ? '暂停' : '演示';
   }
 
-  function startAutoCycle() {
+  function syncAutoCycle() {
     clearInterval(autoTimer);
-    if (!autoPlay) return;
+    autoTimer = null;
+    if (!autoPlay || document.hidden || !heroVisible) return;
     autoTimer = setInterval(() => {
       if (document.activeElement === demoInput) return;
       const nextIdx = (STATE_KEYS.indexOf(currentState) + 1) % STATE_KEYS.length;
       currentState = STATE_KEYS[nextIdx];
-      renderHeroBadge();
+      renderHeroActiveBadge();
     }, 2600);
+  }
+
+  document.addEventListener('visibilitychange', syncAutoCycle);
+  if (typeof IntersectionObserver !== 'undefined' && demoInput) {
+    const heroObserver = new IntersectionObserver(
+      (entries) => {
+        heroVisible = entries.some((entry) => entry.isIntersecting);
+        syncAutoCycle();
+      },
+      { threshold: 0.05 }
+    );
+    heroObserver.observe(demoInput);
   }
 
   autoBtn.addEventListener('click', () => {
     autoPlay = !autoPlay;
     syncAutoBtn();
-    if (autoPlay) startAutoCycle();
-    else clearInterval(autoTimer);
+    syncAutoCycle();
   });
 
   syncAutoBtn();
-  renderHeroBadge();
-  startAutoCycle();
+  renderHeroDock();
+  renderHeroActiveBadge();
+  updateBadgePosition();
+  syncAutoCycle();
 
   // =========================================================================
   // 3. Appearance Studio (Accessible Tabs + Material & Backdrop Switches)
@@ -219,6 +267,24 @@
   let studioMaterial = PRESET_DEFAULTS.macos.defaultMaterial;
   let studioTone = 'light';
 
+  // Mount the 7 studio swatches once so tab/material/tone switches update in place and preserve
+  // `.badge-chip` CSS transitions without rebuilding DOM nodes on every click.
+  const studioChips = STATE_KEYS.map((key) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'studio-swatch';
+
+    const chip = document.createElement('span');
+    chip.className = 'badge-chip';
+
+    const caption = document.createElement('small');
+    caption.textContent = STATES[key].short;
+
+    wrap.appendChild(chip);
+    wrap.appendChild(caption);
+    studioGallery.appendChild(wrap);
+    return { key, chip };
+  });
+
   function syncStudioControls() {
     materialBtns.forEach((b) => {
       b.setAttribute('aria-pressed', String(b.dataset.materialMode === studioMaterial));
@@ -231,24 +297,9 @@
   function renderStudio() {
     const onDark = studioTone === 'dark';
     studioStage.className = `studio-stage ${onDark ? 'surface-dark' : 'surface-light'}`;
-    studioGallery.innerHTML = '';
-
-    STATE_KEYS.forEach((key) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'studio-swatch';
-
-      const chip = document.createElement('span');
-      chip.className = 'badge-chip';
+    studioChips.forEach(({ key, chip }) => {
       applyBadgeVisual(chip, key, studioPreset, studioMaterial, onDark);
-
-      const caption = document.createElement('small');
-      caption.textContent = STATES[key].short;
-
-      wrap.appendChild(chip);
-      wrap.appendChild(caption);
-      studioGallery.appendChild(wrap);
     });
-
     syncStudioControls();
   }
 
@@ -304,11 +355,29 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  function applyAssetMetadata(kind, linkId, asset) {
+    if (!asset || !isTrustedDownloadUrl(asset.url)) return false;
+    const link = document.getElementById(linkId);
+    if (link) link.href = asset.url;
+    const size = formatMB(asset.size);
+    if (size) {
+      document.querySelectorAll(`[data-size="${kind}"]`).forEach((el) => {
+        el.textContent = size;
+        el.hidden = false;
+      });
+      const meta = document.querySelector(`[data-meta="${kind}"]`);
+      if (meta && asset.name) {
+        meta.textContent = `${asset.name} · ${size}`;
+      }
+    }
+    return true;
+  }
+
   function applyReleaseMetadata(data) {
     if (!data || typeof data !== 'object') return false;
     let applied = false;
 
-    if (data.tag) {
+    if (typeof data.tag === 'string' && data.tag) {
       const badge = document.getElementById('releaseBadge');
       if (badge) {
         badge.textContent = `${data.tag} · Windows 10 / 11 · Rust 原生`;
@@ -316,52 +385,21 @@
       applied = true;
     }
 
-    if (data.setup && data.setup.url) {
-      const link = document.getElementById('downloadSetupLink');
-      if (link) link.href = data.setup.url;
-      const size = formatMB(data.setup.size);
-      if (size) {
-        document.querySelectorAll('[data-size="setup"]').forEach((el) => {
-          el.textContent = size;
-          el.hidden = false;
-        });
-        const meta = document.querySelector('[data-meta="setup"]');
-        if (meta && data.setup.name) {
-          meta.textContent = `${data.setup.name} · ${size}`;
-        }
-      }
-      applied = true;
-    }
-
-    if (data.portable && data.portable.url) {
-      const link = document.getElementById('downloadPortableLink');
-      if (link) link.href = data.portable.url;
-      const size = formatMB(data.portable.size);
-      if (size) {
-        document.querySelectorAll('[data-size="portable"]').forEach((el) => {
-          el.textContent = size;
-          el.hidden = false;
-        });
-        const meta = document.querySelector('[data-meta="portable"]');
-        if (meta && data.portable.name) {
-          meta.textContent = `${data.portable.name} · ${size}`;
-        }
-      }
-      applied = true;
-    }
-
+    applied = applyAssetMetadata('setup', 'downloadSetupLink', data.setup) || applied;
+    applied = applyAssetMetadata('portable', 'downloadPortableLink', data.portable) || applied;
     return applied;
   }
 
   async function hydrateLatestRelease() {
     if (window.location.protocol === 'file:') return;
 
-    // 1) Prefer same-origin release.json generated during GitHub Pages deploy (0 rate limits)
+    // 1) Prefer same-origin release.json generated during deploy (0 rate limits).
+    // If the build emitted `{ generated: true, tag: null }`, short-circuit without hitting GitHub API.
     try {
       const localRes = await fetch('./release.json', { cache: 'no-cache' });
       if (localRes.ok) {
         const localData = await localRes.json();
-        if (applyReleaseMetadata(localData)) return;
+        if (applyReleaseMetadata(localData) || localData?.generated === true) return;
       }
     } catch (_) {}
 
@@ -410,9 +448,18 @@
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            entry.target.style.opacity = '1';
-            entry.target.style.transform = 'translateY(0)';
-            io.unobserve(entry.target);
+            const el = entry.target;
+            el.style.opacity = '1';
+            el.style.transform = 'translateY(0)';
+            el.addEventListener(
+              'transitionend',
+              () => {
+                el.style.transform = '';
+                el.style.transition = '';
+              },
+              { once: true }
+            );
+            io.unobserve(el);
           }
         });
       },

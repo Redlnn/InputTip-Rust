@@ -3,22 +3,6 @@
   --font-sans: 'Segoe UI Variable Display', 'Segoe UI Variable', 'SF Pro Display', 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'SF Mono', Consolas, 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace;
 
-  /* Light tokens */
-  --bg-light: #f6f8fc;
-  --bg-elevated-light: #ffffff;
-  --bg-subtle-light: #eef2f8;
-  --bg-glass-light: rgba(255, 255, 255, 0.78);
-  --border-light: rgba(15, 23, 42, 0.09);
-  --border-strong-light: rgba(15, 23, 42, 0.16);
-  --text-light: #0f172a;
-  --text-secondary-light: #475569;
-  --text-muted-light: #64748b;
-  --brand-light: #0078d4;
-  --brand-hover-light: #0067b8;
-  --brand-soft-light: rgba(0, 120, 212, 0.1);
-  --shadow-sm-light: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.04);
-  --shadow-lg-light: 0 18px 50px -12px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.04);
-
   /* Dark tokens */
   --bg-dark: #0a0e16;
   --bg-elevated-dark: #121824;
@@ -36,20 +20,20 @@
   --shadow-lg-dark: 0 24px 60px -12px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.05);
 
   /* Resolved semantic tokens (light default) */
-  --bg: var(--bg-light);
-  --bg-elevated: var(--bg-elevated-light);
-  --bg-subtle: var(--bg-subtle-light);
-  --bg-glass: var(--bg-glass-light);
-  --border: var(--border-light);
-  --border-strong: var(--border-strong-light);
-  --text: var(--text-light);
-  --text-secondary: var(--text-secondary-light);
-  --text-muted: var(--text-muted-light);
-  --brand: var(--brand-light);
-  --brand-hover: var(--brand-hover-light);
-  --brand-soft: var(--brand-soft-light);
-  --shadow-sm: var(--shadow-sm-light);
-  --shadow-lg: var(--shadow-lg-light);
+  --bg: #f6f8fc;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #eef2f8;
+  --bg-glass: rgba(255, 255, 255, 0.78);
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --brand: #0078d4;
+  --brand-hover: #0067b8;
+  --brand-soft: rgba(0, 120, 212, 0.1);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 18px 50px -12px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.04);
 
   --radius-md: 16px;
   --radius-lg: 24px;
@@ -122,7 +106,6 @@ body {
   color: var(--text);
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
   overflow-x: clip;
 }
 
@@ -230,8 +213,6 @@ body {
   border-color: var(--border-strong);
 }
 
-.icon-btn:focus-visible,
-.btn:focus-visible,
 button:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--brand);
@@ -724,11 +705,13 @@ a:focus-visible {
   font-size: 13.5px;
 }
 
-/* Compact Hero Dock Variant */
+/* Compact Hero Dock Variant (skip per-chip backdrop-filter to avoid 7+ stacked GPU layers) */
 .badge-chip.badge-mini {
   height: 26px;
   font-size: 13px;
   box-shadow: 0 3px 10px -2px rgba(15, 23, 42, 0.16), 0 1px 2px rgba(15, 23, 42, 0.08);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .badge-chip.badge-mini[data-preset="macos"] {
@@ -818,17 +801,13 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 38px;
+  min-width: 32px;
   height: 26px;
   padding: 0 9px;
   border-radius: 999px;
   color: #ffffff;
   font-size: 13px;
   font-weight: 700;
-}
-
-.state-pill-mini.compact {
-  min-width: 32px;
 }
 
 /* Sections */
