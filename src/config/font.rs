@@ -20,6 +20,25 @@ pub struct InstalledFont {
     pub family: String,
     /// Localized display name shown in the UI (e.g. `"微软雅黑 UI"`, falling back to `family`).
     pub display: String,
+    family_lower: String,
+    display_lower: String,
+}
+
+impl InstalledFont {
+    pub fn new(family: String, display: String) -> Self {
+        let family_lower = family.to_lowercase();
+        let display_lower = if display == family {
+            family_lower.clone()
+        } else {
+            display.to_lowercase()
+        };
+        Self {
+            family,
+            display,
+            family_lower,
+            display_lower,
+        }
+    }
 }
 
 /// Sanitizes a configured font family name.
@@ -82,7 +101,11 @@ fn read_localized_string(names: &IDWriteLocalizedStrings, index: u32) -> Option<
     }
 }
 
-fn find_locale_name(names: &IDWriteLocalizedStrings, locales: &[PCWSTR]) -> Option<String> {
+fn find_locale_name(
+    names: &IDWriteLocalizedStrings,
+    locales: &[PCWSTR],
+    fallback_first: bool,
+) -> Option<String> {
     for &locale in locales {
         let mut idx: u32 = 0;
         let mut exists = windows::core::BOOL(0);
@@ -93,7 +116,7 @@ fn find_locale_name(names: &IDWriteLocalizedStrings, locales: &[PCWSTR]) -> Opti
             return Some(val);
         }
     }
-    if unsafe { names.GetCount() } > 0 {
+    if fallback_first && unsafe { names.GetCount() } > 0 {
         read_localized_string(names, 0)
     } else {
         None
@@ -125,33 +148,40 @@ pub fn enumerate_installed_fonts() -> Vec<InstalledFont> {
         let Ok(names) = (unsafe { family_obj.GetFamilyNames() }) else {
             continue;
         };
-        let Some(canonical) = find_locale_name(&names, &[w!("en-us")]) else {
+        let Some(canonical) = find_locale_name(&names, &[w!("en-us")], true) else {
             continue;
         };
         let canonical = sanitize_font_family(&canonical);
         if canonical.is_empty() || canonical.starts_with('@') {
             continue;
         }
-        let key = canonical.to_ascii_lowercase();
-        if !seen.insert(key) {
+        let family_lower = canonical.to_lowercase();
+        if !seen.insert(family_lower.clone()) {
             continue;
         }
-        let display = find_locale_name(&names, &[w!("zh-cn"), w!("zh-tw"), w!("zh-hk"), w!("en-us")])
+        // Only probe CJK localized display names; avoid re-fetching `en-us` / index 0 for Latin fonts.
+        let display = find_locale_name(&names, &[w!("zh-cn"), w!("zh-tw"), w!("zh-hk")], false)
             .map(|s| sanitize_font_family(&s))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| canonical.clone());
+        let display_lower = if display == canonical {
+            family_lower.clone()
+        } else {
+            display.to_lowercase()
+        };
 
         fonts.push(InstalledFont {
             family: canonical,
             display,
+            family_lower,
+            display_lower,
         });
     }
 
     fonts.sort_by(|a, b| {
-        a.display
-            .to_lowercase()
-            .cmp(&b.display.to_lowercase())
-            .then_with(|| a.family.to_lowercase().cmp(&b.family.to_lowercase()))
+        a.display_lower
+            .cmp(&b.display_lower)
+            .then_with(|| a.family_lower.cmp(&b.family_lower))
     });
     fonts
 }
@@ -165,15 +195,13 @@ pub fn filter_fonts<'a>(
     if q.is_empty() {
         return (true, fonts.iter().collect());
     }
-    let include_system = SYSTEM_FONT_PLACEHOLDER_LABEL.to_lowercase().contains(&q)
+    let include_system = SYSTEM_FONT_PLACEHOLDER_LABEL.contains(&q)
         || "system".contains(&q)
         || "default".contains(&q)
         || "默认".contains(&q);
     let matches = fonts
         .iter()
-        .filter(|f| {
-            f.display.to_lowercase().contains(&q) || f.family.to_lowercase().contains(&q)
-        })
+        .filter(|f| f.display_lower.contains(&q) || f.family_lower.contains(&q))
         .collect();
     (include_system, matches)
 }
@@ -207,18 +235,9 @@ mod tests {
     #[test]
     fn filter_fonts_matches_system_placeholder_and_bilingual_names() {
         let sample = vec![
-            InstalledFont {
-                family: "Consolas".into(),
-                display: "Consolas".into(),
-            },
-            InstalledFont {
-                family: "Microsoft YaHei UI".into(),
-                display: "微软雅黑 UI".into(),
-            },
-            InstalledFont {
-                family: "Segoe UI".into(),
-                display: "Segoe UI".into(),
-            },
+            InstalledFont::new("Consolas".into(), "Consolas".into()),
+            InstalledFont::new("Microsoft YaHei UI".into(), "微软雅黑 UI".into()),
+            InstalledFont::new("Segoe UI".into(), "Segoe UI".into()),
         ];
 
         let (sys, all) = filter_fonts(&sample, "");

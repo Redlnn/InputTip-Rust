@@ -87,8 +87,9 @@ impl CompiledAnticheatList {
     }
 }
 
-/// Convenience wrapper for one-off anti-cheat detection (daemon hot path uses `CompiledAnticheatList`).
-pub fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
+/// Convenience wrapper for unit tests (daemon hot path uses `CompiledAnticheatList`).
+#[cfg(test)]
+fn detect_running_anticheat(anticheat_list: &[String]) -> Option<String> {
     CompiledAnticheatList::from_list(anticheat_list).detect_running()
 }
 

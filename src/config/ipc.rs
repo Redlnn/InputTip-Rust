@@ -133,6 +133,18 @@ fn is_settings_process_hwnd(hwnd: HWND, require_current_pid: bool) -> bool {
         .is_some_and(|exe| exe.eq_ignore_ascii_case(SETTINGS_EXE_NAME))
 }
 
+fn settings_window_title_utf16() -> &'static [u16] {
+    static TITLE_W: OnceLock<Vec<u16>> = OnceLock::new();
+    TITLE_W.get_or_init(|| SETTINGS_WINDOW_TITLE.encode_utf16().collect())
+}
+
+fn is_settings_window_title(hwnd: HWND) -> bool {
+    let target = settings_window_title_utf16();
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    len as usize == target.len() && buf[..target.len()] == *target
+}
+
 fn find_settings_window_inner(require_current_pid: bool) -> Option<HWND> {
     struct SearchState {
         require_current_pid: bool,
@@ -148,10 +160,7 @@ fn find_settings_window_inner(require_current_pid: bool) -> Option<HWND> {
                 return BOOL(1);
             }
             let state = &mut *(lparam.0 as *mut SearchState);
-            let mut buf = [0u16; 128];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            if len > 0
-                && String::from_utf16_lossy(&buf[..len as usize]) == SETTINGS_WINDOW_TITLE
+            if is_settings_window_title(hwnd)
                 && is_settings_process_hwnd(hwnd, state.require_current_pid)
             {
                 state.found = hwnd.0 as isize;
@@ -240,14 +249,9 @@ pub fn notify_daemon_open_settings() -> bool {
 /// verified to be `ime-cue-settings.exe`, preventing accidental closure of unrelated windows.
 pub fn close_settings_window() {
     unsafe extern "system" fn enum_close_settings(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-        let mut buf = [0u16; 128];
-        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if len > 0 {
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == SETTINGS_WINDOW_TITLE && is_settings_process_hwnd(hwnd, false) {
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+        if is_settings_window_title(hwnd) && is_settings_process_hwnd(hwnd, false) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         BOOL(1)

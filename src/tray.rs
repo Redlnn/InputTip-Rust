@@ -283,7 +283,8 @@ fn system_explorer_path() -> PathBuf {
 pub fn open_config_location() {
     let path = AppConfig::config_path();
     if !path.exists() {
-        let _ = AppConfig::load().save_config_only();
+        // `AppConfig::load()` creates and saves default `config.toml` when absent.
+        let _ = AppConfig::load();
     }
     // Use absolute `%SystemRoot%\explorer.exe` + `raw_arg` quoting so paths containing spaces
     // or commas reliably highlight `config.toml` in File Explorer.

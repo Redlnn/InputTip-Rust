@@ -435,30 +435,19 @@ fn is_transient_win_io_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+#[derive(Deserialize, Default)]
+struct LegacyAnchorFields {
+    anchor_target: Option<toml::Value>,
+    fallback_to_mouse: Option<bool>,
+}
+
 fn legacy_fallback_to_mouse_applies(text: &str) -> bool {
     if !text.contains("fallback_to_mouse") {
         return false;
     }
-    let mut has_anchor_target = false;
-    let mut fallback_true = false;
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            break;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "anchor_target" => has_anchor_target = true,
-            "fallback_to_mouse" => fallback_true = val.trim() == "true",
-            _ => {}
-        }
-    }
-    !has_anchor_target && fallback_true
+    toml::from_str::<LegacyAnchorFields>(text)
+        .map(|f| f.anchor_target.is_none() && f.fallback_to_mouse == Some(true))
+        .unwrap_or(false)
 }
 
 impl AppConfig {
@@ -547,9 +536,9 @@ impl AppConfig {
         }
     }
 
-    pub fn sanitize(&mut self) {
+    /// Zero-allocation scalar bounds clamp for live UI drag previews.
+    pub fn sanitize_scalars(&mut self) {
         self.badge_height = sanitize_f32(self.badge_height, 26.0, 18.0, 64.0);
-        self.font_family = sanitize_font_family(&self.font_family);
         self.font_size = sanitize_f32(self.font_size, 12.0, 8.0, 32.0);
         self.aspect_ratio = sanitize_f32(self.aspect_ratio, 1.0, 0.75, 2.20);
         self.corner_radius = sanitize_f32(self.corner_radius, 0.58, 0.0, 1.0);
@@ -557,6 +546,11 @@ impl AppConfig {
         self.duration_ms = self.duration_ms.clamp(350, 4000);
         self.offset_x = self.offset_x.clamp(-120, 120);
         self.offset_y = self.offset_y.clamp(-120, 120);
+    }
+
+    pub fn sanitize(&mut self) {
+        self.sanitize_scalars();
+        self.font_family = sanitize_font_family(&self.font_family);
         self.anticheat_processes = self
             .anticheat_processes
             .iter()
@@ -629,6 +623,14 @@ impl AppConfig {
     /// silently reverting to defaults on transient Windows sharing/rename contention.
     pub fn try_load() -> Option<Self> {
         Self::try_load_from_path(Self::config_path())
+    }
+
+    /// Single non-blocking read attempt without `thread::sleep` retries (safe on UI threads;
+    /// callers retry naturally on the next poll tick if transient contention occurs).
+    pub fn try_load_no_retry() -> Option<Self> {
+        fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|text| Self::parse_toml(&text).ok())
     }
 
     pub fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {

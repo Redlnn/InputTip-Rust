@@ -342,6 +342,7 @@ fn u128_to_guid(v: u128) -> GUID {
     )
 }
 
+#[cfg(test)]
 fn fnv1a_str_128(s: &str) -> u128 {
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for b in s.as_bytes() {
@@ -351,6 +352,7 @@ fn fnv1a_str_128(s: &str) -> u128 {
     h
 }
 
+#[cfg(test)]
 impl RawIdentityKey {
     fn from_identity_key(key: &ImeIdentityKey) -> Self {
         match key {
@@ -391,10 +393,6 @@ impl ImeDetector {
 
     pub fn invalidate_caps_cache(&mut self) {
         self.cached_caps = None;
-    }
-
-    pub fn reset_adaptations(&mut self) {
-        self.profile_adaptations.clear();
     }
 
     fn ensure_tsf(&mut self) {
@@ -464,7 +462,8 @@ impl ImeDetector {
     }
 
     /// Resolves the active TSF profile (or HKL fallback) for `focus_hwnd`, cached by `(CLSID, Profile, LangID)`.
-    pub fn resolve_identity(&mut self, _focus_hwnd: HWND, hkl_val: usize) -> ResolvedImeIdentity {
+    #[cfg(test)]
+    fn resolve_identity(&mut self, _focus_hwnd: HWND, hkl_val: usize) -> ResolvedImeIdentity {
         let (_, arc) = self.resolve_identity_cached(hkl_val);
         (*arc).clone()
     }
@@ -772,7 +771,8 @@ impl ImeDetector {
         }
     }
 
-    pub fn evaluate_cjk(
+    #[cfg(test)]
+    fn evaluate_cjk(
         &mut self,
         hwnd_raw: isize,
         primary_lang: u16,
@@ -885,25 +885,27 @@ impl ImeDetector {
         }
 
         // 3. TSF Built-in IME Feature Table -> Per-Profile Adaptive Differential Fallback
-        if self.profile_adaptations.len() >= 64
-            && !self.profile_adaptations.contains_key(&raw_key)
-        {
-            self.profile_adaptations.clear();
-        }
-        let entry = self.profile_adaptations.entry(raw_key).or_default();
-        entry.observe(hwnd_raw, open, conv);
-        let axis = entry.axis;
-
+        // Short-circuit fixed-axis built-in strategies BEFORE touching `profile_adaptations`
+        // (MS Pinyin / Wubi / Rime / Japanese / Korean never consult `axis`).
         if let Some(profile) = identity.builtin_profile() {
-            let st = match profile.strategy {
-                BuiltinStrategy::ConversionNativeBit => decode_conversion_native_bit(open, conv),
-                BuiltinStrategy::OpenStatusFirst => decode_open_status_first(open, conv, axis),
-                BuiltinStrategy::AdaptiveDifferential => decode_adaptive(open, conv, axis),
-                BuiltinStrategy::JapaneseMultiMode => Self::decode_japanese(open, conv),
-                BuiltinStrategy::KoreanMultiMode => Self::decode_korean(open, conv),
+            let fixed_status = match profile.strategy {
+                BuiltinStrategy::ConversionNativeBit => Some(decode_conversion_native_bit(open, conv)),
+                BuiltinStrategy::JapaneseMultiMode => Some(Self::decode_japanese(open, conv)),
+                BuiltinStrategy::KoreanMultiMode => Some(Self::decode_korean(open, conv)),
+                BuiltinStrategy::OpenStatusFirst | BuiltinStrategy::AdaptiveDifferential => None,
             };
+            if let Some(st) = fixed_status {
+                return (
+                    Some(st),
+                    ImeMatchSource::BuiltinProfile {
+                        id: profile.id,
+                        name: profile.name,
+                    },
+                );
+            }
+            let axis = self.observe_profile_adaptation(raw_key, hwnd_raw, open, conv);
             return (
-                Some(st),
+                Some(decode_adaptive(open, conv, axis)),
                 ImeMatchSource::BuiltinProfile {
                     id: profile.id,
                     name: profile.name,
@@ -911,11 +913,28 @@ impl ImeDetector {
             );
         }
 
-        let st = decode_adaptive(open, conv, axis);
-        (Some(st), ImeMatchSource::AdaptiveFallback)
+        let axis = self.observe_profile_adaptation(raw_key, hwnd_raw, open, conv);
+        (Some(decode_adaptive(open, conv, axis)), ImeMatchSource::AdaptiveFallback)
     }
 
-    pub fn resolve_caps_status(primary_lang: usize) -> InputStatus {
+    fn observe_profile_adaptation(
+        &mut self,
+        raw_key: RawIdentityKey,
+        hwnd_raw: isize,
+        open: usize,
+        conv: usize,
+    ) -> LearnedAxis {
+        if self.profile_adaptations.len() >= 64
+            && !self.profile_adaptations.contains_key(&raw_key)
+        {
+            self.profile_adaptations.clear();
+        }
+        let entry = self.profile_adaptations.entry(raw_key).or_default();
+        entry.observe(hwnd_raw, open, conv);
+        entry.axis
+    }
+
+    fn resolve_caps_status(primary_lang: usize) -> InputStatus {
         if matches!(primary_lang, 0x04 | 0x11 | 0x12) {
             InputStatus::ComboCapsLock
         } else {
@@ -923,7 +942,7 @@ impl ImeDetector {
         }
     }
 
-    pub fn decode_japanese(open: usize, conv: usize) -> InputStatus {
+    fn decode_japanese(open: usize, conv: usize) -> InputStatus {
         if open == 0 || (conv & IME_CMODE_NOCONVERSION) != 0 {
             InputStatus::JapaneseAlphaHalf
         } else if (conv & IME_CMODE_NATIVE) != 0 {
@@ -943,7 +962,7 @@ impl ImeDetector {
         }
     }
 
-    pub fn decode_korean(open: usize, conv: usize) -> InputStatus {
+    fn decode_korean(open: usize, conv: usize) -> InputStatus {
         if open != 0 && (conv & IME_CMODE_NOCONVERSION) == 0 && (conv & IME_CMODE_NATIVE) != 0 {
             InputStatus::KoreanHangul
         } else {
@@ -957,30 +976,6 @@ fn decode_conversion_native_bit(open: usize, conv: usize) -> InputStatus {
         InputStatus::ChineseNative
     } else {
         InputStatus::ChineseAscii
-    }
-}
-
-fn decode_open_status_first(open: usize, conv: usize, axis: LearnedAxis) -> InputStatus {
-    if open == 0 {
-        return InputStatus::ChineseAscii;
-    }
-    match axis {
-        LearnedAxis::OpenNonBinary { cn_open } => {
-            if open == cn_open {
-                InputStatus::ChineseNative
-            } else {
-                InputStatus::ChineseAscii
-            }
-        }
-        LearnedAxis::OpenBinary => InputStatus::ChineseNative,
-        LearnedAxis::ConversionNative => decode_conversion_native_bit(open, conv),
-        LearnedAxis::Undecided => {
-            if conv == 0 {
-                InputStatus::ChineseNative
-            } else {
-                decode_conversion_native_bit(open, conv)
-            }
-        }
     }
 }
 

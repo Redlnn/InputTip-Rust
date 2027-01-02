@@ -1,22 +1,25 @@
 use super::ipc::{APP_USER_MODEL_ID_W, ARG_AUTOSTART, DAEMON_EXE_NAME, SETTINGS_EXE_NAME};
 use std::env;
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, s, w};
 
 pub fn init_process_app_user_model_id() {
     unsafe {
@@ -86,30 +89,99 @@ pub fn is_single_instance_running(name: PCWSTR) -> bool {
     }
 }
 
-/// Queries the lowercase executable basename (e.g. `"ime-cue-settings.exe"`) for `pid`.
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut c_void,
+    image_name: NtUnicodeString,
+}
+
+type NtQuerySystemInformationFn =
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+fn nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
+    static FN: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQuerySystemInformationFn,
+        >(proc))
+    })
+}
+
+/// Queries the lowercase executable basename (e.g. `"ime-cue-settings.exe"`) for `pid` using
+/// `NtQuerySystemInformation(SystemProcessIdInformation = 0x58)` — zero `OpenProcess` handle
+/// acquisition, never triggering kernel anti-cheat `ObRegisterCallbacks` and working on PPL hosts.
 pub fn query_pid_exe_basename(pid: u32) -> Option<String> {
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 0x58;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
     if pid == 0 {
         return None;
     }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
+    let query_fn = nt_query_system_information()?;
+
+    let mut stack_buf = [0u16; 512];
+    let mut heap_buf: Vec<u16>;
+    let mut info = SystemProcessIdInformation {
+        process_id: pid as usize as *mut c_void,
+        image_name: NtUnicodeString {
+            length: 0,
+            maximum_length: (stack_buf.len() * size_of::<u16>()) as u16,
+            buffer: stack_buf.as_mut_ptr(),
+        },
+    };
+
+    let mut status = unsafe {
+        query_fn(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            &mut info as *mut _ as *mut c_void,
+            size_of::<SystemProcessIdInformation>() as u32,
+            null_mut(),
         )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
+    };
+
+    let slice: &[u16] = if status == STATUS_INFO_LENGTH_MISMATCH && info.image_name.maximum_length > 0
+    {
+        // Cap at 32,767 UTF-16 code units (65,534 bytes <= u16::MAX) so `maximum_length as u16`
+        // can never wrap 65,536 to 0.
+        let u16_cap = (info.image_name.maximum_length as usize)
+            .div_ceil(size_of::<u16>())
+            .min(32_767);
+        heap_buf = vec![0u16; u16_cap];
+        info.image_name.length = 0;
+        info.image_name.maximum_length = (heap_buf.len() * size_of::<u16>()) as u16;
+        info.image_name.buffer = heap_buf.as_mut_ptr();
+        status = unsafe {
+            query_fn(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                &mut info as *mut _ as *mut c_void,
+                size_of::<SystemProcessIdInformation>() as u32,
+                null_mut(),
+            )
+        };
+        if status < 0 || info.image_name.length == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-        Some(base.to_ascii_lowercase())
-    }
+        let u16_len = (info.image_name.length as usize / size_of::<u16>()).min(heap_buf.len());
+        &heap_buf[..u16_len]
+    } else if status >= 0 && info.image_name.length > 0 {
+        let u16_len = (info.image_name.length as usize / size_of::<u16>()).min(stack_buf.len());
+        &stack_buf[..u16_len]
+    } else {
+        return None;
+    };
+
+    let full = String::from_utf16_lossy(slice);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    (!base.is_empty()).then(|| base.to_ascii_lowercase())
 }
 
 fn resolve_daemon_exe_from_current(cur: &Path) -> Option<PathBuf> {
@@ -328,5 +400,17 @@ mod tests {
         assert_eq!(parse_windows_build_number(" 26100\0"), None);
         assert_eq!(parse_windows_build_number(" 26100 "), Some(26100));
         assert!(windows_build_number().is_some_and(|b| b >= 17763));
+    }
+
+    #[test]
+    fn query_pid_exe_basename_resolves_current_process_without_open_process() {
+        assert_eq!(query_pid_exe_basename(0), None);
+        let cur = query_pid_exe_basename(std::process::id())
+            .expect("NtQuerySystemInformation(SystemProcessIdInformation) should resolve self");
+        assert!(
+            cur.ends_with(".exe"),
+            "expected lowercase .exe basename, got {cur:?}"
+        );
+        assert_eq!(cur, cur.to_ascii_lowercase());
     }
 }
