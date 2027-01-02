@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>ImeCue — 落笔之前，一眼看清当前输入法</title>
+  <meta
+    name="description"
+    content="Windows 10/11 光标与鼠标旁输入法状态浮窗。极低占用、零显存常驻，精准区分 7 种中英日韩与大小写状态，打字即隐、游戏自动避让。"
+  />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="ImeCue — 落笔之前，一眼看清当前输入法" />
+  <meta property="og:description" content="Windows 10/11 光标与鼠标旁轻量输入法状态浮窗 — 轻量、跟手、零打扰。" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="ambient-backdrop" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container">
+      <nav class="nav-pill" aria-label="主导航">
+        <a href="#" class="brand">
+          <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="brand-grad" x1="0" y1="0" x2="0" y2="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#0084E0"/>
+                <stop offset="100%" stop-color="#1062BA"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="28" height="28" rx="7" fill="url(#brand-grad)"/>
+            <path d="M9.5 8.5H14.5M12 8.5V23.5M9.5 23.5H14.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+            <rect x="17.5" y="10" width="7.5" height="7.5" rx="2" fill="#FFFFFF"/>
+          </svg>
+          <span>ImeCue</span>
+        </a>
+
+        <ul class="nav-links">
+          <li><a href="#features">特性</a></li>
+          <li><a href="#studio">外观</a></li>
+          <li><a href="#download">下载</a></li>
+        </ul>
+
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="themeToggle" aria-label="切换浅色或深色主题" title="切换深浅色">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </button>
+          <a href="https://github.com/Redlnn/ImeCue" class="icon-btn" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.95c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.75.12 3.04.74.8 1.18 1.82 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+            </svg>
+          </a>
+          <a href="#download" class="btn btn-primary">免费下载</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          <span id="releaseBadge">Windows 10 / 11 · Rust 原生 · 开源免费</span>
+        </div>
+
+        <h1>
+          落笔之前，<br />
+          <span class="accent-gradient">一眼看清当前输入法。</span>
+        </h1>
+
+        <p class="hero-sub">
+          光标与鼠标旁轻量输入法浮窗 — 极低占用、不吃显存，打字即隐，游戏自动避让。
+        </p>
+
+        <div class="hero-cta">
+          <a href="#download" class="btn btn-primary btn-lg">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>下载安装版</span>
+            <span class="btn-sub" data-size="setup" hidden></span>
+          </a>
+          <a href="#download" class="btn btn-secondary btn-lg">
+            <span>便携绿色版</span>
+            <span class="btn-sub" data-size="portable" hidden></span>
+          </a>
+        </div>
+
+        <div class="hero-trust" aria-label="核心特性概要">
+          <span>极低占用 · 零显存</span>
+          <span class="trust-sep" aria-hidden="true">·</span>
+          <span>13+ 主流输入法开箱即用</span>
+          <span class="trust-sep" aria-hidden="true">·</span>
+          <span>支持光标与鼠标实时追踪</span>
+          <span class="trust-sep" aria-hidden="true">·</span>
+          <span>AGPL-3.0 开源</span>
+        </div>
+
+        <!-- INTERACTIVE HERO STAGE -->
+        <div class="stage-shell">
+          <div class="stage-toolbar">
+            <div class="stage-caption">
+              <strong>实时试打体验</strong>
+              <span>打字自动隐藏，点下方胶囊切换状态</span>
+            </div>
+            <div class="stage-controls">
+              <div class="segmented" role="group" aria-label="切换演示预设">
+                <button type="button" data-hero-style="macos" aria-pressed="true">macOS 胶囊</button>
+                <button type="button" data-hero-style="fluent" aria-pressed="false">Fluent</button>
+                <button type="button" data-hero-style="win8" aria-pressed="false">Win8 经典</button>
+              </div>
+              <button type="button" class="pause-btn" id="autoPlayToggle">
+                <span class="pause-icon" id="autoPlayIcon" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="1.5" width="2.8" height="9" rx="0.8"/><rect x="7.2" y="1.5" width="2.8" height="9" rx="0.8"/></svg>
+                </span>
+                <span id="autoPlayText">暂停</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="mock-window">
+            <div class="mock-titlebar">
+              <div class="mock-app-id">
+                <span class="mock-dot-icon" aria-hidden="true"></span>
+                <span>ImeCue</span>
+              </div>
+              <div class="win-controls" aria-hidden="true">
+                <span class="win-ctrl-btn">
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><line x1="1" y1="5" x2="9" y2="5"/></svg>
+                </span>
+                <span class="win-ctrl-btn">
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.25" y="1.25" width="7.5" height="7.5" rx="0.8"/></svg>
+                </span>
+                <span class="win-ctrl-btn">
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><line x1="1.5" y1="1.5" x2="8.5" y2="8.5"/><line x1="8.5" y1="1.5" x2="1.5" y2="8.5"/></svg>
+                </span>
+              </div>
+            </div>
+            <div class="mock-body">
+              <div class="editor-input-wrap">
+                <span class="caret-mirror" id="caretMirror" aria-hidden="true"></span>
+                <input
+                  id="demoInput"
+                  class="editor-field"
+                  type="text"
+                  value="落笔之前，一眼看清当前输入法"
+                  aria-label="试打体验输入框"
+                />
+                <div class="live-badge" id="liveBadge" aria-live="polite">
+                  <span class="badge-chip" id="liveBadgeChip" data-preset="macos" data-material="solid">中</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 7-State Pill Dock (syncs style with Hero preset selector) -->
+          <div class="state-dock" role="group" aria-label="切换 7 种输入法状态">
+            <button type="button" class="state-btn" data-state="cn" aria-pressed="true">
+              <span class="badge-chip badge-mini" data-dock-badge="cn" data-preset="macos" data-material="solid" style="background-color:#007aff;">中</span>
+              <span>中文</span>
+            </button>
+            <button type="button" class="state-btn" data-state="cn_en" aria-pressed="false">
+              <span class="badge-chip badge-mini" data-dock-badge="cn_en" data-preset="macos" data-material="solid" style="background-color:#3a3a3c;">a</span>
+              <span>组合英文</span>
+            </button>
+            <button type="button" class="state-btn" data-state="cn_caps" aria-pressed="false">
+              <span class="badge-chip badge-mini" data-dock-badge="cn_caps" data-preset="macos" data-material="solid" style="background-color:#ff9500;">A</span>
+              <span>组合大写</span>
+            </button>
+            <div class="dock-divider" aria-hidden="true"></div>
+            <button type="button" class="state-btn" data-state="en" aria-pressed="false">
+              <span class="badge-chip badge-mini is-multi" data-dock-badge="en" data-preset="macos" data-material="solid" style="background-color:#3a3a3c;">EN</span>
+              <span>纯英文</span>
+            </button>
+            <button type="button" class="state-btn" data-state="en_caps" aria-pressed="false">
+              <span class="badge-chip badge-mini" data-dock-badge="en_caps" data-preset="macos" data-material="solid" style="background-color:#ff9500;">
+                <svg class="caps-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5L21 12h-5.2v6h-7.6v-6H3L12 2.5z"/><rect x="8.2" y="19.6" width="7.6" height="2.6" rx="0.6"/></svg>
+              </span>
+              <span>纯英大写</span>
+            </button>
+            <div class="dock-divider" aria-hidden="true"></div>
+            <button type="button" class="state-btn" data-state="jp" aria-pressed="false">
+              <span class="badge-chip badge-mini" data-dock-badge="jp" data-preset="macos" data-material="solid" style="background-color:#34c759;">あ</span>
+              <span>日文</span>
+            </button>
+            <button type="button" class="state-btn" data-state="kr" aria-pressed="false">
+              <span class="badge-chip badge-mini" data-dock-badge="kr" data-preset="macos" data-material="solid" style="background-color:#af52de;">가</span>
+              <span>韩文</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENTO FEATURES -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">核心特性</span>
+          <h2>轻若无物，恰到好处</h2>
+          <p>为高频中英切换打磨，不拖慢系统，也不打扰视线。</p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Card 1 -->
+          <article class="bento-card col-7 reveal">
+            <div>
+              <div class="card-icon" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </div>
+              <h3>极低占用，零显存常驻</h3>
+              <p>原生轻量化绘制，不占显存、无需额外运行库；平时安静休眠几乎零资源消耗，设置窗口关掉即彻底释放内存。</p>
+            </div>
+
+            <div class="metric-bars" aria-label="进程体量对比">
+              <div class="metric-row">
+                <div class="metric-meta">
+                  <span>ImeCue 后台常驻进程</span>
+                  <span>极低内存 · 零显存</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill native"></div></div>
+              </div>
+              <div class="metric-row">
+                <div class="metric-meta">
+                  <span>常见 Electron 托盘工具</span>
+                  <span class="muted-val">100+ MB 内存 + 显存</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bloat"></div></div>
+              </div>
+            </div>
+
+            <div class="spec-chips">
+              <span class="chip">Rust 原生开发</span>
+              <span class="chip">无需运行库</span>
+              <span class="chip">零显存占用</span>
+              <span class="chip">关窗即释放</span>
+            </div>
+          </article>
+
+          <!-- Card 2 -->
+          <article class="bento-card col-5 reveal">
+            <div>
+              <div class="card-icon" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+              </div>
+              <h3>走到哪，跟到哪</h3>
+              <p>浏览器、聊天框、编辑器还是终端都能精准跟随；支持光标优先、鼠标兜底，或始终贴合鼠标指针顺滑移动。</p>
+            </div>
+
+            <div class="anchor-diagram">
+              <div class="anchor-item">
+                <strong>文本光标智能跟随</strong>
+                <span class="anchor-tag">默认模式</span>
+              </div>
+              <div class="anchor-item">
+                <strong>实时丝滑追踪鼠标</strong>
+                <span class="anchor-tag">高刷跟手</span>
+              </div>
+              <div class="anchor-item">
+                <strong>打字即隐 · 密码框静默</strong>
+                <span class="anchor-tag">隐私零扰</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 3 -->
+          <article class="bento-card col-5 reveal">
+            <div>
+              <div class="card-icon icon-green" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+              </div>
+              <h3>打游戏零打扰</h3>
+              <p>全屏与锁鼠自动静默；只读检测主流反作弊，开局自动暂停、退游自动恢复。</p>
+            </div>
+
+            <div class="shield-list" aria-label="支持自动避让的反作弊与场景">
+              <div class="shield-pill"><span class="shield-dot"></span>腾讯 ACE</div>
+              <div class="shield-pill"><span class="shield-dot"></span>EasyAntiCheat</div>
+              <div class="shield-pill"><span class="shield-dot"></span>BattlEye</div>
+              <div class="shield-pill"><span class="shield-dot"></span>Riot Vanguard</div>
+              <div class="shield-pill"><span class="shield-dot"></span>FACEIT / 5E / 完美</div>
+              <div class="shield-pill"><span class="shield-dot"></span>零入侵只读检测</div>
+            </div>
+          </article>
+
+          <!-- Card 4 -->
+          <article class="bento-card col-7 reveal">
+            <div>
+              <div class="card-icon icon-violet" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6"/></svg>
+              </div>
+              <h3>真正懂常见输入法</h3>
+              <p>精准区分「中文输入法里的英文」与「纯英文键盘」，小众输入法支持一键捕获规则。</p>
+            </div>
+
+            <div class="semantic-pairs">
+              <div class="pair-box">
+                <div class="pair-text">
+                  <strong>中文里的英文 / 大写</strong>
+                  <span>按 Shift 即回中文</span>
+                </div>
+                <div class="pair-badges">
+                  <span class="state-pill-mini compact" style="background:#3a3a3c;">a</span>
+                  <span class="state-pill-mini compact" style="background:#ff9500;">A</span>
+                </div>
+              </div>
+              <div class="pair-box">
+                <div class="pair-text">
+                  <strong>纯英文键盘 / 大写锁定</strong>
+                  <span>原生美式布局状态</span>
+                </div>
+                <div class="pair-badges">
+                  <span class="state-pill-mini compact" style="background:#3a3a3c;">EN</span>
+                  <span class="state-pill-mini compact" style="background:#ff9500;">
+                    <svg class="caps-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5L21 12h-5.2v6h-7.6v-6H3L12 2.5z"/><rect x="8.2" y="19.6" width="7.6" height="2.6" rx="0.6"/></svg>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div class="ime-pills" aria-label="内置支持的输入法">
+              <span class="chip">微软拼音 / 五笔</span>
+              <span class="chip">微软注音 / 仓颉 / 速成</span>
+              <span class="chip">小狼毫 Rime</span>
+              <span class="chip">微信</span>
+              <span class="chip">搜狗</span>
+              <span class="chip">百度</span>
+              <span class="chip">QQ</span>
+              <span class="chip">手心</span>
+              <span class="chip">讯飞</span>
+              <span class="chip">日文 / 韩文 IME</span>
+              <span class="chip chip-with-icon">
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="2" x2="6" y2="10"/><line x1="2" y1="6" x2="10" y2="6"/></svg>
+                <span>一键规则捕获</span>
+              </span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- APPEARANCE STUDIO -->
+    <section id="studio">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">外观定制</span>
+          <h2>三套原生预设，所见即所得</h2>
+          <p>自适应系统深浅色，材质、大小、圆角与配色均可实时微调。</p>
+        </div>
+
+        <div class="studio-card reveal">
+          <div class="studio-header">
+            <div class="tablist" role="tablist" aria-label="外观预设切换">
+              <button type="button" role="tab" id="tab-macos" aria-selected="true" data-preset="macos">macOS 胶囊</button>
+              <button type="button" role="tab" id="tab-fluent" aria-selected="false" data-preset="fluent">Fluent</button>
+              <button type="button" role="tab" id="tab-win8" aria-selected="false" data-preset="win8">Win8 经典</button>
+            </div>
+
+            <div class="studio-toggles">
+              <div class="segmented" role="group" aria-label="切换卡片材质">
+                <button type="button" data-material-mode="system" aria-pressed="false">系统材质</button>
+                <button type="button" data-material-mode="solid" aria-pressed="true">纯色卡片</button>
+              </div>
+              <div class="segmented" role="group" aria-label="预览画布明暗">
+                <button type="button" data-canvas-tone="light" aria-pressed="true">浅色桌面</button>
+                <button type="button" data-canvas-tone="dark" aria-pressed="false">深色桌面</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-stage surface-light" id="studioStage" role="tabpanel" aria-labelledby="tab-macos" tabindex="0">
+            <div class="studio-gallery" id="studioGallery"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOWNLOAD -->
+    <section id="download">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">开源免费</span>
+          <h2>立即下载 ImeCue</h2>
+          <p>支持 Windows 10 / 11，开箱即用，无需安装任何运行库。</p>
+        </div>
+
+        <div class="download-grid reveal">
+          <article class="dl-card recommended">
+            <div>
+              <span class="dl-badge primary">推荐</span>
+              <h3>安装版</h3>
+              <div class="dl-filename" data-meta="setup">ImeCue-Setup-windows-x64.exe</div>
+              <ul class="dl-list">
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>默认免管理员弹窗，一键完成安装</span>
+                </li>
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>升级与卸载自动停止后台进程</span>
+                </li>
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>配置存于 <code>%APPDATA%\ImeCue\config.toml</code></span>
+                </li>
+              </ul>
+            </div>
+            <a
+              id="downloadSetupLink"
+              href="https://github.com/Redlnn/ImeCue/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-primary btn-lg btn-block"
+            >下载安装版</a>
+          </article>
+
+          <article class="dl-card">
+            <div>
+              <span class="dl-badge neutral">绿色免安装</span>
+              <h3>便携版</h3>
+              <div class="dl-filename" data-meta="portable">ImeCue-portable-windows-x64.zip</div>
+              <ul class="dl-list">
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>解压即运行，删除文件夹即彻底清理</span>
+                </li>
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>配置存于同目录 <code>config.toml</code>，便于同步备份</span>
+                </li>
+                <li>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                  <span>自动识别便携标记，无需手动设置</span>
+                </li>
+              </ul>
+            </div>
+            <a
+              id="downloadPortableLink"
+              href="https://github.com/Redlnn/ImeCue/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-secondary btn-lg btn-block"
+            >下载便携版</a>
+          </article>
+        </div>
+
+        <div class="steps-strip reveal">
+          <div class="step-item">
+            <span class="step-num">01</span>
+            <h4>运行即生效，无需折腾</h4>
+            <p>打开后马上就能在输入框旁看到提示；首次启动会顺手弹出设置页，挑好喜欢的样式和跟随方式，关窗即可放心使用。</p>
+          </div>
+          <div class="step-item">
+            <span class="step-num">02</span>
+            <h4>平时藏在右下角托盘</h4>
+            <p>日常运行不占任务栏，只留一个小巧的托盘图标：左键随时调大小、配色或鼠标追踪，右键一键暂停或切换风格。</p>
+          </div>
+          <div class="step-item">
+            <span class="step-num">03</span>
+            <h4>冷门输入法或游戏也能管</h4>
+            <p>遇到识别不准的小众输入法，在设置页按几下就能自动录下规则；不想让某款软件或游戏弹窗，直接加进忽略名单即可。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div class="brand footer-brand">
+        <svg width="20" height="20" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="28" height="28" rx="7" fill="#0078D4"/>
+          <path d="M9.5 8.5H14.5M12 8.5V23.5M9.5 23.5H14.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>
+          <rect x="17.5" y="10" width="7.5" height="7.5" rx="2" fill="#FFFFFF"/>
+        </svg>
+        <span>ImeCue · AGPL-3.0 开源</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Redlnn/ImeCue" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Redlnn/ImeCue/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/Redlnn/ImeCue/issues" target="_blank" rel="noopener noreferrer">反馈与建议</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

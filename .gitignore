@@ -28,3 +28,6 @@ gpui-poc/
 
 # Packaged release artifacts
 dist/
+
+# Generated at deploy time by Cloudflare Pages build script
+web/release.json
