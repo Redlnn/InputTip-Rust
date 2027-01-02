@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Redlnn"]
 license = "AGPL-3.0-only"
-description = "Win8-style transient on-caret CJK IME mode indicator for Windows 10/11"
+description = "Lightweight on-caret IME and CapsLock status indicator for Windows 10/11"
 readme = "README.md"
 repository = "https://github.com/Redlnn/InputTip-Rust"
 keywords = ["windows", "ime", "input-method", "indicator", "tsf"]
@@ -67,7 +67,7 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
