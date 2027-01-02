@@ -14,6 +14,7 @@ pub const WM_APP_WIN_FOCUS_EVENT: u32 = 0x8000 + 0x42;
 pub const WM_APP_TRAY_ICON: u32 = 0x8000 + 0x45;
 pub const WM_APP_ANTICHEAT_RESULT: u32 = 0x8000 + 0x46;
 pub const WM_APP_OVERLAY_WATCH: u32 = 0x8000 + 0x47;
+pub const WM_APP_MOUSE_VSYNC: u32 = 0x8000 + 0x48;
 
 pub const APP_USER_MODEL_ID: &str = "Redlnn.InputTip";
 pub const APP_USER_MODEL_ID_W: PCWSTR = w!("Redlnn.InputTip");

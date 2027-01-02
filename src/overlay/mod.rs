@@ -31,10 +31,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, KillTimer, MA_NOACTIVATE,
-    RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    EndDeferWindowPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -195,6 +197,36 @@ enum AnimPhase {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedMonitorMetrics {
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dpi: u32,
+}
+
+impl CachedMonitorMetrics {
+    #[inline]
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.rc_monitor.left
+            && x < self.rc_monitor.right
+            && y >= self.rc_monitor.top
+            && y < self.rc_monitor.bottom
+    }
+
+    #[inline]
+    fn clamp_bounds(&self, cx: i32, cy: i32, full_monitor: bool) -> RECT {
+        let center_outside_work = cx < self.rc_work.left
+            || cx >= self.rc_work.right
+            || cy < self.rc_work.top
+            || cy >= self.rc_work.bottom;
+        if full_monitor || center_outside_work {
+            self.rc_monitor
+        } else {
+            self.rc_work
+        }
+    }
+}
+
 pub struct BadgeOverlay {
     hwnd: HWND,
     // Lazily created ONLY for sharp (non-rounded) system-material badges (Win8 preset),
@@ -216,6 +248,7 @@ pub struct BadgeOverlay {
     card_h: i32,
     cached_key: Option<RenderKey>,
     cached_dark_mode: Option<bool>,
+    cached_monitor: Option<CachedMonitorMetrics>,
     applied_backdrop: Option<(BackdropMaterial, bool, bool)>,
     system_material_active: bool,
     dwm_native_border: bool,
@@ -224,6 +257,8 @@ pub struct BadgeOverlay {
 
     target_x: i32,
     target_y: i32,
+    current_y_offset: i32,
+    no_float: bool,
     float_px: i32,
     max_opacity: f32,
     current_alpha: f32,
@@ -351,6 +386,7 @@ impl BadgeOverlay {
             card_h: 32,
             cached_key: None,
             cached_dark_mode: None,
+            cached_monitor: None,
             applied_backdrop: None,
             system_material_active: false,
             dwm_native_border: false,
@@ -358,6 +394,8 @@ impl BadgeOverlay {
             last_dpi: 96,
             target_x: 0,
             target_y: 0,
+            current_y_offset: 0,
+            no_float: false,
             float_px: 0,
             max_opacity: 0.96,
             current_alpha: 0.0,
@@ -368,10 +406,12 @@ impl BadgeOverlay {
         })
     }
 
-    /// Invalidates cached Windows light/dark theme detection so the next popup re-reads the
-    /// registry (called on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`, and power resume).
+    /// Invalidates cached Windows light/dark theme and monitor geometry/DPI detection so the
+    /// next popup re-reads live OS metrics (called on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`,
+    /// and power resume).
     pub fn invalidate_theme_cache(&mut self) {
         self.cached_dark_mode = None;
+        self.cached_monitor = None;
     }
 
     fn system_dark_mode(&mut self) -> bool {
@@ -683,9 +723,7 @@ impl BadgeOverlay {
         Ok(())
     }
 
-    fn query_monitor_dpi_and_bounds(caret: ScreenRect, full_monitor: bool) -> (u32, RECT) {
-        let cx = ((i64::from(caret.left) + i64::from(caret.right)) / 2) as i32;
-        let cy = ((i64::from(caret.top) + i64::from(caret.bottom)) / 2) as i32;
+    fn query_monitor_metrics(cx: i32, cy: i32) -> Option<CachedMonitorMetrics> {
         let probe_pt = POINT { x: cx, y: cy };
         unsafe {
             let hmon = MonitorFromPoint(probe_pt, MONITOR_DEFAULTTONEAREST);
@@ -697,28 +735,43 @@ impl BadgeOverlay {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let bounds = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                // Only expand from `rcWork` to `rcMonitor` when the anchor center itself sits
-                // inside the taskbar/dock area (not merely when a padded mouse box touches the edge).
-                let center_outside_work = cx < mi.rcWork.left
-                    || cx >= mi.rcWork.right
-                    || cy < mi.rcWork.top
-                    || cy >= mi.rcWork.bottom;
-                if full_monitor || center_outside_work {
-                    mi.rcMonitor
-                } else {
-                    mi.rcWork
-                }
-            } else {
-                RECT {
-                    left: -32000,
-                    top: -32000,
-                    right: 32000,
-                    bottom: 32000,
-                }
-            };
-            (dpi_x.max(96), bounds)
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return None;
+            }
+
+            Some(CachedMonitorMetrics {
+                rc_monitor: mi.rcMonitor,
+                rc_work: mi.rcWork,
+                dpi: dpi_x.max(96),
+            })
         }
+    }
+
+    fn resolve_monitor_dpi_and_bounds(
+        &mut self,
+        caret: ScreenRect,
+        full_monitor: bool,
+    ) -> (u32, RECT) {
+        let cx = ((i64::from(caret.left) + i64::from(caret.right)) / 2) as i32;
+        let cy = ((i64::from(caret.top) + i64::from(caret.bottom)) / 2) as i32;
+        if let Some(m) = self.cached_monitor
+            && m.contains(cx, cy)
+        {
+            return (m.dpi, m.clamp_bounds(cx, cy, full_monitor));
+        }
+        if let Some(m) = Self::query_monitor_metrics(cx, cy) {
+            self.cached_monitor = Some(m);
+            return (m.dpi, m.clamp_bounds(cx, cy, full_monitor));
+        }
+        (
+            96,
+            RECT {
+                left: -32000,
+                top: -32000,
+                right: 32000,
+                bottom: 32000,
+            },
+        )
     }
 
     fn compute_target_origin(
@@ -823,8 +876,9 @@ impl BadgeOverlay {
         caret: ScreenRect,
         cfg: &AppConfig,
         full_monitor_clamp: bool,
+        no_float: bool,
     ) {
-        let (dpi, work_rect) = Self::query_monitor_dpi_and_bounds(caret, full_monitor_clamp);
+        let (dpi, work_rect) = self.resolve_monitor_dpi_and_bounds(caret, full_monitor_clamp);
         if self.ensure_rendered_for(status, dpi, cfg).is_err() {
             return;
         }
@@ -832,10 +886,17 @@ impl BadgeOverlay {
         let (tx, ty) = self.compute_target_origin(caret, dpi, work_rect, cfg);
         self.target_x = tx;
         self.target_y = ty;
+        self.no_float = no_float;
         let dpi_scale = dpi as f32 / 96.0;
-        self.float_px = match cfg.theme {
-            BadgeTheme::FluentCapsule | BadgeTheme::MacOsPill => (4.0 * dpi_scale).round() as i32,
-            BadgeTheme::Win8Classic => 0,
+        self.float_px = if no_float {
+            0
+        } else {
+            match cfg.theme {
+                BadgeTheme::FluentCapsule | BadgeTheme::MacOsPill => {
+                    (4.0 * dpi_scale).round() as i32
+                }
+                BadgeTheme::Win8Classic => 0,
+            }
         };
         self.max_opacity = if self.system_material_active {
             1.0
@@ -864,7 +925,14 @@ impl BadgeOverlay {
                     duration_ms: 80.0,
                 };
                 self.commit_layered_frame(start_alpha, self.float_px, true);
-                let _ = SetTimer(Some(timer_owner), TIMER_ID_ANIM, 8, None);
+                // When driven by DWM VSync (mouse follow), VSync ticks FadeIn smoothly; keep
+                // TIMER_ID_ANIM as a low-cost backup in case VSync is unavailable.
+                let _ = SetTimer(
+                    Some(timer_owner),
+                    TIMER_ID_ANIM,
+                    if no_float { 16 } else { 8 },
+                    None,
+                );
             }
         }
     }
@@ -873,36 +941,111 @@ impl BadgeOverlay {
         matches!(self.phase, AnimPhase::FadeIn { .. } | AnimPhase::Hold)
     }
 
+    pub fn is_animating(&self) -> bool {
+        matches!(self.phase, AnimPhase::FadeIn { .. } | AnimPhase::FadeOut { .. })
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.phase == AnimPhase::Hidden
+    }
+
+    /// VSync-paced mouse follow update: updates position and (if fading in/out) advances
+    /// opacity in one atomic frame, or issues a pure-coordinate `SetWindowPos` during `Hold`.
+    pub fn sync_mouse_vsync_frame(
+        &mut self,
+        timer_owner: HWND,
+        caret: ScreenRect,
+        cfg: &AppConfig,
+        full_monitor_clamp: bool,
+    ) {
+        if self.is_hidden() {
+            return;
+        }
+        let (dpi, work_rect) = self.resolve_monitor_dpi_and_bounds(caret, full_monitor_clamp);
+        let mut rerendered = false;
+        if dpi != self.last_dpi
+            && let Some(status) = self.last_status
+            && self.ensure_rendered_for(status, dpi, cfg).is_ok()
+        {
+            rerendered = true;
+        }
+        let (new_tx, new_ty) = self.compute_target_origin(caret, dpi, work_rect, cfg);
+        let pos_changed = new_tx != self.target_x || new_ty != self.target_y;
+        self.target_x = new_tx;
+        self.target_y = new_ty;
+
+        if self.is_animating() {
+            self.on_anim_tick(timer_owner);
+        } else if rerendered {
+            self.commit_layered_frame(self.current_alpha, self.current_y_offset, false);
+        } else if pos_changed {
+            self.move_window_only(self.current_y_offset);
+        }
     }
 
     pub fn relocate_to(&mut self, caret: ScreenRect, cfg: &AppConfig, full_monitor_clamp: bool) {
         if self.is_hidden() {
             return;
         }
-        let (dpi, work_rect) = Self::query_monitor_dpi_and_bounds(caret, full_monitor_clamp);
+        let (dpi, work_rect) = self.resolve_monitor_dpi_and_bounds(caret, full_monitor_clamp);
         let mut rerendered = false;
         if dpi != self.last_dpi
             && let Some(status) = self.last_status
             && self.ensure_rendered_for(status, dpi, cfg).is_ok()
         {
             let dpi_scale = dpi as f32 / 96.0;
-            self.float_px = match cfg.theme {
-                BadgeTheme::FluentCapsule | BadgeTheme::MacOsPill => {
-                    (4.0 * dpi_scale).round() as i32
+            self.float_px = if self.no_float {
+                0
+            } else {
+                match cfg.theme {
+                    BadgeTheme::FluentCapsule | BadgeTheme::MacOsPill => {
+                        (4.0 * dpi_scale).round() as i32
+                    }
+                    BadgeTheme::Win8Classic => 0,
                 }
-                BadgeTheme::Win8Classic => 0,
             };
             rerendered = true;
         }
         let (new_tx, new_ty) = self.compute_target_origin(caret, dpi, work_rect, cfg);
-        if rerendered || new_tx != self.target_x || new_ty != self.target_y {
+        if rerendered {
             self.target_x = new_tx;
             self.target_y = new_ty;
-            if self.phase == AnimPhase::Hold {
-                self.commit_layered_frame(self.current_alpha, 0, false);
+            self.commit_layered_frame(self.current_alpha, self.current_y_offset, false);
+        } else if new_tx != self.target_x || new_ty != self.target_y {
+            self.target_x = new_tx;
+            self.target_y = new_ty;
+            self.move_window_only(self.current_y_offset);
+        }
+    }
+
+    /// Lightweight pure-coordinate translation that lets DWM shift the already-uploaded
+    /// layered surface directly without re-uploading the 32-bit DIB bitmap.
+    fn move_window_only(&self, y_offset: i32) {
+        if !self.is_shown {
+            return;
+        }
+        let x = self.target_x;
+        let y = self.target_y + y_offset;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+        unsafe {
+            if self.ext_shadow_active
+                && self.shadow_shown
+                && let Some(sh_hwnd) = self.shadow_hwnd
+            {
+                let sh_x = x - self.ext_shadow_pad;
+                let sh_y = y - self.ext_shadow_pad;
+                if let Ok(hdwp) = BeginDeferWindowPos(2) {
+                    let hdwp = DeferWindowPos(hdwp, self.hwnd, None, x, y, 0, 0, flags)
+                        .unwrap_or(hdwp);
+                    let hdwp = DeferWindowPos(hdwp, sh_hwnd, None, sh_x, sh_y, 0, 0, flags)
+                        .unwrap_or(hdwp);
+                    if EndDeferWindowPos(hdwp).is_ok() {
+                        return;
+                    }
+                }
+                let _ = SetWindowPos(sh_hwnd, None, sh_x, sh_y, 0, 0, flags);
             }
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
         }
     }
 
@@ -1032,6 +1175,7 @@ impl BadgeOverlay {
         if !self.main_surface.is_ready() {
             return;
         }
+        self.current_y_offset = y_offset;
         let byte_alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         let dst_pt = POINT {
             x: self.target_x,

@@ -16,10 +16,10 @@ use hooks::{
 use input_tip::config::{
     ARG_AUTOSTART, ARG_EXIT, ARG_SILENT, AppConfig, BadgeTheme, DAEMON_MUTEX_NAME,
     DAEMON_WINDOW_CLASS, SETTINGS_MUTEX_NAME, SingleInstanceLock, WM_APP_ANTICHEAT_RESULT,
-    acquire_single_instance_mutex, close_settings_window, format_daemon_window_title,
-    init_process_app_user_model_id, is_single_instance_running, msg_exit_daemon, msg_open_settings,
-    msg_preview_badge, msg_reload_config, notify_daemon_exit, notify_daemon_open_settings,
-    sync_autostart,
+    WM_APP_MOUSE_VSYNC, acquire_single_instance_mutex, close_settings_window,
+    format_daemon_window_title, init_process_app_user_model_id, is_single_instance_running,
+    msg_exit_daemon, msg_open_settings, msg_preview_badge, msg_reload_config, notify_daemon_exit,
+    notify_daemon_open_settings, sync_autostart,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
 use input_tip::ime::query_keyboard_layout_hkl;
@@ -32,11 +32,12 @@ use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::{
@@ -45,10 +46,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -88,6 +89,163 @@ struct DeferredWndEffects {
     tray_menu: Option<(AppConfig, Option<String>)>,
 }
 
+struct PacerCtrl {
+    active: bool,
+    stop: bool,
+}
+
+/// DWM VSync-locked mouse follow pacer. Sleeps on a `Condvar` at 0% CPU whenever the badge is
+/// hidden or caret-anchored; while mouse-following, wakes once per hardware DWM VSync (60–240Hz),
+/// samples the freshest cursor position, and coalesces at most one `WM_APP_MOUSE_VSYNC` per frame.
+struct MouseFollowPacer {
+    ctrl: Arc<(Mutex<PacerCtrl>, Condvar)>,
+    daemon_hwnd: Arc<AtomicIsize>,
+    animating: Arc<AtomicBool>,
+    pending_msg: Arc<AtomicBool>,
+    latest_cursor: Arc<AtomicU64>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[inline]
+fn pack_cursor_xy(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+#[inline]
+fn unpack_cursor_xy(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
+impl MouseFollowPacer {
+    fn spawn(daemon_hwnd: HWND) -> Self {
+        let ctrl = Arc::new((
+            Mutex::new(PacerCtrl {
+                active: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let daemon_hwnd = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
+        let animating = Arc::new(AtomicBool::new(false));
+        let pending_msg = Arc::new(AtomicBool::new(false));
+        let latest_cursor = Arc::new(AtomicU64::new(0));
+
+        let ctrl_bg = Arc::clone(&ctrl);
+        let hwnd_bg = Arc::clone(&daemon_hwnd);
+        let anim_bg = Arc::clone(&animating);
+        let pending_bg = Arc::clone(&pending_msg);
+        let cursor_bg = Arc::clone(&latest_cursor);
+
+        let join_handle = thread::Builder::new()
+            .name("input-tip-vsync".into())
+            .spawn(move || {
+                let mut last_posted: Option<(i32, i32)> = None;
+                loop {
+                    {
+                        let mut guard = ctrl_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !guard.active && !guard.stop {
+                            last_posted = None;
+                            guard = ctrl_bg.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    let dwm_ok = unsafe { DwmFlush() }.is_ok();
+                    // Guard against RDP / headless / DWM-disabled environments where DwmFlush
+                    // returns immediately, preventing any spin-loop.
+                    if !dwm_ok || t0.elapsed() < Duration::from_millis(2) {
+                        thread::sleep(Duration::from_millis(8));
+                    }
+
+                    {
+                        let guard = ctrl_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.stop {
+                            break;
+                        }
+                        if !guard.active {
+                            continue;
+                        }
+                    }
+
+                    let cur = query_raw_cursor_pos();
+                    let moved = cur.is_some() && cur != last_posted;
+                    let is_anim = anim_bg.load(Ordering::Acquire);
+                    if !moved && !is_anim {
+                        continue;
+                    }
+                    if let Some((mx, my)) = cur {
+                        last_posted = Some((mx, my));
+                        cursor_bg.store(pack_cursor_xy(mx, my), Ordering::Release);
+                    }
+                    let raw = hwnd_bg.load(Ordering::Acquire);
+                    if raw != 0 && !pending_bg.swap(true, Ordering::AcqRel) {
+                        let dst = HWND(raw as *mut c_void);
+                        let _ = unsafe {
+                            PostMessageW(Some(dst), WM_APP_MOUSE_VSYNC, WPARAM(0), LPARAM(0))
+                        };
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            ctrl,
+            daemon_hwnd,
+            animating,
+            pending_msg,
+            latest_cursor,
+            join_handle,
+        }
+    }
+
+    fn set_active(&self, active: bool, animating: bool, initial_cursor: Option<(i32, i32)>) {
+        self.animating.store(animating, Ordering::Release);
+        if let Some((mx, my)) = initial_cursor {
+            self.latest_cursor
+                .store(pack_cursor_xy(mx, my), Ordering::Release);
+        }
+        if !active {
+            self.pending_msg.store(false, Ordering::Release);
+        }
+        let mut guard = self.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.active != active;
+        guard.active = active;
+        if changed && active {
+            self.ctrl.1.notify_one();
+        }
+    }
+
+    fn set_animating(&self, animating: bool) {
+        self.animating.store(animating, Ordering::Release);
+    }
+
+    fn consume_cursor(&self) -> (i32, i32) {
+        self.pending_msg.store(false, Ordering::Release);
+        unpack_cursor_xy(self.latest_cursor.load(Ordering::Acquire))
+    }
+
+    fn detach_hwnd(&self) {
+        self.daemon_hwnd.store(0, Ordering::SeqCst);
+        self.set_active(false, false, None);
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.daemon_hwnd.store(0, Ordering::SeqCst);
+        {
+            let mut guard = self.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active = false;
+            guard.stop = true;
+            self.ctrl.1.notify_one();
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 struct DaemonContext {
     hwnd: HWND,
     cfg: AppConfig,
@@ -114,11 +272,11 @@ struct DaemonContext {
     state_machine: Win8StateMachine,
     overlay: BadgeOverlay,
     worker: CaretWorkerHandle,
+    mouse_pacer: MouseFollowPacer,
     tray: tray::TrayIcon,
     last_mouse_click: Option<(i32, i32, Instant)>,
     mouse_follow_active: bool,
     mouse_follow_full_monitor: bool,
-    last_follow_cursor: Option<(i32, i32)>,
     caret_follow_started_at: Option<Instant>,
     caret_follow_last_input_tick: Option<u32>,
     msg_reload: u32,
@@ -134,9 +292,48 @@ impl DaemonContext {
 
     fn stop_mouse_follow(&mut self) {
         self.mouse_follow_active = false;
-        self.last_follow_cursor = None;
+        self.mouse_pacer.set_active(false, false, None);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW);
+        }
+    }
+
+    fn handle_mouse_vsync(&mut self) {
+        let (mx, my) = self.mouse_pacer.consume_cursor();
+        if !self.is_monitoring_active()
+            || !self.mouse_follow_active
+            || self.overlay.is_hidden()
+        {
+            self.stop_mouse_follow();
+            return;
+        }
+        self.overlay.sync_mouse_vsync_frame(
+            self.hwnd,
+            mouse_anchor_rect(mx, my),
+            &self.cfg,
+            self.mouse_follow_full_monitor,
+        );
+        if self.overlay.is_hidden() {
+            self.stop_mouse_follow();
+            self.stop_active_overlay_watch();
+        } else {
+            self.mouse_pacer.set_animating(self.overlay.is_animating());
+        }
+    }
+
+    fn check_mouse_follow_liveness(&mut self) {
+        if !self.is_monitoring_active()
+            || !self.mouse_follow_active
+            || self.overlay.is_hidden()
+        {
+            self.stop_mouse_follow();
+        } else if self.is_active_badge_window_gone() {
+            self.dismiss_overlay_immediate();
+            self.state_machine.on_active_window_vanished();
+            self.sync_kvm_timer();
+        } else if guard::is_cursor_suppressed_by_touch() {
+            self.stop_mouse_follow();
+            self.overlay.fade_out_fast(self.hwnd);
         }
     }
 
@@ -291,6 +488,7 @@ impl DaemonContext {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_TRAY_RETRY);
         }
         self.overlay.hide_immediate(self.hwnd);
+        self.mouse_pacer.detach_hwnd();
         self.worker.detach_hwnd();
         let _ = self.worker.req_tx.send(ProbeRequest::Shutdown);
         close_settings_window();
@@ -523,13 +721,19 @@ impl DaemonContext {
             TIMER_ID_ANIM => {
                 self.overlay.on_anim_tick(self.hwnd);
                 if self.overlay.is_hidden() {
+                    self.stop_mouse_follow();
                     self.stop_active_overlay_watch();
+                } else if self.mouse_follow_active {
+                    self.mouse_pacer.set_animating(self.overlay.is_animating());
                 }
             }
             TIMER_ID_HOLD => {
                 self.overlay.on_hold_timeout(self.hwnd);
                 if self.overlay.is_hidden() {
+                    self.stop_mouse_follow();
                     self.stop_active_overlay_watch();
+                } else if self.mouse_follow_active {
+                    self.mouse_pacer.set_animating(self.overlay.is_animating());
                 }
             }
             TIMER_ID_TRAY_RETRY => {
@@ -617,28 +821,7 @@ impl DaemonContext {
                 }
             }
             TIMER_ID_MOUSE_FOLLOW => {
-                if !self.is_monitoring_active()
-                    || !self.mouse_follow_active
-                    || self.overlay.is_hidden()
-                {
-                    self.stop_mouse_follow();
-                } else if self.is_active_badge_window_gone() {
-                    self.dismiss_overlay_immediate();
-                    self.state_machine.on_active_window_vanished();
-                    self.sync_kvm_timer();
-                } else if guard::is_cursor_suppressed_by_touch() {
-                    self.stop_mouse_follow();
-                    self.overlay.fade_out_fast(self.hwnd);
-                } else if let Some((mx, my)) = query_raw_cursor_pos()
-                    && self.last_follow_cursor != Some((mx, my))
-                {
-                    self.last_follow_cursor = Some((mx, my));
-                    self.overlay.relocate_to(
-                        mouse_anchor_rect(mx, my),
-                        &self.cfg,
-                        self.mouse_follow_full_monitor,
-                    );
-                }
+                self.check_mouse_follow_liveness();
             }
             TIMER_ID_FOCUS_DEBOUNCE => {
                 unsafe {
@@ -726,8 +909,15 @@ impl DaemonContext {
                             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MODE_PROBE_LATE);
                         }
                     }
-                    self.overlay
-                        .show_at(self.hwnd, status, rect, &self.cfg, full_monitor_clamp);
+                    let is_mouse_anchor = anchor_mode == BadgeAnchorMode::Mouse;
+                    self.overlay.show_at(
+                        self.hwnd,
+                        status,
+                        rect,
+                        &self.cfg,
+                        full_monitor_clamp,
+                        is_mouse_anchor,
+                    );
                     if !self.overlay.is_hidden() && trigger != TriggerKind::Preview {
                         self.active_badge_fg_hwnd = snap_fg_hwnd;
                         ActiveWindowWatchGuard::watch_or_update(
@@ -750,10 +940,16 @@ impl DaemonContext {
                         BadgeAnchorMode::Mouse => {
                             self.mouse_follow_active = true;
                             self.mouse_follow_full_monitor = full_monitor_clamp;
-                            self.last_follow_cursor = cursor_pos;
+                            self.mouse_pacer.set_active(
+                                true,
+                                self.overlay.is_animating(),
+                                cursor_pos,
+                            );
                             unsafe {
                                 let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 16, None);
+                                // Low-frequency liveness/touch-suppression check; movement and
+                                // fade animation run locked to DWM VSync via `mouse_pacer`.
+                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 120, None);
                             }
                         }
                     }
@@ -1018,6 +1214,7 @@ fn run_daemon(args: &[String]) {
         caps_dirty.clone(),
         start_suspended,
     );
+    let mouse_pacer = MouseFollowPacer::spawn(hwnd);
     let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
     if !tray.is_added() {
         unsafe {
@@ -1061,11 +1258,11 @@ fn run_daemon(args: &[String]) {
         state_machine: Win8StateMachine::new(),
         overlay,
         worker,
+        mouse_pacer,
         tray,
         last_mouse_click: None,
         mouse_follow_active: false,
         mouse_follow_full_monitor: false,
-        last_follow_cursor: None,
         caret_follow_started_at: None,
         caret_follow_last_input_tick: None,
         msg_reload: msg_reload_config(),
@@ -1113,6 +1310,7 @@ fn run_daemon(args: &[String]) {
                 raw_input_registered,
                 overlay,
                 worker,
+                mouse_pacer,
                 tray,
                 ..
             } = ctx;
@@ -1123,6 +1321,7 @@ fn run_daemon(args: &[String]) {
             }
             drop(overlay);
             drop(tray);
+            mouse_pacer.shutdown_and_join();
             worker.shutdown_and_join();
             unsafe {
                 let _ = DestroyWindow(daemon_hwnd);
@@ -1225,6 +1424,10 @@ unsafe extern "system" fn daemon_wnd_proc(
             }
             WM_APP_ANTICHEAT_RESULT => {
                 ctx.handle_anticheat_results(&mut effects);
+                Some(LRESULT(0))
+            }
+            WM_APP_MOUSE_VSYNC => {
+                ctx.handle_mouse_vsync();
                 Some(LRESULT(0))
             }
             WM_INPUT => {
