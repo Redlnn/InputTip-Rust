@@ -19,16 +19,16 @@ try {
         throw "无法从 Cargo.toml 解析版本号"
     }
     $pkgVer = $verMatch.Groups[1].Value
-    Write-Host "=== InputTip v$pkgVer 本地构建与打包 ===" -ForegroundColor Cyan
+    Write-Host "=== ImeCue v$pkgVer 本地构建与打包 ===" -ForegroundColor Cyan
 
     if (-not $SkipBuild) {
-        $prevUiAccess = $env:INPUTTIP_UIACCESS
+        $prevUiAccess = $env:IMECUE_UIACCESS
         try {
             if ($UiAccess) {
-                $env:INPUTTIP_UIACCESS = "1"
-                Write-Host "[1/3] 编译 Release 二进制 (INPUTTIP_UIACCESS=1)..." -ForegroundColor Yellow
+                $env:IMECUE_UIACCESS = "1"
+                Write-Host "[1/3] 编译 Release 二进制 (IMECUE_UIACCESS=1)..." -ForegroundColor Yellow
             } else {
-                Remove-Item Env:INPUTTIP_UIACCESS -ErrorAction SilentlyContinue
+                Remove-Item Env:IMECUE_UIACCESS -ErrorAction SilentlyContinue
                 Write-Host "[1/3] 编译 Release 二进制..." -ForegroundColor Yellow
             }
             & cargo build --locked --release
@@ -37,17 +37,17 @@ try {
             }
         } finally {
             if ($null -ne $prevUiAccess) {
-                $env:INPUTTIP_UIACCESS = $prevUiAccess
+                $env:IMECUE_UIACCESS = $prevUiAccess
             } else {
-                Remove-Item Env:INPUTTIP_UIACCESS -ErrorAction SilentlyContinue
+                Remove-Item Env:IMECUE_UIACCESS -ErrorAction SilentlyContinue
             }
         }
     } else {
         Write-Host "[1/3] 跳过 cargo build（复用已有 target\release 产物）" -ForegroundColor DarkGray
     }
 
-    $daemonExe = Join-Path $repoRoot "target\release\input-tip.exe"
-    $settingsExe = Join-Path $repoRoot "target\release\input-tip-settings.exe"
+    $daemonExe = Join-Path $repoRoot "target\release\ime-cue.exe"
+    $settingsExe = Join-Path $repoRoot "target\release\ime-cue-settings.exe"
     foreach ($bin in @($daemonExe, $settingsExe)) {
         if (-not (Test-Path $bin)) {
             throw "缺少 Release 产物：$bin（请去掉 -SkipBuild 后重试）"
@@ -58,8 +58,8 @@ try {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
     if (-not $SkipPortable) {
-        Write-Host "[2/3] 打包便携版 ZIP（含顶层 InputTip/ 目录与 .portable 标记）..." -ForegroundColor Yellow
-        $stageDir = Join-Path $distDir "InputTip"
+        Write-Host "[2/3] 打包便携版 ZIP（含顶层 ImeCue/ 目录与 .portable 标记）..." -ForegroundColor Yellow
+        $stageDir = Join-Path $distDir "ImeCue"
         if (Test-Path $stageDir) {
             Remove-Item -Recurse -Force $stageDir
         }
@@ -68,9 +68,9 @@ try {
         Copy-Item $settingsExe $stageDir
         Copy-Item (Join-Path $repoRoot "README.md") $stageDir
         Copy-Item (Join-Path $repoRoot "LICENSE") $stageDir
-        Set-Content -Path (Join-Path $stageDir ".portable") -Value "InputTip portable mode marker" -Encoding UTF8
+        Set-Content -Path (Join-Path $stageDir ".portable") -Value "ImeCue portable mode marker" -Encoding UTF8
 
-        $zipPath = Join-Path $distDir "InputTip-portable-windows-x64.zip"
+        $zipPath = Join-Path $distDir "ImeCue-portable-windows-x64.zip"
         $prevProgress = $ProgressPreference
         try {
             $ProgressPreference = "SilentlyContinue"
@@ -83,7 +83,7 @@ try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {
             $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
-            foreach ($expected in @("InputTip/input-tip.exe", "InputTip/input-tip-settings.exe", "InputTip/.portable")) {
+            foreach ($expected in @("ImeCue/ime-cue.exe", "ImeCue/ime-cue-settings.exe", "ImeCue/.portable")) {
                 if ($entries -notcontains $expected) {
                     throw "便携包 ZIP 校验失败，缺少：$expected"
                 }
@@ -139,7 +139,7 @@ try {
             $icoArgs = @("/DAppIcon=$icoCopy")
         }
 
-        $issPath = Join-Path $repoRoot "installer\InputTip.iss"
+        $issPath = Join-Path $repoRoot "installer\ImeCue.iss"
         & $iscc "/DAppVersion=$pkgVer" @icoArgs $issPath
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC 编译失败 (exit code $LASTEXITCODE)"
@@ -150,8 +150,8 @@ try {
 
     Write-Host "`n=== 构建完成 ===" -ForegroundColor Green
     foreach ($artifact in @(
-        (Join-Path $distDir "InputTip-Setup-windows-x64.exe"),
-        (Join-Path $distDir "InputTip-portable-windows-x64.zip")
+        (Join-Path $distDir "ImeCue-Setup-windows-x64.exe"),
+        (Join-Path $distDir "ImeCue-portable-windows-x64.zip")
     )) {
         if (Test-Path $artifact) {
             $mb = [math]::Round((Get-Item $artifact).Length / 1MB, 2)

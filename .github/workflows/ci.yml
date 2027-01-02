@@ -4,8 +4,14 @@ on:
   push:
     branches: [master, main]
     tags: ["v*"]
+    paths-ignore:
+      - "web/**"
+      - "scripts/fetch-web-release.mjs"
   pull_request:
     branches: [master, main]
+    paths-ignore:
+      - "web/**"
+      - "scripts/fetch-web-release.mjs"
   workflow_dispatch:
 
 concurrency:
@@ -53,7 +59,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Verify daemon builds without GUI feature dependencies
-        run: cargo check --locked --no-default-features --bin input-tip
+        run: cargo check --locked --no-default-features --bin ime-cue
 
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -62,10 +68,10 @@ jobs:
         run: cargo test --locked --lib
 
       - name: Run daemon unit tests
-        run: cargo test --locked --bin input-tip
+        run: cargo test --locked --bin ime-cue
 
       - name: Run settings UI unit tests
-        run: cargo test --locked --bin input-tip-settings -- --test-threads=1
+        run: cargo test --locked --bin ime-cue-settings -- --test-threads=1
 
       - name: Build release binaries
         run: cargo build --locked --release
@@ -78,7 +84,7 @@ jobs:
           $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $dumpbin) { throw "dumpbin.exe not found" }
 
-          foreach ($exe in @("target/release/input-tip.exe", "target/release/input-tip-settings.exe")) {
+          foreach ($exe in @("target/release/ime-cue.exe", "target/release/ime-cue-settings.exe")) {
             $deps = (& $dumpbin /NOLOGO /DEPENDENTS $exe | Out-String)
             Write-Host "=== Dependents of $exe ==="
             Write-Host $deps
@@ -91,32 +97,32 @@ jobs:
             }
           }
 
-          $daemonDeps = (& $dumpbin /NOLOGO /DEPENDENTS target/release/input-tip.exe | Out-String)
+          $daemonDeps = (& $dumpbin /NOLOGO /DEPENDENTS target/release/ime-cue.exe | Out-String)
           if ($daemonDeps -match '(?i)d2d1\.dll|d3d11\.dll|dxgi\.dll') {
-            throw "input-tip.exe unexpectedly imports GPU DLLs"
+            throw "ime-cue.exe unexpectedly imports GPU DLLs"
           }
 
       - name: Package portable zip
         shell: pwsh
         run: |
-          if (Test-Path dist/InputTip) { Remove-Item -Recurse -Force dist/InputTip }
-          New-Item -ItemType Directory -Force -Path dist/InputTip | Out-Null
-          Copy-Item target/release/input-tip.exe dist/InputTip/
-          Copy-Item target/release/input-tip-settings.exe dist/InputTip/
-          Copy-Item README.md dist/InputTip/
-          Copy-Item LICENSE dist/InputTip/
+          if (Test-Path dist/ImeCue) { Remove-Item -Recurse -Force dist/ImeCue }
+          New-Item -ItemType Directory -Force -Path dist/ImeCue | Out-Null
+          Copy-Item target/release/ime-cue.exe dist/ImeCue/
+          Copy-Item target/release/ime-cue-settings.exe dist/ImeCue/
+          Copy-Item README.md dist/ImeCue/
+          Copy-Item LICENSE dist/ImeCue/
           # Explicit portable marker so config.toml stays beside the binaries regardless of extract path
-          Set-Content -Path dist/InputTip/.portable -Value "InputTip portable mode marker" -Encoding UTF8
-          # Keep top-level InputTip/ directory inside the archive
-          Compress-Archive -Path dist/InputTip -DestinationPath dist/InputTip-portable-windows-x64.zip -Force
+          Set-Content -Path dist/ImeCue/.portable -Value "ImeCue portable mode marker" -Encoding UTF8
+          # Keep top-level ImeCue/ directory inside the archive
+          Compress-Archive -Path dist/ImeCue -DestinationPath dist/ImeCue-portable-windows-x64.zip -Force
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path dist/InputTip-portable-windows-x64.zip).Path)
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path dist/ImeCue-portable-windows-x64.zip).Path)
           try {
             $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
             Write-Host "=== Portable ZIP entries ==="
             $entries | ForEach-Object { Write-Host "  $_" }
-            foreach ($expected in @("InputTip/input-tip.exe", "InputTip/input-tip-settings.exe", "InputTip/.portable")) {
+            foreach ($expected in @("ImeCue/ime-cue.exe", "ImeCue/ime-cue-settings.exe", "ImeCue/.portable")) {
               if ($entries -notcontains $expected) {
                 throw "Portable ZIP missing expected entry: $expected"
               }
@@ -170,21 +176,21 @@ jobs:
             $icoArgs = @("/DAppIcon=$((Resolve-Path dist/app.ico).Path)")
           }
 
-          & $iscc "/DAppVersion=$pkgVer" @icoArgs "installer/InputTip.iss"
+          & $iscc "/DAppVersion=$pkgVer" @icoArgs "installer/ImeCue.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
           }
-          if (-not (Test-Path dist/InputTip-Setup-windows-x64.exe)) {
-            throw "Expected installer output dist/InputTip-Setup-windows-x64.exe was not created"
+          if (-not (Test-Path dist/ImeCue-Setup-windows-x64.exe)) {
+            throw "Expected installer output dist/ImeCue-Setup-windows-x64.exe was not created"
           }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: InputTip-windows-x64
+          name: ImeCue-windows-x64
           path: |
-            dist/InputTip-portable-windows-x64.zip
-            dist/InputTip-Setup-windows-x64.exe
+            dist/ImeCue-portable-windows-x64.zip
+            dist/ImeCue-Setup-windows-x64.exe
 
   release:
     name: Publish GitHub Release
@@ -198,13 +204,24 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: InputTip-windows-x64
+          name: ImeCue-windows-x64
           path: dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/InputTip-portable-windows-x64.zip
-            dist/InputTip-Setup-windows-x64.exe
+            dist/ImeCue-portable-windows-x64.zip
+            dist/ImeCue-Setup-windows-x64.exe
           generate_release_notes: true
+
+      - name: Trigger Cloudflare Pages deploy hook
+        env:
+          CF_DEPLOY_HOOK: ${{ secrets.CF_DEPLOY_HOOK }}
+        run: |
+          if [ -n "$CF_DEPLOY_HOOK" ]; then
+            curl --fail --silent --show-error -X POST "$CF_DEPLOY_HOOK"
+            echo "Triggered Cloudflare Pages deploy hook."
+          else
+            echo "CF_DEPLOY_HOOK secret not configured; skipping Cloudflare Pages deploy."
+          fi
