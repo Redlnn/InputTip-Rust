@@ -4,7 +4,9 @@ mod preview;
 #[cfg(test)]
 pub(crate) use color_palette::COLOR_SWATCHES;
 pub(crate) use color_palette::{ColorSlot, build_color_palette_card};
-pub(crate) use preview::{build_live_badge_preview, build_live_preview_card, preview_state_info};
+pub(crate) use preview::{
+    build_live_badge_preview, build_live_preview_card, preview_state_title,
+};
 
 use crate::widgets::{
     ConfigStore, cls, disabled_option_card, divided_stack, format_px, format_ratio, rgb_col,
@@ -20,17 +22,11 @@ pub(crate) fn build_appearance_page(
     store: ConfigStore,
     preview_idx: Signal<usize>,
     preview_text: Signal<String>,
-    is_dark_sig: Signal<bool>,
 ) -> AnyElement {
     view()
         .flex_col()
         .gap_5()
-        .child(build_live_preview_card(
-            store.cfg,
-            preview_idx,
-            preview_text,
-            is_dark_sig,
-        ))
+        .child(build_live_preview_card(store.cfg, preview_idx, preview_text))
         .child(build_presets_and_material_card(store))
         .child(build_geometry_card(store))
         .child(build_color_palette_card(store))

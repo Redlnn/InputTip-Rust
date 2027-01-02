@@ -16,21 +16,22 @@ pub(crate) struct ConfigStore {
 }
 
 impl ConfigStore {
-    /// Live in-memory update for continuous drags (zero disk/registry I/O).
+    /// Live in-memory update for continuous drags (in-place mutation, zero `AppConfig` clone or disk I/O).
     pub(crate) fn preview(self, mutate: impl FnOnce(&mut AppConfig)) {
-        let mut next = self.cfg.get_untracked();
-        mutate(&mut next);
-        next.sanitize();
-        self.cfg.set(next);
+        self.cfg.update(|c| {
+            mutate(c);
+            c.sanitize();
+        });
     }
 
     fn save_and_notify(self, sync_autostart: bool) {
-        let cfg = self.cfg.get_untracked();
-        let res = if sync_autostart {
-            cfg.save()
-        } else {
-            cfg.save_config_only()
-        };
+        let res = self.cfg.with_untracked(|cfg| {
+            if sync_autostart {
+                cfg.save()
+            } else {
+                cfg.save_config_only()
+            }
+        });
         match res {
             Ok(()) => {
                 self.save_error.set(None);
@@ -144,6 +145,15 @@ pub(crate) fn selectable_option_card(
     selected: Memo<bool>,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    selectable_option_card_inner(title, description, selected, Box::new(on_press))
+}
+
+fn selectable_option_card_inner(
+    title: &'static str,
+    description: Option<&'static str>,
+    selected: Memo<bool>,
+    on_press: Box<dyn Fn()>,
+) -> AnyElement {
     let mut card = view()
         .flex_1()
         .flex_col()
@@ -221,7 +231,14 @@ pub(crate) fn disabled_option_card(
 pub(crate) fn native_switch(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
+    native_switch_inner(Box::new(checked), Box::new(on_change))
+}
+
+fn native_switch_inner(
+    checked: Box<dyn Fn() -> bool>,
+    on_change: Box<dyn Fn(bool)>,
+) -> AnyElement {
     nsh_base::switch()
         .checked(checked)
         .on_change(move |v: &bool| on_change(*v))
@@ -237,8 +254,10 @@ pub(crate) fn native_switch(
              transition-transform translate-x-0 checked:translate-x-4 \
              dark:bg-foreground dark:checked:bg-primary-foreground",
         ))
+        .into_element()
 }
 
+#[cfg(test)]
 pub(crate) fn native_slider(
     min: f64,
     max: f64,
@@ -246,7 +265,25 @@ pub(crate) fn native_slider(
     value: impl Fn() -> f64 + 'static,
     on_change: impl Fn(f64) + 'static,
     on_commit: impl Fn(f64) + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
+    native_slider_inner(
+        min,
+        max,
+        step,
+        Box::new(value),
+        Box::new(on_change),
+        Box::new(on_commit),
+    )
+}
+
+fn native_slider_inner(
+    min: f64,
+    max: f64,
+    step: f64,
+    value: Box<dyn Fn() -> f64>,
+    on_change: Box<dyn Fn(f64)>,
+    on_commit: Box<dyn Fn(f64)>,
+) -> AnyElement {
     nsh_base::slider()
         .min(min)
         .max(max)
@@ -262,6 +299,7 @@ pub(crate) fn native_slider(
             "block size-4 shrink-0 rounded-full border-2 border-primary bg-background \
              shadow-sm hover:ring-4 focus-visible:ring-4 ring-ring/50 focus-visible:outline-hidden",
         ))
+        .into_element()
 }
 
 fn setting_label_col(title: &'static str, description: Option<&'static str>) -> AnyElement {
@@ -282,6 +320,15 @@ pub(crate) fn switch_setting_row(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
+    switch_setting_row_inner(title, description, Box::new(checked), Box::new(on_change))
+}
+
+fn switch_setting_row_inner(
+    title: &'static str,
+    description: Option<&'static str>,
+    checked: Box<dyn Fn() -> bool>,
+    on_change: Box<dyn Fn(bool)>,
+) -> AnyElement {
     view()
         .flex_row()
         .items_center()
@@ -289,7 +336,7 @@ pub(crate) fn switch_setting_row(
         .gap_4()
         .py_0p5()
         .child(setting_label_col(title, description))
-        .child(native_switch(checked, on_change))
+        .child(native_switch_inner(checked, on_change))
         .into_element()
 }
 
@@ -304,6 +351,31 @@ pub(crate) fn slider_setting_row(
     step: f64,
     on_change: impl Fn(f64) + 'static,
     on_commit: impl Fn(f64) + 'static,
+) -> AnyElement {
+    slider_setting_row_inner(
+        title,
+        description,
+        Box::new(value_label),
+        Box::new(value),
+        min,
+        max,
+        step,
+        Box::new(on_change),
+        Box::new(on_commit),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_setting_row_inner(
+    title: &'static str,
+    description: Option<&'static str>,
+    value_label: Box<dyn Fn() -> String>,
+    value: Box<dyn Fn() -> f64>,
+    min: f64,
+    max: f64,
+    step: f64,
+    on_change: Box<dyn Fn(f64)>,
+    on_commit: Box<dyn Fn(f64)>,
 ) -> AnyElement {
     view()
         .flex_col()
@@ -327,7 +399,9 @@ pub(crate) fn slider_setting_row(
                         ),
                 ),
         )
-        .child(native_slider(min, max, step, value, on_change, on_commit))
+        .child(native_slider_inner(
+            min, max, step, value, on_change, on_commit,
+        ))
         .into_element()
 }
 

@@ -108,7 +108,9 @@ impl IDWriteTextRenderer_Impl for CpuGlyphRenderer_Impl {
                 return Ok(());
             };
             let target = &mut *(clientdrawingcontext as *mut CpuTextTarget<'_>);
-            target.alpha_scratch.resize(needed, 0);
+            if target.alpha_scratch.len() < needed {
+                target.alpha_scratch.resize(needed, 0);
+            }
             let alpha_tex = &mut target.alpha_scratch[..needed];
             analysis.CreateAlphaTexture(tex_type, &bounds, alpha_tex)?;
 
@@ -205,55 +207,96 @@ pub(super) struct TextDrawStyle<'a> {
     pub(super) fg: [u8; 3],
 }
 
-pub(super) struct CachedTextFormat {
+struct CachedTextFormat {
     key: (i32, u32),
     format: IDWriteTextFormat,
+}
+
+#[derive(Default)]
+pub(super) struct TextFormatCache {
+    slots: [Option<CachedTextFormat>; 2],
+    next_evict: usize,
+}
+
+impl TextFormatCache {
+    fn get_or_create(
+        &mut self,
+        factory: &IDWriteFactory,
+        weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+        font_size: f32,
+    ) -> Option<&IDWriteTextFormat> {
+        let fmt_key = (weight.0, (font_size * 10.0).round() as u32);
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|c| c.key == fmt_key))
+        {
+            return self.slots[pos].as_ref().map(|c| &c.format);
+        }
+        let fmt = unsafe {
+            let f = factory
+                .CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size,
+                    w!("zh-CN"),
+                )
+                .ok()?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            f
+        };
+        let slot_idx = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                let idx = self.next_evict;
+                self.next_evict ^= 1;
+                idx
+            });
+        Some(
+            &self.slots[slot_idx]
+                .insert(CachedTextFormat {
+                    key: fmt_key,
+                    format: fmt,
+                })
+                .format,
+        )
+    }
 }
 
 pub(super) fn draw_badge_text(
     factory: &IDWriteFactory,
     renderer: &IDWriteTextRenderer,
-    cached_fmt: &mut Option<CachedTextFormat>,
+    format_cache: &mut TextFormatCache,
     alpha_scratch: &mut Vec<u8>,
     surf: &mut SurfaceMut<'_>,
     card: RectF,
     style: &TextDrawStyle<'_>,
-) -> Result<(), String> {
+) -> bool {
     let weight = match style.theme {
         BadgeTheme::Win8Classic | BadgeTheme::MacOsPill => DWRITE_FONT_WEIGHT_BOLD,
         BadgeTheme::FluentCapsule => DWRITE_FONT_WEIGHT_SEMI_BOLD,
     };
-    let fmt_key = (weight.0, (style.font_size * 10.0).round() as u32);
-    let text_format = match cached_fmt {
-        Some(c) if c.key == fmt_key => &c.format,
-        slot => {
-            let fmt = unsafe {
-                let f = factory
-                    .CreateTextFormat(
-                        w!("Microsoft YaHei UI"),
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        style.font_size,
-                        w!("zh-CN"),
-                    )
-                    .map_err(|e| e.to_string())?;
-                let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                f
-            };
-            &slot
-                .insert(CachedTextFormat {
-                    key: fmt_key,
-                    format: fmt,
-                })
-                .format
-        }
+    let Some(text_format) = format_cache.get_or_create(factory, weight, style.font_size) else {
+        return false;
     };
 
-    let wide_text: Vec<u16> = style.text.encode_utf16().collect();
+    let mut wide_buf = [0u16; 8];
+    let mut wide_len = 0usize;
+    for u in style.text.encode_utf16() {
+        if wide_len < wide_buf.len() {
+            wide_buf[wide_len] = u;
+            wide_len += 1;
+        }
+    }
+    let wide_text = &wide_buf[..wide_len];
+
     let optical_y = -0.5 * style.dpi_scale;
     // Compensate sRGB blending polarity: light text on dark backgrounds needs < 1.0 to avoid
     // thinning, while dark text on light backgrounds needs > 1.0 to avoid heavy/blurry stems.
@@ -276,14 +319,14 @@ pub(super) fn draw_badge_text(
     };
 
     unsafe {
-        let layout = factory
-            .CreateTextLayout(
-                &wide_text,
-                text_format,
-                card.right - card.left,
-                card.bottom - card.top,
-            )
-            .map_err(|e| e.to_string())?;
+        let Ok(layout) = factory.CreateTextLayout(
+            wide_text,
+            text_format,
+            card.right - card.left,
+            card.bottom - card.top,
+        ) else {
+            return false;
+        };
 
         layout
             .Draw(
@@ -292,7 +335,6 @@ pub(super) fn draw_badge_text(
                 card.left,
                 card.top + optical_y,
             )
-            .map_err(|e| e.to_string())?;
+            .is_ok()
     }
-    Ok(())
 }

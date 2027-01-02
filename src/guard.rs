@@ -259,6 +259,21 @@ pub fn is_cursor_suppressed_by_touch() -> bool {
     }
 }
 
+/// Queries the live cursor coordinates in a single `GetCursorInfo` syscall, returning `None`
+/// when the cursor is suppressed by touch/pen input (`CURSOR_SUPPRESSED`).
+pub fn query_live_cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SUPPRESSED.0) != 0 {
+            return None;
+        }
+        Some((ci.ptScreenPos.x, ci.ptScreenPos.y))
+    }
+}
+
 /// Returns `true` only when the cursor was explicitly hidden by software (e.g. `ShowCursor(FALSE)`
 /// in a 3D/FPS game), and NOT when Windows merely suppressed it for touch/pen input.
 #[inline]
@@ -334,12 +349,17 @@ pub fn is_window_fullscreen(fg_hwnd: HWND, fg_class: &str, process_name: &str) -
         return false;
     }
 
-    let quns_d3d = unsafe { SHQueryUserNotificationState() }
-        .map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
-        .unwrap_or(false);
     let is_zoomed = unsafe { IsZoomed(fg_hwnd).as_bool() };
     let style = unsafe { GetWindowLongW(fg_hwnd, GWL_STYLE) as u32 };
     let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+    // Short-circuit SHQueryUserNotificationState when non-zoomed or borderless already decides fullscreen.
+    let quns_d3d = if is_zoomed && has_thickframe {
+        unsafe { SHQueryUserNotificationState() }
+            .map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     evaluate_fullscreen_state(covers_monitor, quns_d3d, is_zoomed, has_thickframe)
 }

@@ -9,8 +9,8 @@ use nsh_shadcn::{self as ui, IconName};
 pub(crate) struct DaemonStatusInfo {
     pub(crate) state: DaemonRuntimeState,
     pub(crate) dot_rgb: [u8; 3],
-    pub(crate) label: String,
-    pub(crate) detail: String,
+    pub(crate) label: SharedString,
+    pub(crate) detail: SharedString,
 }
 
 impl DaemonStatusInfo {
@@ -19,28 +19,34 @@ impl DaemonStatusInfo {
             DaemonRuntimeState::NotRunning => Self {
                 state,
                 dot_rgb: [217, 119, 6],
-                label: "后台未运行".into(),
-                detail: "托盘守护进程当前未启动，点击下方按钮可立即启动后台服务。".into(),
+                label: SharedString::from("后台未运行"),
+                detail: SharedString::from(
+                    "托盘守护进程当前未启动，点击下方按钮可立即启动后台服务。",
+                ),
             },
             DaemonRuntimeState::Paused => Self {
                 state,
                 dot_rgb: [148, 163, 184],
-                label: "已手动暂停".into(),
-                detail: "已卸载所有监听钩子并隐藏浮窗；点击“启用提示”或从托盘菜单即可恢复。".into(),
+                label: SharedString::from("已手动暂停"),
+                detail: SharedString::from(
+                    "已卸载所有监听钩子并隐藏浮窗；点击“启用提示”或从托盘菜单即可恢复。",
+                ),
             },
             DaemonRuntimeState::AutoPaused(ac) => Self {
                 dot_rgb: [245, 158, 11],
-                label: format!("自动暂停中 ({ac})"),
-                detail: format!(
+                label: SharedString::from(format!("自动暂停中 ({ac})")),
+                detail: SharedString::from(format!(
                     "检测到反作弊 {ac} 正在运行，已自动卸载全部监听钩子；关闭游戏后将自动恢复。"
-                ),
+                )),
                 state,
             },
             DaemonRuntimeState::Running => Self {
                 state,
                 dot_rgb: [34, 197, 94],
-                label: "运行中".into(),
-                detail: "后台服务正在监听输入法状态，并将在可编辑输入框光标旁弹出提示。".into(),
+                label: SharedString::from("运行中"),
+                detail: SharedString::from(
+                    "后台服务正在监听输入法状态，并将在可编辑输入框光标旁弹出提示。",
+                ),
             },
         }
     }

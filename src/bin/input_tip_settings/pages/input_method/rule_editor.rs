@@ -5,6 +5,7 @@ use input_tip::config::{ImeCustomRule, ImeRuleTarget};
 use input_tip::ime::{describe_code_rule, match_code_rule, match_ime_filter, validate_code_rule};
 use nsh_core::prelude::*;
 use nsh_shadcn::{self as ui, IconName};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RuleEditorSignals {
@@ -96,7 +97,7 @@ impl RuleEditorSignals {
 
 pub(crate) fn build_custom_ime_rules_card(
     store: ConfigStore,
-    live_ime: Signal<LiveImeSnapshot>,
+    live_ime: Signal<Arc<LiveImeSnapshot>>,
     editor: RuleEditorSignals,
 ) -> AnyElement {
     let cfg_sig = store.cfg;
@@ -175,6 +176,27 @@ fn code_rule_field(
     err_memo: Memo<Option<&'static str>>,
     presets: &'static [(&'static str, &'static str)],
     on_fill: impl Fn() + 'static,
+) -> AnyElement {
+    code_rule_field_inner(
+        title,
+        fill_label,
+        placeholder,
+        rule_sig,
+        err_memo,
+        presets,
+        Box::new(on_fill),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_rule_field_inner(
+    title: &'static str,
+    fill_label: &'static str,
+    placeholder: &'static str,
+    rule_sig: Signal<String>,
+    err_memo: Memo<Option<&'static str>>,
+    presets: &'static [(&'static str, &'static str)],
+    on_fill: Box<dyn Fn()>,
 ) -> AnyElement {
     let chips: Vec<AnyElement> = presets
         .iter()
@@ -267,7 +289,7 @@ fn evaluate_draft_match(
 
 fn build_inline_rule_editor(
     store: ConfigStore,
-    live_ime: Signal<LiveImeSnapshot>,
+    live_ime: Signal<Arc<LiveImeSnapshot>>,
     editor: RuleEditorSignals,
 ) -> AnyElement {
     const OPEN_PRESETS: &[(&str, &str)] = &[
@@ -289,19 +311,21 @@ fn build_inline_rule_editor(
         ("&1", "&1"),
     ];
 
-    let open_err = computed(move || validate_code_rule(&editor.open_rule.get()).err());
-    let conv_err = computed(move || validate_code_rule(&editor.conv_rule.get()).err());
+    let open_err = computed(move || editor.open_rule.with(|s| validate_code_rule(s).err()));
+    let conv_err = computed(move || editor.conv_rule.with(|s| validate_code_rule(s).err()));
     let has_err = computed(move || open_err.get().is_some() || conv_err.get().is_some());
 
     let draft_match_text = computed(move || {
-        let snap = live_ime.get();
-        let (filter, orule, crule, target) = (
-            editor.ime_filter.get(),
-            editor.open_rule.get(),
-            editor.conv_rule.get(),
-            editor.target.get(),
-        );
-        evaluate_draft_match(&snap, &filter, &orule, &crule, target)
+        let target = editor.target.get();
+        live_ime.with(|snap| {
+            editor.ime_filter.with(|filter| {
+                editor.open_rule.with(|orule| {
+                    editor
+                        .conv_rule
+                        .with(|crule| evaluate_draft_match(snap, filter, orule, crule, target))
+                })
+            })
+        })
     });
 
     view()
@@ -475,7 +499,7 @@ fn build_inline_rule_editor(
 
 fn build_custom_rule_row(
     store: ConfigStore,
-    live_ime: Signal<LiveImeSnapshot>,
+    live_ime: Signal<Arc<LiveImeSnapshot>>,
     editor: RuleEditorSignals,
     idx: usize,
     total: usize,

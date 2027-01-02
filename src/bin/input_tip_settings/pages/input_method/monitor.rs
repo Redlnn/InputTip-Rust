@@ -9,10 +9,7 @@ use input_tip::ime::{
 use input_tip::state_machine::InputStatus;
 use nsh_core::{element::ImageSrc, prelude::*};
 use nsh_shadcn::{self as ui, IconName};
-use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -122,14 +119,14 @@ impl Drop for ComUninitGuard {
 /// Dedicated background MTA worker for TSF/IMM live IME probing so the UI thread never calls
 /// cross-process `SendMessageTimeoutW`, registry reads, or uninitialized COM APIs.
 pub(crate) struct LiveImeBackgroundPoller {
-    stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<LiveImeSnapshot>>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    latest: Arc<Mutex<Option<Arc<LiveImeSnapshot>>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LiveImeBackgroundPoller {
-    pub(crate) fn start(shared_rules: Arc<RwLock<ImeRuleConfig>>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+    pub(crate) fn start(shared_rules: Arc<RwLock<Arc<ImeRuleConfig>>>) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let latest = Arc::new(Mutex::new(None));
         let stop_bg = Arc::clone(&stop);
         let latest_bg = Arc::clone(&latest);
@@ -143,29 +140,34 @@ impl LiveImeBackgroundPoller {
                 // Keep detector scoped inside the thread so all COM interfaces drop before `_com_guard`.
                 let mut det = ImeDetector::new();
                 let mut proc_cache = ProcessNameCache::default();
-                let mut last_published: Option<LiveImeSnapshot> = None;
+                let mut last_published: Option<Arc<LiveImeSnapshot>> = None;
 
-                while !stop_bg.load(Ordering::Relaxed) {
+                loop {
                     let rule_cfg = shared_rules
                         .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_else(|e| e.into_inner().clone());
+                        .map(|g| Arc::clone(&*g))
+                        .unwrap_or_else(|e| Arc::clone(&*e.into_inner()));
 
                     if let Some(snap) = sample_live_ime(&mut det, &mut proc_cache, &rule_cfg)
-                        && last_published.as_ref() != Some(&snap)
+                        && last_published.as_deref() != Some(&snap)
                     {
-                        last_published = Some(snap.clone());
+                        let arc = Arc::new(snap);
+                        last_published = Some(Arc::clone(&arc));
                         if let Ok(mut slot) = latest_bg.lock() {
-                            *slot = Some(snap);
+                            *slot = Some(arc);
                         }
                     }
 
-                    // Sleep 150ms in short slices so stopping/unmounting joins promptly.
-                    for _ in 0..5 {
-                        if stop_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(30));
+                    let guard = stop_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = stop_bg
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(150))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
                     }
                 }
             })
@@ -178,18 +180,20 @@ impl LiveImeBackgroundPoller {
         }
     }
 
-    pub(crate) fn take_latest(&self) -> Option<LiveImeSnapshot> {
+    pub(crate) fn take_latest(&self) -> Option<Arc<LiveImeSnapshot>> {
         self.latest.lock().ok().and_then(|mut slot| slot.take())
     }
 
     pub(crate) fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let mut guard = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.stop.1.notify_one();
     }
 }
 
 impl Drop for LiveImeBackgroundPoller {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -210,7 +214,7 @@ pub(crate) fn short_guid(guid: &str) -> String {
 
 pub(crate) fn build_live_ime_monitor_card(
     cfg_sig: Signal<AppConfig>,
-    live_ime: Signal<LiveImeSnapshot>,
+    live_ime: Signal<Arc<LiveImeSnapshot>>,
     monitor_paused: Signal<bool>,
     monitor_pinned: Signal<bool>,
     ime_test_text: Signal<String>,
@@ -221,14 +225,16 @@ pub(crate) fn build_live_ime_monitor_card(
         ui::input_classes()
     ));
     let live_badge_bg = computed(move || {
-        let cfg = cfg_sig.get();
-        live_ime.with(|s| rgb_col(s.status.map_or([148, 163, 184], |st| st.badge_color(&cfg))))
+        cfg_sig.with(|cfg| {
+            live_ime.with(|s| rgb_col(s.status.map_or([148, 163, 184], |st| st.badge_color(cfg))))
+        })
     });
     let live_is_caps_arrow =
         computed(move || live_ime.with(|s| s.status.is_some_and(InputStatus::is_caps_arrow)));
     let live_badge_glyph = computed(move || {
-        let cfg = cfg_sig.get();
-        live_ime.with(|s| s.status.map_or("?", |st| st.display_text(&cfg)))
+        cfg_sig.with_untracked(|cfg| {
+            live_ime.with(|s| s.status.map_or("?", |st| st.display_text(cfg)))
+        })
     });
     let capture_hint = computed(move || {
         if editor.open.get() {
@@ -503,13 +509,14 @@ pub(crate) fn build_live_ime_monitor_card(
             .xs()
             .icon(IconName::Plus)
             .on_press(move || {
-                let snap = live_ime.get_untracked();
-                editor.open_new(
-                    snap.preferred_filter,
-                    snap.open.map(|v| v.to_string()).unwrap_or_default(),
-                    snap.conv.map(|v| v.to_string()).unwrap_or_default(),
-                    target,
-                );
+                live_ime.with_untracked(|snap| {
+                    editor.open_new(
+                        snap.preferred_filter.clone(),
+                        snap.open.map(|v| v.to_string()).unwrap_or_default(),
+                        snap.conv.map(|v| v.to_string()).unwrap_or_default(),
+                        target,
+                    );
+                });
             })
     };
 
@@ -558,6 +565,14 @@ fn live_metric_tile(
     primary: impl Fn() -> String + 'static,
     secondary: impl Fn() -> String + 'static,
 ) -> AnyElement {
+    live_metric_tile_inner(label, Box::new(primary), Box::new(secondary))
+}
+
+fn live_metric_tile_inner(
+    label: &'static str,
+    primary: Box<dyn Fn() -> String>,
+    secondary: Box<dyn Fn() -> String>,
+) -> AnyElement {
     view()
         .flex_1()
         .min_w(px(120.0))
@@ -573,7 +588,10 @@ fn live_metric_tile(
                 .font_weight(FontWeight::SEMIBOLD)
                 .app_class(cls("text-sm font-mono text-foreground truncate")),
         )
-        .child(text(secondary).app_class(cls("text-xs font-mono text-muted-foreground truncate")))
+        .child(
+            text(secondary)
+                .app_class(cls("text-xs font-mono text-muted-foreground truncate")),
+        )
         .into_element()
 }
 

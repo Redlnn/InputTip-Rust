@@ -21,6 +21,7 @@ use crate::state_machine::InputStatus;
 use profiles::match_builtin_profile;
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::Arc;
 use tsf::{
     default_lang_display_name, format_guid, is_caps_lock_active_live, parse_guid,
     read_clsid_default_name, read_clsid_inproc_dll_basename, read_hkcu_default_tsf_assembly,
@@ -50,10 +51,26 @@ pub const IME_CMODE_ROMAN: usize = 0x0010;
 pub const IME_CMODE_NOCONVERSION: usize = 0x0100;
 pub const IME_CMODE_SYMBOL: usize = 0x0400;
 
+/// Bitmask flags shared between Raw Input keyboard hooks and the probe worker for CapsLock cache invalidation.
+pub const CAPS_DIRTY_CAPS: u8 = 1 << 0;
+pub const CAPS_DIRTY_SHIFT: u8 = 1 << 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsRefreshMode {
+    /// Trust cached CapsLock state unless uninitialized or physically held down.
+    Cached,
+    /// Shift was pressed: only re-probe OS when CapsLock is not already known to be off
+    /// (Shift can turn CapsLock off, never on).
+    IfMaybeActive,
+    /// Force a live OS probe (CapsLock pressed/released, system resume, or live monitor).
+    Force,
+}
+
 #[derive(Debug, Clone)]
 pub struct FocusTarget {
     pub fg_hwnd: HWND,
     pub focus_hwnd: HWND,
+    pub fg_class: String,
     pub gti: GUITHREADINFO,
     pub process_name: String,
     pub pid: u32,
@@ -152,6 +169,7 @@ pub fn resolve_focus_target(proc_cache: &mut ProcessNameCache) -> Option<FocusTa
     Some(FocusTarget {
         fg_hwnd,
         focus_hwnd,
+        fg_class: class_name,
         gti,
         process_name,
         pid: real_pid,
@@ -295,6 +313,65 @@ impl ProfileAdaptation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RawIdentityKey {
+    Tsf {
+        clsid: u128,
+        profile_guid: u128,
+        lang_id: u16,
+    },
+    Hkl(usize),
+}
+
+#[inline]
+fn guid_to_u128(g: &GUID) -> u128 {
+    let hi = ((g.data1 as u64) << 32) | ((g.data2 as u64) << 16) | (g.data3 as u64);
+    let lo = u64::from_be_bytes(g.data4);
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+#[inline]
+fn u128_to_guid(v: u128) -> GUID {
+    let hi = (v >> 64) as u64;
+    let lo = v as u64;
+    GUID::from_values(
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xFFFF) as u16,
+        (hi & 0xFFFF) as u16,
+        lo.to_be_bytes(),
+    )
+}
+
+fn fnv1a_str_128(s: &str) -> u128 {
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for b in s.as_bytes() {
+        h ^= b.to_ascii_uppercase() as u128;
+        h = h.wrapping_mul(0x0000000001000000000000000000013B);
+    }
+    h
+}
+
+impl RawIdentityKey {
+    fn from_identity_key(key: &ImeIdentityKey) -> Self {
+        match key {
+            ImeIdentityKey::Tsf {
+                clsid,
+                profile_guid,
+                lang_id,
+            } => Self::Tsf {
+                clsid: parse_guid(clsid)
+                    .map(|g| guid_to_u128(&g))
+                    .unwrap_or_else(|| fnv1a_str_128(clsid)),
+                profile_guid: parse_guid(profile_guid)
+                    .map(|g| guid_to_u128(&g))
+                    .unwrap_or_else(|| fnv1a_str_128(profile_guid)),
+                lang_id: *lang_id,
+            },
+            ImeIdentityKey::Hkl(h) => Self::Hkl(*h),
+        }
+    }
+}
+
 /// Cross-process TSF + Built-in IME Feature Table + Custom Rule Override detector
 /// with zero-thread-churn CapsLock caching and per-profile adaptive differential learning.
 #[derive(Default)]
@@ -302,8 +379,8 @@ pub struct ImeDetector {
     tsf_init_attempted: bool,
     tsf_mgr: Option<ITfInputProcessorProfileMgr>,
     tsf_profiles: Option<ITfInputProcessorProfiles>,
-    identity_cache: HashMap<ImeIdentityKey, ResolvedImeIdentity>,
-    profile_adaptations: HashMap<ImeIdentityKey, ProfileAdaptation>,
+    identity_cache: HashMap<RawIdentityKey, Arc<ResolvedImeIdentity>>,
+    profile_adaptations: HashMap<RawIdentityKey, ProfileAdaptation>,
     cached_caps: Option<bool>,
 }
 
@@ -345,11 +422,16 @@ impl ImeDetector {
         }
     }
 
-    fn is_caps_lock_active(&mut self, force_refresh: bool) -> bool {
+    fn is_caps_lock_active(&mut self, refresh: CapsRefreshMode) -> bool {
         // Only inspect bit 15 (physically pressed right now), NEVER bit 0 ("pressed since last call")
         // which mutates global state and races between daemon and settings processes.
         let currently_held = unsafe { (GetAsyncKeyState(VK_CAPITAL.0 as i32) as u16 & 0x8000) != 0 };
-        if self.cached_caps.is_none() || force_refresh || currently_held {
+        let needs_live = match refresh {
+            CapsRefreshMode::Force => true,
+            CapsRefreshMode::IfMaybeActive => self.cached_caps != Some(false),
+            CapsRefreshMode::Cached => self.cached_caps.is_none(),
+        };
+        if needs_live || currently_held {
             let live = is_caps_lock_active_live();
             self.cached_caps = Some(live);
             live
@@ -358,26 +440,36 @@ impl ImeDetector {
         }
     }
 
-    /// Resolves the active TSF profile (or HKL fallback) for `focus_hwnd`, cached by `(CLSID, Profile, LangID)`.
-    pub fn resolve_identity(&mut self, _focus_hwnd: HWND, hkl_val: usize) -> ResolvedImeIdentity {
+    fn resolve_identity_cached(&mut self, hkl_val: usize) -> (RawIdentityKey, Arc<ResolvedImeIdentity>) {
         let lang_id = (hkl_val & 0xFFFF) as u16;
-        let key = self.query_active_identity_key(hkl_val, lang_id);
+        let raw_key = self.query_active_raw_key(hkl_val, lang_id);
 
-        if let Some(cached) = self.identity_cache.get(&key) {
-            let mut out = cached.clone();
-            out.hkl = hkl_val;
-            return out;
+        if let Some(cached) = self.identity_cache.get(&raw_key) {
+            if cached.hkl == hkl_val {
+                return (raw_key, Arc::clone(cached));
+            }
+            let mut updated = (**cached).clone();
+            updated.hkl = hkl_val;
+            let arc = Arc::new(updated);
+            self.identity_cache.insert(raw_key, Arc::clone(&arc));
+            return (raw_key, arc);
         }
 
-        let resolved = self.build_resolved_identity(key.clone(), hkl_val, lang_id);
+        let resolved = Arc::new(self.build_resolved_identity(raw_key, hkl_val, lang_id));
         if self.identity_cache.len() > 64 {
             self.identity_cache.clear();
         }
-        self.identity_cache.insert(key, resolved.clone());
-        resolved
+        self.identity_cache.insert(raw_key, Arc::clone(&resolved));
+        (raw_key, resolved)
     }
 
-    fn query_active_identity_key(&mut self, hkl_val: usize, lang_id: u16) -> ImeIdentityKey {
+    /// Resolves the active TSF profile (or HKL fallback) for `focus_hwnd`, cached by `(CLSID, Profile, LangID)`.
+    pub fn resolve_identity(&mut self, _focus_hwnd: HWND, hkl_val: usize) -> ResolvedImeIdentity {
+        let (_, arc) = self.resolve_identity_cached(hkl_val);
+        (*arc).clone()
+    }
+
+    fn query_active_raw_key(&mut self, hkl_val: usize, lang_id: u16) -> RawIdentityKey {
         self.ensure_tsf();
 
         if let Some(ref mgr) = self.tsf_mgr {
@@ -391,13 +483,13 @@ impl ImeDetector {
                     if prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
                         && prof.clsid != GUID::zeroed()
                     {
-                        return ImeIdentityKey::Tsf {
-                            clsid: format_guid(&prof.clsid),
-                            profile_guid: format_guid(&prof.guidProfile),
+                        return RawIdentityKey::Tsf {
+                            clsid: guid_to_u128(&prof.clsid),
+                            profile_guid: guid_to_u128(&prof.guidProfile),
                             lang_id,
                         };
                     }
-                    return ImeIdentityKey::Hkl(hkl_val);
+                    return RawIdentityKey::Hkl(hkl_val);
                 }
 
                 // Per-window input method mode or language mismatch: scan active KEYBOARD profile for `lang_id`
@@ -417,13 +509,13 @@ impl ImeDetector {
                                 if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
                                     && p.clsid != GUID::zeroed()
                                 {
-                                    return ImeIdentityKey::Tsf {
-                                        clsid: format_guid(&p.clsid),
-                                        profile_guid: format_guid(&p.guidProfile),
+                                    return RawIdentityKey::Tsf {
+                                        clsid: guid_to_u128(&p.clsid),
+                                        profile_guid: guid_to_u128(&p.guidProfile),
                                         lang_id,
                                     };
                                 }
-                                return ImeIdentityKey::Hkl(hkl_val);
+                                return RawIdentityKey::Hkl(hkl_val);
                             }
                         }
                         if hr.is_err() || fetched == 0 {
@@ -435,39 +527,48 @@ impl ImeDetector {
         }
 
         // Read-only registry fallback (works even if COM isn't initialized on the calling thread)
-        if let Some((clsid, profile_guid)) = read_hkcu_default_tsf_assembly(lang_id) {
-            return ImeIdentityKey::Tsf {
-                clsid,
-                profile_guid,
+        if let Some((clsid_str, profile_str)) = read_hkcu_default_tsf_assembly(lang_id)
+            && let Some(clsid_g) = parse_guid(&clsid_str)
+        {
+            let prof_g = parse_guid(&profile_str).unwrap_or_else(GUID::zeroed);
+            return RawIdentityKey::Tsf {
+                clsid: guid_to_u128(&clsid_g),
+                profile_guid: guid_to_u128(&prof_g),
                 lang_id,
             };
         }
 
-        ImeIdentityKey::Hkl(hkl_val)
+        RawIdentityKey::Hkl(hkl_val)
     }
 
     fn build_resolved_identity(
         &self,
-        key: ImeIdentityKey,
+        raw_key: RawIdentityKey,
         hkl_val: usize,
         lang_id: u16,
     ) -> ResolvedImeIdentity {
         let primary_lang = lang_id & 0x03FF;
-        match &key {
-            ImeIdentityKey::Tsf {
-                clsid,
-                profile_guid,
+        match raw_key {
+            RawIdentityKey::Tsf {
+                clsid: clsid_raw,
+                profile_guid: profile_raw,
                 lang_id,
             } => {
+                let clsid_g = u128_to_guid(clsid_raw);
+                let prof_g = u128_to_guid(profile_raw);
+                let clsid = format_guid(&clsid_g);
+                let profile_guid = if profile_raw != 0 {
+                    format_guid(&prof_g)
+                } else {
+                    String::new()
+                };
                 let mut display_name = String::new();
-                if let (Some(profiles), Some(clsid_g), Some(prof_g)) = (
-                    self.tsf_profiles.as_ref(),
-                    parse_guid(clsid),
-                    parse_guid(profile_guid),
-                ) {
+                if profile_raw != 0
+                    && let Some(profiles) = self.tsf_profiles.as_ref()
+                {
                     unsafe {
                         if let Ok(bstr) =
-                            profiles.GetLanguageProfileDescription(&clsid_g, *lang_id, &prof_g)
+                            profiles.GetLanguageProfileDescription(&clsid_g, lang_id, &prof_g)
                         {
                             let s = String::from_utf16_lossy(&bstr);
                             if !s.trim().is_empty() {
@@ -477,31 +578,32 @@ impl ImeDetector {
                     }
                 }
                 if display_name.is_empty() {
-                    display_name = read_tsf_profile_description(clsid, *lang_id, profile_guid)
-                        .or_else(|| read_clsid_default_name(clsid))
-                        .unwrap_or_else(|| default_lang_display_name(*lang_id).to_string());
+                    display_name = read_tsf_profile_description(&clsid, lang_id, &profile_guid)
+                        .or_else(|| read_clsid_default_name(&clsid))
+                        .unwrap_or_else(|| default_lang_display_name(lang_id).to_string());
                 }
-                let dll_name = read_clsid_inproc_dll_basename(clsid).unwrap_or_default();
+                let dll_name = read_clsid_inproc_dll_basename(&clsid).unwrap_or_default();
                 let builtin_id =
-                    match_builtin_profile(clsid, &display_name, &dll_name, primary_lang)
+                    match_builtin_profile(&clsid, &display_name, &dll_name, primary_lang)
                         .map(|p| p.id);
 
-                let clsid_owned = clsid.clone();
-                let profile_owned = profile_guid.clone();
-                let lang_val = *lang_id;
                 ResolvedImeIdentity {
-                    key,
+                    key: ImeIdentityKey::Tsf {
+                        clsid: clsid.clone(),
+                        profile_guid: profile_guid.clone(),
+                        lang_id,
+                    },
                     is_tsf: true,
-                    lang_id: lang_val,
+                    lang_id,
                     hkl: hkl_val,
-                    clsid: clsid_owned,
-                    profile_guid: profile_owned,
+                    clsid,
+                    profile_guid,
                     display_name,
                     dll_name,
                     builtin_id,
                 }
             }
-            ImeIdentityKey::Hkl(_) => {
+            RawIdentityKey::Hkl(h) => {
                 let (layout_text, ime_file) = read_hkl_keyboard_layout_info(hkl_val);
                 let display_name =
                     layout_text.unwrap_or_else(|| default_lang_display_name(lang_id).to_string());
@@ -510,7 +612,7 @@ impl ImeDetector {
                     match_builtin_profile("", &display_name, &dll_name, primary_lang).map(|p| p.id);
 
                 ResolvedImeIdentity {
-                    key,
+                    key: ImeIdentityKey::Hkl(h),
                     is_tsf: false,
                     lang_id,
                     hkl: hkl_val,
@@ -524,7 +626,75 @@ impl ImeDetector {
         }
     }
 
-    /// Full diagnostic + state detection entry point used by both daemon and live monitor UI.
+    /// Lightweight daemon hot-path detection: short-circuits CapsLock and non-CJK layouts
+    /// before touching TSF COM / `WM_IME_CONTROL`, and reuses cached `Arc<ResolvedImeIdentity>`
+    /// with zero per-probe heap allocations on steady-state cache hits.
+    pub fn detect_status(
+        &mut self,
+        focus_hwnd: HWND,
+        caps_refresh: CapsRefreshMode,
+        rule_cfg: &ImeRuleConfig,
+    ) -> Option<InputStatus> {
+        let hkl_val = query_keyboard_layout_hkl(focus_hwnd);
+        let lang_id = (hkl_val & 0xFFFF) as u16;
+        let primary_lang = lang_id & 0x03FF;
+        let is_cjk = matches!(primary_lang, 0x04 | 0x11 | 0x12);
+
+        if self.is_caps_lock_active(caps_refresh) {
+            let st = Some(Self::resolve_caps_status(primary_lang as usize));
+            if crate::logger::is_enabled() {
+                crate::logger::log_fmt(
+                    "ime",
+                    format_args!(
+                        "hwnd=0x{:X} hkl=0x{:X} caps -> {:?}",
+                        focus_hwnd.0 as usize, hkl_val, st
+                    ),
+                );
+            }
+            return st;
+        }
+        if !is_cjk {
+            return Some(InputStatus::EnglishLayout);
+        }
+
+        let (open_opt, conv_opt) = query_ime_open_and_conv(focus_hwnd);
+        let (Some(open), Some(conv)) = (open_opt, conv_opt) else {
+            return None;
+        };
+
+        if primary_lang == 0x11 {
+            return Some(Self::decode_japanese(open, conv));
+        }
+        if primary_lang == 0x12 {
+            return Some(Self::decode_korean(open, conv));
+        }
+
+        let (raw_key, identity) = self.resolve_identity_cached(hkl_val);
+        let (status, match_source) = self.decode_chinese_with_rules_keyed(
+            focus_hwnd.0 as isize,
+            raw_key,
+            &identity,
+            open,
+            conv,
+            rule_cfg,
+        );
+        if crate::logger::is_enabled() {
+            crate::logger::log_fmt(
+                "ime",
+                format_args!(
+                    "hwnd=0x{:X} hkl=0x{:X} ime='{}' open={open} conv={conv} src='{}' -> {:?}",
+                    focus_hwnd.0 as usize,
+                    hkl_val,
+                    identity.display_name,
+                    match_source.label(),
+                    status
+                ),
+            );
+        }
+        status
+    }
+
+    /// Full diagnostic + state detection entry point used by the live monitor UI.
     pub fn detect_detailed(
         &mut self,
         focus_hwnd: HWND,
@@ -534,8 +704,13 @@ impl ImeDetector {
         let hkl_val = query_keyboard_layout_hkl(focus_hwnd);
         let lang_id = (hkl_val & 0xFFFF) as u16;
         let primary_lang = lang_id & 0x03FF;
-        let identity = self.resolve_identity(focus_hwnd, hkl_val);
-        let caps_lock = self.is_caps_lock_active(force_caps_refresh);
+        let (raw_key, identity_arc) = self.resolve_identity_cached(hkl_val);
+        let caps_mode = if force_caps_refresh {
+            CapsRefreshMode::Force
+        } else {
+            CapsRefreshMode::Cached
+        };
+        let caps_lock = self.is_caps_lock_active(caps_mode);
 
         // Query IMM open/conv eagerly for CJK so live code monitor ALWAYS shows real codes
         // (even when CapsLock is active!) without adding overhead on non-CJK layouts.
@@ -557,10 +732,11 @@ impl ImeDetector {
                 ImeMatchSource::NonCjkLayout,
             )
         } else {
-            self.evaluate_cjk(
+            self.evaluate_cjk_keyed(
                 focus_hwnd.0 as isize,
                 primary_lang,
-                &identity,
+                raw_key,
+                &identity_arc,
                 open_opt,
                 conv_opt,
                 rule_cfg,
@@ -568,14 +744,14 @@ impl ImeDetector {
         };
 
         if crate::logger::is_enabled() {
-            crate::logger::log_event(
+            crate::logger::log_fmt(
                 "ime",
-                &format!(
+                format_args!(
                     "hwnd=0x{:X} hkl=0x{:X} ime='{}' clsid='{}' open={:?} conv={:?} src='{}' -> {:?}",
                     focus_hwnd.0 as usize,
                     hkl_val,
-                    identity.display_name,
-                    identity.clsid,
+                    identity_arc.display_name,
+                    identity_arc.clsid,
                     open_opt,
                     conv_opt,
                     match_source.label(),
@@ -589,7 +765,7 @@ impl ImeDetector {
             caps_lock,
             hkl: hkl_val,
             lang_id,
-            identity,
+            identity: (*identity_arc).clone(),
             open: open_opt,
             conv: conv_opt,
             match_source,
@@ -600,6 +776,29 @@ impl ImeDetector {
         &mut self,
         hwnd_raw: isize,
         primary_lang: u16,
+        identity: &ResolvedImeIdentity,
+        open_opt: Option<usize>,
+        conv_opt: Option<usize>,
+        rule_cfg: &ImeRuleConfig,
+    ) -> (Option<InputStatus>, ImeMatchSource) {
+        let raw_key = RawIdentityKey::from_identity_key(&identity.key);
+        self.evaluate_cjk_keyed(
+            hwnd_raw,
+            primary_lang,
+            raw_key,
+            identity,
+            open_opt,
+            conv_opt,
+            rule_cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_cjk_keyed(
+        &mut self,
+        hwnd_raw: isize,
+        primary_lang: u16,
+        raw_key: RawIdentityKey,
         identity: &ResolvedImeIdentity,
         open_opt: Option<usize>,
         conv_opt: Option<usize>,
@@ -638,7 +837,9 @@ impl ImeDetector {
                         name: "韩文 IME",
                     }),
             ),
-            0x04 => self.decode_chinese_with_rules(hwnd_raw, identity, open, conv, rule_cfg),
+            0x04 => self.decode_chinese_with_rules_keyed(
+                hwnd_raw, raw_key, identity, open, conv, rule_cfg,
+            ),
             _ => (
                 Some(InputStatus::EnglishLayout),
                 ImeMatchSource::NonCjkLayout,
@@ -646,9 +847,10 @@ impl ImeDetector {
         }
     }
 
-    fn decode_chinese_with_rules(
+    fn decode_chinese_with_rules_keyed(
         &mut self,
         hwnd_raw: isize,
+        raw_key: RawIdentityKey,
         identity: &ResolvedImeIdentity,
         open: usize,
         conv: usize,
@@ -684,14 +886,11 @@ impl ImeDetector {
 
         // 3. TSF Built-in IME Feature Table -> Per-Profile Adaptive Differential Fallback
         if self.profile_adaptations.len() >= 64
-            && !self.profile_adaptations.contains_key(&identity.key)
+            && !self.profile_adaptations.contains_key(&raw_key)
         {
             self.profile_adaptations.clear();
         }
-        let entry = self
-            .profile_adaptations
-            .entry(identity.key.clone())
-            .or_default();
+        let entry = self.profile_adaptations.entry(raw_key).or_default();
         entry.observe(hwnd_raw, open, conv);
         let axis = entry.axis;
 

@@ -1,4 +1,4 @@
-use input_tip::ime::{FocusTarget, get_window_class};
+use input_tip::ime::FocusTarget;
 use input_tip::state_machine::ScreenRect;
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -13,8 +13,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, IsWindowVisible, OBJID_CARET, OBJID_CLIENT, SMTO_ABORTIFHUNG,
-    SMTO_NORMAL, SendMessageTimeoutW, WM_GETOBJECT,
+    EnumChildWindows, FindWindowExW, GetClassNameW, IsWindowVisible, OBJID_CARET, OBJID_CLIENT,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_GETOBJECT,
 };
 use windows::core::{BOOL, Interface, w};
 
@@ -96,13 +96,19 @@ pub(super) fn extract_gui_caret(target: &FocusTarget) -> Option<ScreenRect> {
         GetAwarenessFromDpiAwarenessContext(ctx)
     };
     let per_monitor_aware = awareness == DPI_AWARENESS_PER_MONITOR_AWARE;
-    let win_dpi = unsafe { GetDpiForWindow(caret_hwnd) };
-    let mon_dpi = unsafe {
-        let hmon = MonitorFromPoint(origin, MONITOR_DEFAULTTONEAREST);
-        let mut dx = 96u32;
-        let mut dy = 96u32;
-        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        dx.max(96)
+    // PMv2 windows already report physical coordinates (scale == 1.0); skip 3 DPI syscalls.
+    let (win_dpi, mon_dpi) = if per_monitor_aware {
+        (96, 96)
+    } else {
+        let win_dpi = unsafe { GetDpiForWindow(caret_hwnd) };
+        let mon_dpi = unsafe {
+            let hmon = MonitorFromPoint(origin, MONITOR_DEFAULTTONEAREST);
+            let mut dx = 96u32;
+            let mut dy = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            dx.max(96)
+        };
+        (win_dpi, mon_dpi)
     };
 
     scale_caret_rect((origin.x, origin.y), rc, win_dpi, mon_dpi, per_monitor_aware)
@@ -181,6 +187,31 @@ pub(super) fn extract_msaa_caret(hwnd: HWND) -> Option<ScreenRect> {
     None
 }
 
+pub(super) struct LazyChromiumRenderHwnd {
+    fg_hwnd: HWND,
+    eligible: bool,
+    resolved: Option<Option<HWND>>,
+}
+
+impl LazyChromiumRenderHwnd {
+    pub(super) fn new(fg_hwnd: HWND, eligible: bool) -> Self {
+        Self {
+            fg_hwnd,
+            eligible,
+            resolved: None,
+        }
+    }
+
+    pub(super) fn get(&mut self) -> Option<HWND> {
+        if !self.eligible {
+            return None;
+        }
+        *self
+            .resolved
+            .get_or_insert_with(|| find_chromium_render_hwnd(self.fg_hwnd))
+    }
+}
+
 pub(super) fn find_chromium_render_hwnd(top_hwnd: HWND) -> Option<HWND> {
     // Check direct child first, ensuring it is visible (multi-tab hosts keep inactive tabs hidden).
     let mut prev: Option<HWND> = None;
@@ -207,10 +238,19 @@ pub(super) fn find_chromium_render_hwnd(top_hwnd: HWND) -> Option<HWND> {
     // Fallback: walk descendant child windows for nested Electron / WebView2 / CEF hosts.
     let mut found: isize = 0;
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        const TARGET: &[u16] = &[
+            b'C' as u16, b'h' as u16, b'r' as u16, b'o' as u16, b'm' as u16, b'e' as u16,
+            b'_' as u16, b'R' as u16, b'e' as u16, b'n' as u16, b'd' as u16, b'e' as u16,
+            b'r' as u16, b'W' as u16, b'i' as u16, b'd' as u16, b'g' as u16, b'e' as u16,
+            b't' as u16, b'H' as u16, b'o' as u16, b's' as u16, b't' as u16, b'H' as u16,
+            b'W' as u16, b'N' as u16, b'D' as u16,
+        ];
         if unsafe { !IsWindowVisible(hwnd).as_bool() } {
             return BOOL(1);
         }
-        if get_window_class(hwnd) == "Chrome_RenderWidgetHostHWND" {
+        let mut buf = [0u16; 40];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len as usize == TARGET.len() && buf[..TARGET.len()] == *TARGET {
             unsafe {
                 *(lparam.0 as *mut isize) = hwnd.0 as isize;
             }

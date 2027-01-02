@@ -5,10 +5,9 @@ mod widgets;
 
 use input_tip::config::{
     APP_USER_MODEL_ID, ARG_FROM_DAEMON, AppConfig, DaemonRuntimeState, SETTINGS_MUTEX_NAME,
-    SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex,
-    detect_system_dark_mode, find_daemon_window, focus_existing_settings_window,
-    focus_existing_settings_window_with_retry, init_process_app_user_model_id,
-    notify_daemon_open_settings,
+    SETTINGS_WINDOW_TITLE, SingleInstanceLock, acquire_single_instance_mutex, find_daemon_window,
+    focus_existing_settings_window, focus_existing_settings_window_with_retry,
+    init_process_app_user_model_id, notify_daemon_open_settings,
 };
 use input_tip::ime::ImeRuleConfig;
 use nsh_core::{
@@ -22,7 +21,7 @@ use nsh_shadcn::{
     theme::{BaseColor, Radius, ThemeColor, ThemeConfig},
 };
 use pages::about::build_about_page;
-use pages::appearance::{build_appearance_page, build_live_badge_preview, preview_state_info};
+use pages::appearance::{build_appearance_page, build_live_badge_preview, preview_state_title};
 use pages::behavior::build_behavior_page;
 use pages::gaming::build_gaming_page;
 use pages::input_method::{
@@ -68,12 +67,6 @@ fn run_settings_window() {
         SingleInstanceLock::Unavailable => None,
     };
 
-    let initial_appearance = if detect_system_dark_mode() {
-        Appearance::Dark
-    } else {
-        Appearance::Light
-    };
-
     // Store window placement alongside the active config.toml (stays inside the portable folder
     // in portable mode, and under %APPDATA%\InputTipRs when installed under Program Files).
     let data_dir = AppConfig::config_path()
@@ -94,7 +87,7 @@ fn run_settings_window() {
             // so `FindWindow`/window enumeration only ever targets the real `desktop::window()`.
             title: "InputTipSettingsHost".to_owned(),
             size: (880, 640),
-            appearance: initial_appearance,
+            appearance: Appearance::System,
             limits: Limits::standalone(),
             data_dir,
             ..Default::default()
@@ -192,7 +185,6 @@ fn settings_shell() -> impl IntoElement {
     let active_nav = signal(NavSection::Status);
     let preview_idx = signal(0usize);
     let preview_text = signal("点击这里输入文字或移动光标，测试浮窗跟随效果".to_string());
-    let is_dark_sig = signal(detect_system_dark_mode());
     let anticheat_text = signal(initial_cfg.anticheat_processes.join("\n"));
     let blacklist_text = signal(initial_cfg.blacklist_processes.join("\n"));
     let initial_status = query_daemon_status();
@@ -200,18 +192,22 @@ fn settings_shell() -> impl IntoElement {
     let daemon_status = signal(initial_status);
 
     // Live TSF IME inspector & inline custom rule editor signals
-    let live_ime = signal(LiveImeSnapshot::default());
+    let live_ime = signal(Arc::new(LiveImeSnapshot::default()));
     let monitor_paused = signal(false);
     let monitor_pinned = signal(false);
     let ime_test_text = signal(String::new());
     let rule_editor = RuleEditorSignals::new();
 
-    // Share rule configuration with the background MTA IME poller without blocking the UI thread.
-    let shared_rules = Arc::new(RwLock::new(ImeRuleConfig::from_app_config(&initial_cfg)));
+    // Share rule configuration with the background MTA IME poller via `Arc` and memoize on IME
+    // fields only so dragging appearance sliders never clones rules or locks `shared_rules`.
+    let shared_rules = Arc::new(RwLock::new(Arc::new(ImeRuleConfig::from_app_config(
+        &initial_cfg,
+    ))));
+    let ime_rules_memo = computed(move || cfg_sig.with(ImeRuleConfig::from_app_config));
     {
         let shared_rules_sync = Arc::clone(&shared_rules);
         effect(move || {
-            let next_rules = cfg_sig.with(ImeRuleConfig::from_app_config);
+            let next_rules = Arc::new(ime_rules_memo.get());
             if let Ok(mut guard) = shared_rules_sync.write() {
                 *guard = next_rules;
             }
@@ -236,7 +232,7 @@ fn settings_shell() -> impl IntoElement {
             let poller_tick = Arc::clone(&poller);
             set_interval(Duration::from_millis(150), move || {
                 if let Some(snap) = poller_tick.take_latest()
-                    && live_ime.with_untracked(|cur| *cur != snap)
+                    && live_ime.with_untracked(|cur| **cur != *snap)
                 {
                     live_ime.set(snap);
                 }
@@ -246,18 +242,9 @@ fn settings_shell() -> impl IntoElement {
         Option::<AnyElement>::None
     });
 
-    // Sync system theme, detect daemon exit, sync tray toggle/preset edits & auto-pause state live
+    // Detect daemon exit, sync tray toggle/preset edits & auto-pause state live
+    // (system light/dark theme is tracked natively by NSH via `Appearance::System` + `dark()`).
     set_interval(Duration::from_millis(1500), move || {
-        let sys_dark = detect_system_dark_mode();
-        if sys_dark != is_dark_sig.get_untracked() {
-            is_dark_sig.set(sys_dark);
-            set_color_scheme(if sys_dark {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            });
-        }
-
         // Reload config if modified externally (e.g. tray pause/enable or tray theme switch).
         // Use try_load() so transient sharing/parse errors never overwrite live config with defaults.
         let cur_mtime = AppConfig::config_mtime();
@@ -356,7 +343,6 @@ fn settings_shell() -> impl IntoElement {
             active_nav,
             cfg_sig,
             preview_idx,
-            is_dark_sig,
             daemon_status,
         ))
         .child(
@@ -374,12 +360,9 @@ fn settings_shell() -> impl IntoElement {
                         .app_class(cls("flex-1 w-full"))
                         .child(view().flex_col().gap_5().p_6().child(match nav {
                             NavSection::Status => build_status_page(store, daemon_status),
-                            NavSection::Appearance => build_appearance_page(
-                                store,
-                                preview_idx,
-                                preview_text,
-                                is_dark_sig,
-                            ),
+                            NavSection::Appearance => {
+                                build_appearance_page(store, preview_idx, preview_text)
+                            }
                             NavSection::Behavior => build_behavior_page(store),
                             NavSection::InputMethod => build_input_method_page(
                                 store,
@@ -408,7 +391,6 @@ fn build_sidebar(
     active_nav: Signal<NavSection>,
     cfg_sig: Signal<AppConfig>,
     preview_idx: Signal<usize>,
-    is_dark_sig: Signal<bool>,
     daemon_status: Signal<DaemonStatusInfo>,
 ) -> AnyElement {
     let nav_items: Vec<AnyElement> = NavSection::ALL
@@ -565,12 +547,8 @@ fn build_sidebar(
                                         .app_class(cls("text-xs text-foreground")),
                                 )
                                 .child(
-                                    text(move || {
-                                        cfg_sig.with(|c| {
-                                            preview_state_info(preview_idx.get(), c).title
-                                        })
-                                    })
-                                    .app_class(cls("text-xs text-muted-foreground")),
+                                    text(move || preview_state_title(preview_idx.get()))
+                                        .app_class(cls("text-xs text-muted-foreground")),
                                 ),
                         )
                         .child(
@@ -582,17 +560,13 @@ fn build_sidebar(
                                 .justify_center()
                                 .app_class(cls("border border-border/70"))
                                 .bg(move || {
-                                    if is_dark_sig.get() {
+                                    if dark() {
                                         rgb_col([24, 26, 33])
                                     } else {
                                         rgb_col([244, 246, 250])
                                     }
                                 })
-                                .child(build_live_badge_preview(
-                                    cfg_sig,
-                                    preview_idx,
-                                    is_dark_sig,
-                                )),
+                                .child(build_live_badge_preview(cfg_sig, preview_idx)),
                         )
                         .child(view().flex_row().gap_1().children(mini_chips)),
                 ),

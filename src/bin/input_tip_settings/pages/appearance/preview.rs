@@ -7,7 +7,6 @@ use nsh_shadcn as ui;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreviewStateSpec {
     pub(crate) glyph: &'static str,
-    pub(crate) title: &'static str,
     pub(crate) is_caps_arrow: bool,
     pub(crate) rgb: [u8; 3],
 }
@@ -22,11 +21,14 @@ const PREVIEW_STATES: [(&str, &str, bool, ColorSlot); 7] = [
     ("가", "韩文", false, ColorSlot::Kr),
 ];
 
+pub(crate) fn preview_state_title(idx: usize) -> &'static str {
+    PREVIEW_STATES[idx.min(PREVIEW_STATES.len() - 1)].1
+}
+
 pub(crate) fn preview_state_info(idx: usize, cfg: &AppConfig) -> PreviewStateSpec {
-    let (glyph, title, is_caps_arrow, slot) = PREVIEW_STATES[idx.min(PREVIEW_STATES.len() - 1)];
+    let (glyph, _title, is_caps_arrow, slot) = PREVIEW_STATES[idx.min(PREVIEW_STATES.len() - 1)];
     PreviewStateSpec {
         glyph,
-        title,
         is_caps_arrow,
         rgb: slot.get(cfg),
     }
@@ -49,7 +51,6 @@ pub(crate) fn build_live_preview_card(
     cfg_sig: Signal<AppConfig>,
     preview_idx: Signal<usize>,
     preview_text: Signal<String>,
-    is_dark_sig: Signal<bool>,
 ) -> AnyElement {
     let stage_size = signal(Size::<Points>::new(px(520.0), px(152.0)));
     let input_box = signal(Bounds::<Points>::new(
@@ -66,8 +67,11 @@ pub(crate) fn build_live_preview_card(
     ));
 
     let badge_pos = computed(move || {
-        let cfg = cfg_sig.get();
-        let (badge_w, badge_h, _) = compute_badge_dims(preview_idx.get(), &cfg);
+        let idx = preview_idx.get();
+        let (badge_w, badge_h, anchor, ox, oy) = cfg_sig.with(|cfg| {
+            let (bw, bh, _) = compute_badge_dims(idx, cfg);
+            (bw, bh, cfg.anchor, cfg.offset_x as f32, cfg.offset_y as f32)
+        });
         let stage = stage_size.get();
         let ib = input_box.get();
         let cl = caret_local.get();
@@ -76,9 +80,8 @@ pub(crate) fn build_live_preview_card(
         let caret_right = caret_left + cl.size.width.0.max(1.5);
         let caret_top = ib.origin.y.0 + cl.origin.y.0;
         let caret_bottom = caret_top + cl.size.height.0.max(18.0);
-        let (ox, oy) = (cfg.offset_x as f32, cfg.offset_y as f32);
 
-        let (raw_x, raw_y) = match cfg.anchor {
+        let (raw_x, raw_y) = match anchor {
             BadgeAnchor::BottomRight => (caret_right + ox, caret_bottom + oy),
             BadgeAnchor::TopRight => (caret_right + ox, caret_top - badge_h - oy),
             BadgeAnchor::BottomLeft => (caret_left - badge_w - ox, caret_bottom + oy),
@@ -141,7 +144,7 @@ pub(crate) fn build_live_preview_card(
         .justify_center()
         .app_class(cls("border border-border overflow-hidden"))
         .bg(move || {
-            rgb_col(if is_dark_sig.get() {
+            rgb_col(if dark() {
                 [24, 26, 33]
             } else {
                 [244, 246, 250]
@@ -171,7 +174,7 @@ pub(crate) fn build_live_preview_card(
                 .pointer_events(PointerEvents::None)
                 .left(move || px(badge_pos.with(|p| p.0)))
                 .top(move || px(badge_pos.with(|p| p.1)))
-                .child(build_live_badge_preview(cfg_sig, preview_idx, is_dark_sig)),
+                .child(build_live_badge_preview(cfg_sig, preview_idx)),
         );
 
     section_card(
@@ -210,38 +213,38 @@ struct BadgePreviewMetrics {
 pub(crate) fn build_live_badge_preview(
     cfg_sig: Signal<AppConfig>,
     preview_idx: Signal<usize>,
-    is_dark_sig: Signal<bool>,
 ) -> AnyElement {
     let badge_metrics = computed(move || {
-        let cfg = cfg_sig.get();
         let idx = preview_idx.get();
-        let is_dark = is_dark_sig.get();
-        let spec = preview_state_info(idx, &cfg);
-        let style = BadgeVisualStyle::compute(
-            spec.glyph,
-            spec.is_caps_arrow,
-            spec.rgb,
-            &cfg,
-            cfg.effective_backdrop().is_system_material(),
-            is_dark,
-            1.0,
-        );
-        BadgePreviewMetrics {
-            glyph: spec.glyph,
-            is_caps_arrow: spec.is_caps_arrow,
-            card_w: style.card_w as f32,
-            card_h: style.card_h as f32,
-            radius: style.outer_radius,
-            font_sz: style.font_size,
-            bg_color: rgba_col(style.preview_bg_rgb, style.preview_bg_alpha),
-            fg_color: rgb_col(style.effective_fg),
-            border_col: rgba_col(style.outer_border_rgb, style.outer_border_alpha),
-            inner_border: style.inner_border,
-            inner_inset: style.inner_inset,
-            inner_border_col: rgba_col(style.inner_border_rgb, style.inner_border_alpha),
-            inner_radius: style.inner_radius,
-            bold: style.bold,
-        }
+        let is_dark = dark();
+        cfg_sig.with(|cfg| {
+            let spec = preview_state_info(idx, cfg);
+            let style = BadgeVisualStyle::compute(
+                spec.glyph,
+                spec.is_caps_arrow,
+                spec.rgb,
+                cfg,
+                cfg.effective_backdrop().is_system_material(),
+                is_dark,
+                1.0,
+            );
+            BadgePreviewMetrics {
+                glyph: spec.glyph,
+                is_caps_arrow: spec.is_caps_arrow,
+                card_w: style.card_w as f32,
+                card_h: style.card_h as f32,
+                radius: style.outer_radius,
+                font_sz: style.font_size,
+                bg_color: rgba_col(style.preview_bg_rgb, style.preview_bg_alpha),
+                fg_color: rgb_col(style.effective_fg),
+                border_col: rgba_col(style.outer_border_rgb, style.outer_border_alpha),
+                inner_border: style.inner_border,
+                inner_inset: style.inner_inset,
+                inner_border_col: rgba_col(style.inner_border_rgb, style.inner_border_alpha),
+                inner_radius: style.inner_radius,
+                bold: style.bold,
+            }
+        })
     });
 
     let is_caps_arrow = computed(move || badge_metrics.with(|m| m.is_caps_arrow));

@@ -1,8 +1,9 @@
 pub use input_tip::config::{WM_APP_OVERLAY_WATCH, WM_APP_WIN_FOCUS_EVENT};
 
+use input_tip::ime::{CAPS_DIRTY_CAPS, CAPS_DIRTY_SHIFT};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -287,7 +288,7 @@ impl Drop for WinEventHookGuard {
     }
 }
 
-pub fn register_raw_input(daemon_hwnd: HWND) -> Result<(), String> {
+pub fn register_raw_input(daemon_hwnd: HWND) -> bool {
     let devices = [
         // Generic Desktop Keyboard
         RAWINPUTDEVICE {
@@ -304,13 +305,10 @@ pub fn register_raw_input(daemon_hwnd: HWND) -> Result<(), String> {
             hwndTarget: daemon_hwnd,
         },
     ];
-    unsafe {
-        RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32)
-            .map_err(|e| e.to_string())
-    }
+    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
 }
 
-pub fn unregister_raw_input() -> Result<(), String> {
+pub fn unregister_raw_input() -> bool {
     let devices = [
         RAWINPUTDEVICE {
             usUsagePage: 0x01,
@@ -325,10 +323,7 @@ pub fn unregister_raw_input() -> Result<(), String> {
             hwndTarget: HWND::default(),
         },
     ];
-    unsafe {
-        RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32)
-            .map_err(|e| e.to_string())
-    }
+    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,7 +391,7 @@ impl RawInputTracker {
 
     /// Reads fixed-size keyboard/mouse `RAWINPUT` in a single syscall (cutting 50% of kernel
     /// transitions on 1000Hz–8000Hz mice) and lazily queries modifier state only when needed.
-    pub fn decode_raw_input(&mut self, lparam: LPARAM, caps_dirty: &AtomicBool) -> DecodedRawInput {
+    pub fn decode_raw_input(&mut self, lparam: LPARAM, caps_dirty: &AtomicU8) -> DecodedRawInput {
         let hraw = HRAWINPUT(lparam.0 as *mut c_void);
         let mut raw = RAWINPUT::default();
         let mut read_size = size_of::<RAWINPUT>() as u32;
@@ -419,13 +414,17 @@ impl RawInputTracker {
 
         if raw.header.dwType == RIM_TYPEMOUSE.0 {
             let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
-            let action = self.process_mouse_flags(btn_flags, || {
-                let mut pt = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
-                }
-                (pt.x, pt.y)
-            });
+            let action = if btn_flags == 0 {
+                RawInputAction::None
+            } else {
+                self.process_mouse_flags(btn_flags, || {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    (pt.x, pt.y)
+                })
+            };
             return DecodedRawInput {
                 action,
                 is_keyboard: false,
@@ -437,12 +436,13 @@ impl RawInputTracker {
             let kb = unsafe { raw.data.keyboard };
             let is_up = (kb.Flags & (RI_KEY_BREAK as u16)) != 0;
             let is_e0 = (kb.Flags & (RI_KEY_E0 as u16)) != 0;
-            // Mark CapsLock dirty on BOTH CapsLock down & up, AND on Shift down (supports
-            // Windows' "Press Shift key to turn off Caps Lock" setting).
-            if is_caps_lock_key(kb.VKey, kb.MakeCode, is_e0)
-                || (!is_up && matches!(kb.VKey, 0x10 | 0xA0 | 0xA1))
-            {
-                caps_dirty.store(true, Ordering::Release);
+            // Distinguish CapsLock from Shift so Shift only triggers a live CapsLock thread
+            // probe when CapsLock isn't already known to be off (Shift can turn CapsLock off,
+            // never on).
+            if is_caps_lock_key(kb.VKey, kb.MakeCode, is_e0) {
+                caps_dirty.fetch_or(CAPS_DIRTY_CAPS, Ordering::Release);
+            } else if !is_up && matches!(kb.VKey, 0x10 | 0xA0 | 0xA1) {
+                caps_dirty.fetch_or(CAPS_DIRTY_SHIFT, Ordering::Release);
             }
             let action = self.process_key_event_lazy(
                 kb.VKey,

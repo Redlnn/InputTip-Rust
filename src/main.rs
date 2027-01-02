@@ -22,7 +22,7 @@ use input_tip::config::{
     notify_daemon_open_settings, sync_autostart,
 };
 use input_tip::guard::{self, CompiledAnticheatList};
-use input_tip::ime::query_keyboard_layout_hkl;
+use input_tip::ime::{CAPS_DIRTY_CAPS, query_keyboard_layout_hkl};
 use input_tip::logger;
 use input_tip::state_machine::{
     BadgeAnchorMode, InputStatus, StateAction, TriggerKind, Win8StateMachine, mouse_anchor_rect,
@@ -32,7 +32,7 @@ use overlay::{BadgeOverlay, TIMER_ID_ANIM, TIMER_ID_HOLD};
 use std::cell::RefCell;
 use std::env;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,21 +72,15 @@ fn query_raw_cursor_pos() -> Option<(i32, i32)> {
         .then_some((pt.x, pt.y))
 }
 
-fn query_live_cursor_pos() -> Option<(i32, i32)> {
-    if guard::is_cursor_suppressed_by_touch() {
-        return None;
-    }
-    query_raw_cursor_pos()
-}
-
 /// Side effects that invoke Win32 APIs capable of synchronously re-entering `daemon_wnd_proc`
-/// (`SetWindowTextW`, `Shell_NotifyIconW`, `TrackPopupMenu`). Collected while `DAEMON_CTX` is
-/// borrowed mutably and flushed immediately AFTER releasing the `RefCell` borrow.
-#[derive(Default)]
+/// (`SetWindowTextW`, `Shell_NotifyIconW`, `TrackPopupMenu`). Stored as a 4-byte `Copy` bitset
+/// while `DAEMON_CTX` is borrowed mutably and flushed immediately AFTER releasing the `RefCell`.
+#[derive(Default, Clone, Copy)]
 struct DeferredWndEffects {
-    window_title: Option<String>,
-    tray_update: Option<(bool, bool, Option<String>)>,
-    tray_menu: Option<(AppConfig, Option<String>)>,
+    sync_window_title: bool,
+    sync_tray: bool,
+    tray_force_add: bool,
+    show_tray_menu: bool,
 }
 
 struct PacerCtrl {
@@ -94,15 +88,19 @@ struct PacerCtrl {
     stop: bool,
 }
 
-/// DWM VSync-locked mouse follow pacer. Sleeps on a `Condvar` at 0% CPU whenever the badge is
-/// hidden or caret-anchored; while mouse-following, wakes once per hardware DWM VSync (60–240Hz),
-/// samples the freshest cursor position, and coalesces at most one `WM_APP_MOUSE_VSYNC` per frame.
+struct PacerShared {
+    ctrl: (Mutex<PacerCtrl>, Condvar),
+    daemon_hwnd: AtomicIsize,
+    animating: AtomicBool,
+    pending_msg: AtomicBool,
+    latest_cursor: AtomicU64,
+}
+
+/// DWM VSync-locked mouse follow pacer. Lazily spawns its background thread on first mouse-follow
+/// activation (saving 1 OS thread + 1 MB virtual stack for CaretOnly users) and sleeps on a
+/// `Condvar` at 0% CPU whenever the badge is hidden or caret-anchored.
 struct MouseFollowPacer {
-    ctrl: Arc<(Mutex<PacerCtrl>, Condvar)>,
-    daemon_hwnd: Arc<AtomicIsize>,
-    animating: Arc<AtomicBool>,
-    pending_msg: Arc<AtomicBool>,
-    latest_cursor: Arc<AtomicU64>,
+    shared: Arc<PacerShared>,
     join_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -117,35 +115,40 @@ fn unpack_cursor_xy(packed: u64) -> (i32, i32) {
 }
 
 impl MouseFollowPacer {
-    fn spawn(daemon_hwnd: HWND) -> Self {
-        let ctrl = Arc::new((
-            Mutex::new(PacerCtrl {
-                active: false,
-                stop: false,
+    fn new(daemon_hwnd: HWND) -> Self {
+        Self {
+            shared: Arc::new(PacerShared {
+                ctrl: (
+                    Mutex::new(PacerCtrl {
+                        active: false,
+                        stop: false,
+                    }),
+                    Condvar::new(),
+                ),
+                daemon_hwnd: AtomicIsize::new(daemon_hwnd.0 as isize),
+                animating: AtomicBool::new(false),
+                pending_msg: AtomicBool::new(false),
+                latest_cursor: AtomicU64::new(0),
             }),
-            Condvar::new(),
-        ));
-        let daemon_hwnd = Arc::new(AtomicIsize::new(daemon_hwnd.0 as isize));
-        let animating = Arc::new(AtomicBool::new(false));
-        let pending_msg = Arc::new(AtomicBool::new(false));
-        let latest_cursor = Arc::new(AtomicU64::new(0));
+            join_handle: None,
+        }
+    }
 
-        let ctrl_bg = Arc::clone(&ctrl);
-        let hwnd_bg = Arc::clone(&daemon_hwnd);
-        let anim_bg = Arc::clone(&animating);
-        let pending_bg = Arc::clone(&pending_msg);
-        let cursor_bg = Arc::clone(&latest_cursor);
-
-        let join_handle = thread::Builder::new()
+    fn ensure_thread_spawned(&mut self) {
+        if self.join_handle.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        self.join_handle = thread::Builder::new()
             .name("input-tip-vsync".into())
             .spawn(move || {
                 let mut last_posted: Option<(i32, i32)> = None;
                 loop {
                     {
-                        let mut guard = ctrl_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = shared.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
                         while !guard.active && !guard.stop {
                             last_posted = None;
-                            guard = ctrl_bg.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            guard = shared.ctrl.1.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         if guard.stop {
                             break;
@@ -161,7 +164,7 @@ impl MouseFollowPacer {
                     }
 
                     {
-                        let guard = ctrl_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = shared.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.stop {
                             break;
                         }
@@ -172,16 +175,18 @@ impl MouseFollowPacer {
 
                     let cur = query_raw_cursor_pos();
                     let moved = cur.is_some() && cur != last_posted;
-                    let is_anim = anim_bg.load(Ordering::Acquire);
+                    let is_anim = shared.animating.load(Ordering::Acquire);
                     if !moved && !is_anim {
                         continue;
                     }
                     if let Some((mx, my)) = cur {
                         last_posted = Some((mx, my));
-                        cursor_bg.store(pack_cursor_xy(mx, my), Ordering::Release);
+                        shared
+                            .latest_cursor
+                            .store(pack_cursor_xy(mx, my), Ordering::Release);
                     }
-                    let raw = hwnd_bg.load(Ordering::Acquire);
-                    if raw != 0 && !pending_bg.swap(true, Ordering::AcqRel) {
+                    let raw = shared.daemon_hwnd.load(Ordering::Acquire);
+                    if raw != 0 && !shared.pending_msg.swap(true, Ordering::AcqRel) {
                         let dst = HWND(raw as *mut c_void);
                         let _ = unsafe {
                             PostMessageW(Some(dst), WM_APP_MOUSE_VSYNC, WPARAM(0), LPARAM(0))
@@ -190,57 +195,54 @@ impl MouseFollowPacer {
                 }
             })
             .ok();
-
-        Self {
-            ctrl,
-            daemon_hwnd,
-            animating,
-            pending_msg,
-            latest_cursor,
-            join_handle,
-        }
     }
 
-    fn set_active(&self, active: bool, animating: bool, initial_cursor: Option<(i32, i32)>) {
-        self.animating.store(animating, Ordering::Release);
+    fn set_active(&mut self, active: bool, animating: bool, initial_cursor: Option<(i32, i32)>) {
+        self.shared.animating.store(animating, Ordering::Release);
         if let Some((mx, my)) = initial_cursor {
-            self.latest_cursor
+            self.shared
+                .latest_cursor
                 .store(pack_cursor_xy(mx, my), Ordering::Release);
         }
         if !active {
-            self.pending_msg.store(false, Ordering::Release);
+            self.shared.pending_msg.store(false, Ordering::Release);
+            if self.join_handle.is_none() {
+                return;
+            }
+        } else {
+            self.ensure_thread_spawned();
         }
-        let mut guard = self.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shared.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.active != active;
         guard.active = active;
         if changed && active {
-            self.ctrl.1.notify_one();
+            self.shared.ctrl.1.notify_one();
         }
     }
 
     fn set_animating(&self, animating: bool) {
-        self.animating.store(animating, Ordering::Release);
+        self.shared.animating.store(animating, Ordering::Release);
     }
 
     fn consume_cursor(&self) -> (i32, i32) {
-        self.pending_msg.store(false, Ordering::Release);
-        unpack_cursor_xy(self.latest_cursor.load(Ordering::Acquire))
+        self.shared.pending_msg.store(false, Ordering::Release);
+        unpack_cursor_xy(self.shared.latest_cursor.load(Ordering::Acquire))
     }
 
-    fn detach_hwnd(&self) {
-        self.daemon_hwnd.store(0, Ordering::SeqCst);
+    fn detach_hwnd(&mut self) {
+        self.shared.daemon_hwnd.store(0, Ordering::SeqCst);
         self.set_active(false, false, None);
     }
 
     fn shutdown_and_join(mut self) {
-        self.daemon_hwnd.store(0, Ordering::SeqCst);
-        {
-            let mut guard = self.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active = false;
-            guard.stop = true;
-            self.ctrl.1.notify_one();
-        }
+        self.shared.daemon_hwnd.store(0, Ordering::SeqCst);
         if let Some(h) = self.join_handle.take() {
+            {
+                let mut guard = self.shared.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active = false;
+                guard.stop = true;
+                self.shared.ctrl.1.notify_one();
+            }
             let _ = h.join();
         }
     }
@@ -249,21 +251,23 @@ impl MouseFollowPacer {
 struct DaemonContext {
     hwnd: HWND,
     cfg: AppConfig,
-    compiled_anticheat: CompiledAnticheatList,
+    compiled_anticheat: Arc<CompiledAnticheatList>,
     worker_guard_cfg: Arc<RwLock<WorkerGuardConfig>>,
     hook_guard: Option<WinEventHookGuard>,
     active_watch: Option<ActiveWindowWatchGuard>,
     active_badge_fg_hwnd: isize,
     raw_input_registered: bool,
+    raw_input_paused_for_blacklist: bool,
     raw_tracker: RawInputTracker,
     last_raw_input_tick: u32,
     last_key_activity_tick: u32,
-    caps_dirty: Arc<AtomicBool>,
+    caps_dirty: Arc<AtomicU8>,
     anticheat_stopped_by: Option<String>,
     anticheat_scan_in_flight: bool,
     last_ac_scan: Instant,
     anticheat_timer_ms: u32,
     kvm_timer_on: bool,
+    caret_follow_timer_on: bool,
     tray_retry_count: u8,
     system_suspended: bool,
     last_observed_focus_hkl: Option<(isize, usize)>,
@@ -290,11 +294,45 @@ impl DaemonContext {
         self.cfg.enabled && self.anticheat_stopped_by.is_none() && !self.system_suspended
     }
 
+    fn start_caret_follow_timer(&mut self, interval_ms: u32) {
+        self.caret_follow_timer_on = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW, interval_ms, None);
+        }
+    }
+
+    fn stop_caret_follow_timer(&mut self) {
+        if !self.caret_follow_timer_on {
+            return;
+        }
+        self.caret_follow_timer_on = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
+        }
+    }
+
     fn stop_mouse_follow(&mut self) {
+        if !self.mouse_follow_active {
+            return;
+        }
         self.mouse_follow_active = false;
         self.mouse_pacer.set_active(false, false, None);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW);
+        }
+    }
+
+    fn resume_raw_input_from_blacklist(&mut self) {
+        if !self.raw_input_paused_for_blacklist {
+            return;
+        }
+        self.raw_input_paused_for_blacklist = false;
+        if self.is_monitoring_active()
+            && !self.raw_input_registered
+            && register_raw_input(self.hwnd)
+        {
+            self.raw_input_registered = true;
+            self.raw_tracker.reset();
         }
     }
 
@@ -351,9 +389,7 @@ impl DaemonContext {
         self.stop_active_overlay_watch();
         self.caret_follow_started_at = None;
         self.caret_follow_last_input_tick = None;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-        }
+        self.stop_caret_follow_timer();
     }
 
     /// Pure local kernel-table liveness check (~1us, zero cross-process IPC).
@@ -376,13 +412,13 @@ impl DaemonContext {
         self.stop_active_overlay_watch();
         self.caret_follow_started_at = None;
         self.caret_follow_last_input_tick = None;
+        self.stop_caret_follow_timer();
         unsafe {
             for tid in [
                 TIMER_ID_FOCUS_DEBOUNCE,
                 TIMER_ID_MODE_PROBE_FAST,
                 TIMER_ID_MODE_PROBE_LATE,
                 TIMER_ID_MOUSE_CHECK,
-                TIMER_ID_CARET_FOLLOW,
                 TIMER_ID_A11Y_RETRY,
                 TIMER_ID_NAV_VERIFY,
             ] {
@@ -441,8 +477,8 @@ impl DaemonContext {
         if self.last_window_title == title {
             return;
         }
-        self.last_window_title = title.clone();
-        effects.window_title = Some(title);
+        self.last_window_title = title;
+        effects.sync_window_title = true;
     }
 
     fn schedule_anticheat_scan(&mut self, force: bool) {
@@ -464,7 +500,9 @@ impl DaemonContext {
         let _ = self
             .worker
             .req_tx
-            .send(ProbeRequest::ScanAnticheat(self.compiled_anticheat.clone()));
+            .send(ProbeRequest::ScanAnticheat(Arc::clone(
+                &self.compiled_anticheat,
+            )));
     }
 
     /// Cleanly terminates the daemon AND closes any open settings window, uninstalling hooks,
@@ -475,6 +513,7 @@ impl DaemonContext {
             let _ = unregister_raw_input();
             self.raw_input_registered = false;
         }
+        self.raw_input_paused_for_blacklist = false;
         self.kill_probe_timers();
         unsafe {
             if self.anticheat_timer_ms > 0 {
@@ -519,7 +558,10 @@ impl DaemonContext {
                     newly_resumed = true;
                 }
             }
-            if !self.raw_input_registered && register_raw_input(self.hwnd).is_ok() {
+            if !self.raw_input_registered
+                && !self.raw_input_paused_for_blacklist
+                && register_raw_input(self.hwnd)
+            {
                 self.raw_input_registered = true;
                 newly_resumed = true;
             }
@@ -536,6 +578,7 @@ impl DaemonContext {
                 let _ = unregister_raw_input();
                 self.raw_input_registered = false;
             }
+            self.raw_input_paused_for_blacklist = false;
             self.raw_tracker.reset();
             let _ = self.worker.req_tx.send(ProbeRequest::SetSuspended(true));
             self.kill_probe_timers();
@@ -546,7 +589,7 @@ impl DaemonContext {
         self.sync_anticheat_timer();
         self.sync_kvm_timer();
         self.queue_window_title_if_changed(effects);
-        effects.tray_update = Some((false, self.cfg.enabled, self.anticheat_stopped_by.clone()));
+        effects.sync_tray = true;
     }
 
     fn handle_anticheat_results(&mut self, effects: &mut DeferredWndEffects) {
@@ -565,10 +608,13 @@ impl DaemonContext {
             None
         };
 
-        if effective_hit != self.anticheat_stopped_by && logger::is_enabled() {
-            logger::log_event(
+        if effective_hit == self.anticheat_stopped_by {
+            return;
+        }
+        if logger::is_enabled() {
+            logger::log_fmt(
                 "anticheat",
-                &format!(
+                format_args!(
                     "state changed: {:?} -> {:?}",
                     self.anticheat_stopped_by, effective_hit
                 ),
@@ -588,21 +634,24 @@ impl DaemonContext {
             return;
         };
         self.cfg = reloaded;
-        self.compiled_anticheat = CompiledAnticheatList::from_list(&self.cfg.anticheat_processes);
+        self.compiled_anticheat =
+            Arc::new(CompiledAnticheatList::from_list(&self.cfg.anticheat_processes));
         if let Ok(mut wg) = self.worker_guard_cfg.write() {
             *wg = WorkerGuardConfig::from_app_config(&self.cfg);
         }
+        self.raw_input_paused_for_blacklist = false;
         self.sync_runtime_state(true, true, effects);
     }
 
-    fn handle_focus_event(&mut self, event: usize, effects: &mut DeferredWndEffects) {
+    fn handle_focus_event(&mut self, event: usize) {
         if event == EVENT_SYSTEM_FOREGROUND as usize {
             // If the window that owned the visible badge already lost foreground / closed / minimized,
             // dismiss immediately in 0ms instead of waiting for debounce + cross-process UIA probe.
             if !self.overlay.is_hidden() && self.is_active_badge_window_gone() {
                 self.dismiss_overlay_immediate();
             }
-            self.sync_runtime_state(true, false, effects);
+            self.resume_raw_input_from_blacklist();
+            self.schedule_anticheat_scan(false);
         }
         if self.is_monitoring_active() {
             unsafe {
@@ -673,9 +722,7 @@ impl DaemonContext {
                 ) {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_fast(self.hwnd);
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 }
             }
             RawInputAction::EnterKey => {
@@ -685,9 +732,7 @@ impl DaemonContext {
                 ) {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_fast(self.hwnd);
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 } else {
                     // When hide_on_typing is off, Enter may still submit a form / navigate away.
                     self.schedule_visible_nav_verify(40);
@@ -743,8 +788,8 @@ impl DaemonContext {
                     }
                 } else {
                     self.tray_retry_count += 1;
-                    effects.tray_update =
-                        Some((true, self.cfg.enabled, self.anticheat_stopped_by.clone()));
+                    effects.sync_tray = true;
+                    effects.tray_force_add = true;
                 }
             }
             TIMER_ID_ANTICHEAT_CHECK => {
@@ -789,9 +834,7 @@ impl DaemonContext {
             TIMER_ID_CARET_FOLLOW => {
                 if !self.is_monitoring_active() {
                     self.caret_follow_started_at = None;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 } else if !self.overlay.is_hidden() && self.is_active_badge_window_gone() {
                     self.dismiss_overlay_immediate();
                     self.state_machine.on_active_window_vanished();
@@ -815,9 +858,7 @@ impl DaemonContext {
                     }
                 } else {
                     self.caret_follow_started_at = None;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 }
             }
             TIMER_ID_MOUSE_FOLLOW => {
@@ -873,6 +914,25 @@ impl DaemonContext {
             let trigger = snap.trigger;
             let snap_fg_hwnd = snap.fg_hwnd;
             let snap_focus_hwnd = snap.focus_hwnd;
+            if trigger != TriggerKind::Preview {
+                let is_blacklisted = self.cfg.is_process_blacklisted(&snap.process_name);
+                if is_blacklisted {
+                    // Unregister Raw Input while a blacklisted process owns the foreground window
+                    // (0 wakeups/sec on 1000Hz–8000Hz mice in CS2/Valorant/Apex). Re-check live
+                    // GetForegroundWindow() to avoid racing an Alt-Tab that happened mid-probe.
+                    if snap_fg_hwnd != 0
+                        && HWND(snap_fg_hwnd as *mut c_void) == unsafe { GetForegroundWindow() }
+                        && self.raw_input_registered
+                    {
+                        let _ = unregister_raw_input();
+                        self.raw_input_registered = false;
+                        self.raw_input_paused_for_blacklist = true;
+                        self.raw_tracker.reset();
+                    }
+                } else if self.raw_input_paused_for_blacklist {
+                    self.resume_raw_input_from_blacklist();
+                }
+            }
             if trigger != TriggerKind::CaretFollow {
                 if (snap.is_editable || snap.is_fullscreen) && snap.focus_hwnd != 0 {
                     let hkl = query_keyboard_layout_hkl(HWND(snap.focus_hwnd as *mut c_void));
@@ -886,7 +946,13 @@ impl DaemonContext {
                     let _ = SetTimer(Some(self.hwnd), TIMER_ID_A11Y_RETRY, 180, None);
                 }
             }
-            let cursor_pos = query_live_cursor_pos();
+            let cursor_pos = if self.cfg.anchor_target.allows_mouse_fallback()
+                || trigger == TriggerKind::Preview
+            {
+                guard::query_live_cursor_pos()
+            } else {
+                None
+            };
             let action = self.state_machine.on_snapshot(
                 snap,
                 &self.cfg,
@@ -895,7 +961,32 @@ impl DaemonContext {
             );
             self.sync_kvm_timer();
             if logger::is_enabled() {
-                logger::log_event("action", &format!("{action:?}"));
+                match action {
+                    StateAction::ShowBadge {
+                        status,
+                        rect,
+                        anchor_mode,
+                        ..
+                    } => logger::log_fmt(
+                        "action",
+                        format_args!(
+                            "Show({status:?}, {anchor_mode:?}, {},{}..{},{})",
+                            rect.left, rect.top, rect.right, rect.bottom
+                        ),
+                    ),
+                    StateAction::RelocateBadge { rect, .. } => logger::log_fmt(
+                        "action",
+                        format_args!(
+                            "Relocate({},{}..{},{})",
+                            rect.left, rect.top, rect.right, rect.bottom
+                        ),
+                    ),
+                    StateAction::DeferPrompt => logger::log_event("action", "DeferPrompt"),
+                    StateAction::FadeOutNormal => logger::log_event("action", "FadeOutNormal"),
+                    StateAction::FadeOutFast => logger::log_event("action", "FadeOutFast"),
+                    StateAction::HideImmediate => logger::log_event("action", "HideImmediate"),
+                    StateAction::None => logger::log_event("action", "None"),
+                }
             }
             match action {
                 StateAction::ShowBadge {
@@ -933,9 +1024,7 @@ impl DaemonContext {
                             self.stop_mouse_follow();
                             self.caret_follow_started_at = Some(Instant::now());
                             self.caret_follow_last_input_tick = query_last_input_tick();
-                            unsafe {
-                                let _ = SetTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW, 85, None);
-                            }
+                            self.start_caret_follow_timer(85);
                         }
                         BadgeAnchorMode::Mouse => {
                             self.mouse_follow_active = true;
@@ -945,8 +1034,8 @@ impl DaemonContext {
                                 self.overlay.is_animating(),
                                 cursor_pos,
                             );
+                            self.stop_caret_follow_timer();
                             unsafe {
-                                let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
                                 // Low-frequency liveness/touch-suppression check; movement and
                                 // fade animation run locked to DWM VSync via `mouse_pacer`.
                                 let _ = SetTimer(Some(self.hwnd), TIMER_ID_MOUSE_FOLLOW, 120, None);
@@ -961,22 +1050,18 @@ impl DaemonContext {
                     self.overlay
                         .relocate_to(rect, &self.cfg, full_monitor_clamp);
                 }
-                StateAction::DeferPrompt => unsafe {
-                    let _ = SetTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW, 75, None);
-                },
+                StateAction::DeferPrompt => {
+                    self.start_caret_follow_timer(75);
+                }
                 StateAction::FadeOutNormal => {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_normal(self.hwnd);
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 }
                 StateAction::FadeOutFast => {
                     self.stop_mouse_follow();
                     self.overlay.fade_out_fast(self.hwnd);
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_ID_CARET_FOLLOW);
-                    }
+                    self.stop_caret_follow_timer();
                 }
                 StateAction::HideImmediate => {
                     self.dismiss_overlay_immediate();
@@ -1046,9 +1131,10 @@ impl DaemonContext {
             // Clear stale timers, reset input state, and refresh focus after waking from sleep.
             0x0007 | 0x0012 => {
                 self.system_suspended = false;
+                self.raw_input_paused_for_blacklist = false;
                 self.kill_probe_timers();
                 self.raw_tracker.reset();
-                self.caps_dirty.store(true, Ordering::Release);
+                self.caps_dirty.fetch_or(CAPS_DIRTY_CAPS, Ordering::Release);
                 self.last_observed_focus_hkl = None;
                 self.state_machine.reset();
                 self.overlay.hide_immediate(self.hwnd);
@@ -1153,7 +1239,7 @@ fn run_daemon(args: &[String]) {
         // Keep HKCU\Run pointing to the active executable path after upgrades or folder moves.
         sync_autostart(true);
     }
-    let compiled_anticheat = CompiledAnticheatList::from_list(&cfg.anticheat_processes);
+    let compiled_anticheat = Arc::new(CompiledAnticheatList::from_list(&cfg.anticheat_processes));
     let initial_ac = if cfg.enabled && cfg.is_anticheat_guard_enabled() {
         compiled_anticheat.detect_running()
     } else {
@@ -1198,7 +1284,7 @@ fn run_daemon(args: &[String]) {
         return;
     };
 
-    let Ok(overlay) = BadgeOverlay::new() else {
+    let Some(overlay) = BadgeOverlay::new() else {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -1206,7 +1292,7 @@ fn run_daemon(args: &[String]) {
     };
     let worker_guard_cfg = Arc::new(RwLock::new(WorkerGuardConfig::from_app_config(&cfg)));
     let now_tick = unsafe { GetTickCount() };
-    let caps_dirty = Arc::new(AtomicBool::new(true));
+    let caps_dirty = Arc::new(AtomicU8::new(CAPS_DIRTY_CAPS));
     let start_suspended = !cfg.enabled || initial_ac.is_some();
     let worker = spawn_caret_worker(
         hwnd,
@@ -1214,7 +1300,7 @@ fn run_daemon(args: &[String]) {
         caps_dirty.clone(),
         start_suspended,
     );
-    let mouse_pacer = MouseFollowPacer::spawn(hwnd);
+    let mouse_pacer = MouseFollowPacer::new(hwnd);
     let tray = tray::TrayIcon::new(hwnd, cfg.enabled, initial_ac.as_deref());
     if !tray.is_added() {
         unsafe {
@@ -1224,7 +1310,7 @@ fn run_daemon(args: &[String]) {
 
     let (hook_guard, raw_input_registered) = if !start_suspended {
         let hg = WinEventHookGuard::install(hwnd);
-        let ri = register_raw_input(hwnd).is_ok();
+        let ri = register_raw_input(hwnd);
         let _ = worker.req_tx.send(ProbeRequest::FocusChanged);
         (hg, ri)
     } else {
@@ -1241,6 +1327,7 @@ fn run_daemon(args: &[String]) {
         active_watch: None,
         active_badge_fg_hwnd: 0,
         raw_input_registered,
+        raw_input_paused_for_blacklist: false,
         raw_tracker: RawInputTracker::new(),
         last_raw_input_tick: now_tick,
         last_key_activity_tick: 0,
@@ -1250,6 +1337,7 @@ fn run_daemon(args: &[String]) {
         last_ac_scan: Instant::now(),
         anticheat_timer_ms: 0,
         kvm_timer_on: false,
+        caret_follow_timer_on: false,
         tray_retry_count: 0,
         system_suspended: false,
         last_observed_focus_hkl: None,
@@ -1294,9 +1382,12 @@ fn run_daemon(args: &[String]) {
 
     let mut msg = MSG::default();
     // Strictly check `> 0` so a Win32 `-1` error never triggers a 100% CPU infinite loop.
+    // Skip `TranslateMessage` on `WM_INPUT` (high-rate 1000Hz–8000Hz mouse packets never need WM_CHAR).
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         unsafe {
-            let _ = TranslateMessage(&msg);
+            if msg.message != WM_INPUT {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -1338,10 +1429,20 @@ fn set_window_title_raw(hwnd: HWND, title: &str) {
 }
 
 fn flush_deferred_effects(hwnd: HWND, effects: DeferredWndEffects) {
-    if let Some(title) = effects.window_title {
-        set_window_title_raw(hwnd, &title);
+    if !effects.sync_window_title && !effects.sync_tray && !effects.show_tray_menu {
+        return;
     }
-    if let Some((force_add, enabled, ac_hit)) = effects.tray_update {
+    if effects.sync_window_title {
+        let title = DAEMON_CTX.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|c| c.last_window_title.clone()))
+        });
+        if let Some(title) = title {
+            set_window_title_raw(hwnd, &title);
+        }
+    }
+    if effects.sync_tray {
         let added = DAEMON_CTX.with(|cell| {
             let Ok(mut borrow) = cell.try_borrow_mut() else {
                 return true;
@@ -1349,7 +1450,11 @@ fn flush_deferred_effects(hwnd: HWND, effects: DeferredWndEffects) {
             let Some(ctx) = borrow.as_mut() else {
                 return true;
             };
-            ctx.tray.add_or_update(force_add, enabled, ac_hit.as_deref())
+            ctx.tray.add_or_update(
+                effects.tray_force_add,
+                ctx.cfg.enabled,
+                ctx.anticheat_stopped_by.as_deref(),
+            )
         });
         if added {
             unsafe {
@@ -1357,8 +1462,15 @@ fn flush_deferred_effects(hwnd: HWND, effects: DeferredWndEffects) {
             }
         }
     }
-    if let Some((cfg, ac_hit)) = effects.tray_menu {
-        tray::show_tray_context_menu(hwnd, &cfg, ac_hit.as_deref());
+    if effects.show_tray_menu {
+        let menu_data = DAEMON_CTX.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|c| (c.cfg.clone(), c.anticheat_stopped_by.clone())))
+        });
+        if let Some((cfg, ac_hit)) = menu_data {
+            tray::show_tray_context_menu(hwnd, &cfg, ac_hit.as_deref());
+        }
     }
 }
 
@@ -1368,6 +1480,29 @@ unsafe extern "system" fn daemon_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Fast-path the highest-frequency messages (1000Hz–8000Hz WM_INPUT and 60–240Hz VSync)
+    // before touching dynamic IPC checks or deferred side-effect flags.
+    if msg == WM_INPUT {
+        DAEMON_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut()
+                && let Some(ctx) = borrow.as_mut()
+            {
+                ctx.handle_raw_input(lparam);
+            }
+        });
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    if msg == WM_APP_MOUSE_VSYNC {
+        DAEMON_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut()
+                && let Some(ctx) = borrow.as_mut()
+            {
+                ctx.handle_mouse_vsync();
+            }
+        });
+        return LRESULT(0);
+    }
+
     let mut effects = DeferredWndEffects::default();
 
     let handled = DAEMON_CTX.with(|cell| -> Option<LRESULT> {
@@ -1409,13 +1544,14 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
 
         if msg == ctx.tray.msg_taskbar_created && ctx.tray.msg_taskbar_created != 0 {
-            effects.tray_update = Some((true, ctx.cfg.enabled, ctx.anticheat_stopped_by.clone()));
+            effects.sync_tray = true;
+            effects.tray_force_add = true;
             return Some(LRESULT(0));
         }
 
         match msg {
             WM_APP_WIN_FOCUS_EVENT => {
-                ctx.handle_focus_event(wparam.0, &mut effects);
+                ctx.handle_focus_event(wparam.0);
                 Some(LRESULT(0))
             }
             WM_APP_OVERLAY_WATCH => {
@@ -1425,14 +1561,6 @@ unsafe extern "system" fn daemon_wnd_proc(
             WM_APP_ANTICHEAT_RESULT => {
                 ctx.handle_anticheat_results(&mut effects);
                 Some(LRESULT(0))
-            }
-            WM_APP_MOUSE_VSYNC => {
-                ctx.handle_mouse_vsync();
-                Some(LRESULT(0))
-            }
-            WM_INPUT => {
-                ctx.handle_raw_input(lparam);
-                None // Let DefWindowProcW clean up WM_INPUT
             }
             WM_TIMER => {
                 ctx.handle_timer(wparam.0, &mut effects);
@@ -1447,8 +1575,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                 if event == WM_LBUTTONUP {
                     tray::spawn_settings_subprocess();
                 } else if event == WM_RBUTTONUP {
-                    effects.tray_menu =
-                        Some((ctx.cfg.clone(), ctx.anticheat_stopped_by.clone()));
+                    effects.show_tray_menu = true;
                 }
                 Some(LRESULT(0))
             }

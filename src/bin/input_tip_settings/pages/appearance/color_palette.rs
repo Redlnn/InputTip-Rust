@@ -75,6 +75,107 @@ pub(crate) const COLOR_SWATCHES: [[u8; 3]; 12] = [
     [24, 28, 36],
 ];
 
+fn build_color_picker_popover_content(
+    slot: ColorSlot,
+    slot_rgb: Memo<[u8; 3]>,
+    store: ConfigStore,
+) -> AnyElement {
+    let swatches: Vec<AnyElement> = COLOR_SWATCHES
+        .into_iter()
+        .map(|sw| {
+            nsh_base::color_swatch()
+                .color(Some(rgb_to_hsla(sw)))
+                .app_class(cls("size-5 rounded-sm border border-border cursor-pointer"))
+                .into_element()
+        })
+        .collect();
+
+    let picker_body = view()
+        .flex_col()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .app_class(cls("border-border"))
+                                .bg(move || rgb_col(slot_rgb.get())),
+                        )
+                        .child(
+                            text(slot.label())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .app_class(cls("text-xs text-foreground")),
+                        ),
+                )
+                .child(
+                    text(move || format_hex(slot_rgb.get()))
+                        .app_class(cls("text-xs font-mono text-muted-foreground")),
+                ),
+        )
+        .child(
+            nsh_base::color_area()
+                .app_class(cls("w-full h-36 rounded-md"))
+                .panel_class(cls("rounded-md border border-border"))
+                .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
+                .fill_thumb(true),
+        )
+        .child(
+            nsh_base::color_slider()
+                .color_space(ColorSpace::Hsb)
+                .channel(ColorChannel::Hue)
+                .app_class(cls("w-full h-5 flex items-center"))
+                .track_class(cls("h-3 w-full rounded-full"))
+                .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
+                .fill_thumb(true),
+        )
+        .child(view().flex_row().flex_wrap().gap_1p5().children(swatches))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(text("HEX").app_class(cls("text-xs text-muted-foreground shrink-0")))
+                .child(
+                    nsh_base::color_field()
+                        .format(ColorFormat::Hex)
+                        .app_class(cls(
+                            "h-8 flex-1 rounded-md border border-input \
+                             bg-transparent px-2.5 text-xs font-mono text-foreground",
+                        )),
+                ),
+        );
+
+    ui::popover_content()
+        .app_class(cls("w-64 p-3"))
+        .child(
+            nsh_base::color_picker()
+                .value(move || Some(rgb_to_hsla(slot_rgb.get())))
+                .on_change(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::Change(hsla, _) = e {
+                        store.preview(|c| slot.set(c, hsla_to_rgb(*hsla)));
+                    }
+                })
+                .on_change_end(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::ChangeEnd(hsla, _) = e {
+                        store.commit(|c| slot.set(c, hsla_to_rgb(*hsla)));
+                    }
+                })
+                .child(picker_body),
+        )
+        .into_element()
+}
+
 /// Floating popover color picker using NSH's built-in `ui::popover()` + `nsh_base::color_picker()`.
 pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
     let cfg_sig = store.cfg;
@@ -85,6 +186,9 @@ pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
         .into_iter()
         .map(|slot| {
             let slot_rgb = computed(move || cfg_sig.with(|c| slot.get(c)));
+            // Lazily mount the 12 swatches + color area/slider/field only once a user opens
+            // this chip's popover (saves building 72 swatches + 6 color pickers on page load).
+            let has_opened = signal(false);
             let trigger = view()
                 .flex_row()
                 .items_center()
@@ -120,105 +224,20 @@ pub(crate) fn build_color_palette_card(store: ConfigStore) -> AnyElement {
                         ),
                 );
 
-            let swatches: Vec<AnyElement> = COLOR_SWATCHES
-                .into_iter()
-                .map(|sw| {
-                    nsh_base::color_swatch()
-                        .color(Some(rgb_to_hsla(sw)))
-                        .app_class(cls("size-5 rounded-sm border border-border cursor-pointer"))
-                        .into_element()
-                })
-                .collect();
-
-            let picker_body = view()
-                .flex_col()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .app_class(cls("border-border"))
-                                        .bg(move || rgb_col(slot_rgb.get())),
-                                )
-                                .child(
-                                    text(slot.label())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .app_class(cls("text-xs text-foreground")),
-                                ),
-                        )
-                        .child(
-                            text(move || format_hex(slot_rgb.get()))
-                                .app_class(cls("text-xs font-mono text-muted-foreground")),
-                        ),
-                )
-                .child(
-                    nsh_base::color_area()
-                        .app_class(cls("w-full h-36 rounded-md"))
-                        .panel_class(cls("rounded-md border border-border"))
-                        .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
-                        .fill_thumb(true),
-                )
-                .child(
-                    nsh_base::color_slider()
-                        .color_space(ColorSpace::Hsb)
-                        .channel(ColorChannel::Hue)
-                        .app_class(cls("w-full h-5 flex items-center"))
-                        .track_class(cls("h-3 w-full rounded-full"))
-                        .thumb_class(cls("size-4 rounded-full border-2 border-white shadow-md"))
-                        .fill_thumb(true),
-                )
-                .child(view().flex_row().flex_wrap().gap_1p5().children(swatches))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text("HEX").app_class(cls("text-xs text-muted-foreground shrink-0")),
-                        )
-                        .child(
-                            nsh_base::color_field()
-                                .format(ColorFormat::Hex)
-                                .app_class(cls(
-                                    "h-8 flex-1 rounded-md border border-input \
-                                     bg-transparent px-2.5 text-xs font-mono text-foreground",
-                                )),
-                        ),
-                );
-
             ui::popover()
                 .side(Placement::Top)
                 .align(Align::Start)
                 .trigger(trigger)
-                .child(
-                    ui::popover_content().app_class(cls("w-64 p-3")).child(
-                        nsh_base::color_picker()
-                            .value(move || Some(rgb_to_hsla(slot_rgb.get())))
-                            .on_change(move |e: &ColorPickerEvent| {
-                                if let ColorPickerEvent::Change(hsla, _) = e {
-                                    store.preview(|c| slot.set(c, hsla_to_rgb(*hsla)));
-                                }
-                            })
-                            .on_change_end(move |e: &ColorPickerEvent| {
-                                if let ColorPickerEvent::ChangeEnd(hsla, _) = e {
-                                    store.commit(|c| slot.set(c, hsla_to_rgb(*hsla)));
-                                }
-                            })
-                            .child(picker_body),
-                    ),
-                )
+                .on_open_change(move |open: &bool| {
+                    if *open && !has_opened.get_untracked() {
+                        has_opened.set(true);
+                    }
+                })
+                .child(dynamic(move || {
+                    has_opened
+                        .get()
+                        .then(|| build_color_picker_popover_content(slot, slot_rgb, store))
+                }))
                 .into_element()
         })
         .collect();

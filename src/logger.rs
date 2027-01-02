@@ -37,10 +37,14 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn log_event(tag: &str, detail: &str) {
+    log_fmt(tag, format_args!("{detail}"));
+}
+
+pub fn log_fmt(tag: &str, args: std::fmt::Arguments<'_>) {
     if let Some(st) = LOGGER.get() {
         let ms = st.start.elapsed().as_millis();
         if let Ok(mut f) = st.file.lock() {
-            let _ = writeln!(f, "[{ms:>7}ms] [{tag}] {detail}");
+            let _ = writeln!(f, "[{ms:>7}ms] [{tag}] {args}");
             let _ = f.flush();
         }
     }

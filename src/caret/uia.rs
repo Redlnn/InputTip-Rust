@@ -1,6 +1,8 @@
-use super::win32::{extract_msaa_caret, rect_within_bounds};
+use super::win32::{LazyChromiumRenderHwnd, extract_msaa_caret, rect_within_bounds};
 use input_tip::config::WM_APP_WIN_FOCUS_EVENT;
 use input_tip::state_machine::ScreenRect;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{self, null_mut};
@@ -14,7 +16,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
@@ -86,6 +88,34 @@ fn scaled_margin(dpi_scale: f32, base_px: f32) -> i32 {
     (base_px * dpi_scale.max(1.0)).round() as i32
 }
 
+pub(super) type WpfCaretQueryCache =
+    OnceCell<Option<(IUIAutomationCacheRequest, IUIAutomationCondition)>>;
+
+#[inline]
+fn bstr_to_cow<'a>(bstr: Option<&BSTR>, buf: &'a mut [u8; 128]) -> Cow<'a, str> {
+    let Some(b) = bstr else {
+        return Cow::Borrowed("");
+    };
+    let units: &[u16] = b;
+    if units.len() <= buf.len() && units.iter().all(|&u| u <= 0x7F) {
+        for (dst, &u) in buf[..units.len()].iter_mut().zip(units.iter()) {
+            *dst = u as u8;
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..units.len()]) {
+            return Cow::Borrowed(s);
+        }
+    }
+    Cow::Owned(String::from_utf16_lossy(units))
+}
+
+#[inline]
+fn bstr_ends_with_newline(b: &BSTR) -> bool {
+    let units: &[u16] = b;
+    units
+        .last()
+        .is_some_and(|&c| c == b'\n' as u16 || c == b'\r' as u16)
+}
+
 pub(super) struct UiaProbeInput<'a> {
     pub focus_hwnd: HWND,
     pub win32_class: &'a str,
@@ -95,8 +125,9 @@ pub(super) struct UiaProbeInput<'a> {
     pub prefer_uia: bool,
     pub dpi_scale: f32,
     pub is_shell_search: bool,
+    pub check_terminal_prompt: bool,
     pub raw_gui_caret: Option<ScreenRect>,
-    pub chromium_render_hwnd: Option<HWND>,
+    pub chromium_render_hwnd: &'a mut LazyChromiumRenderHwnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -226,7 +257,8 @@ fn classify_uia_editable_and_terminal(
 pub(super) fn probe_uia_focused_element(
     uia: &IUIAutomation,
     cache_req: &IUIAutomationCacheRequest,
-    input: &UiaProbeInput<'_>,
+    wpf_caret_query: &WpfCaretQueryCache,
+    input: &mut UiaProbeInput<'_>,
 ) -> UiaProbeOutcome {
     let mut out = UiaProbeOutcome::default();
     let Ok(el) = (unsafe { uia.GetFocusedElementBuildCache(cache_req) }) else {
@@ -239,20 +271,20 @@ pub(super) fn probe_uia_focused_element(
         .unwrap_or(false);
 
     let ctrl_type = unsafe { el.CachedControlType() }.unwrap_or_default();
-    let uia_cls = unsafe { el.CachedClassName() }
-        .map(|b| String::from_utf16_lossy(&b))
-        .unwrap_or_default();
-    let auto_id = unsafe { el.CachedAutomationId() }
-        .map(|b| String::from_utf16_lossy(&b))
-        .unwrap_or_default();
-    let framework_id = unsafe { el.CachedFrameworkId() }
-        .map(|b| String::from_utf16_lossy(&b))
-        .unwrap_or_default();
+    let uia_cls_bstr = unsafe { el.CachedClassName() }.ok();
+    let auto_id_bstr = unsafe { el.CachedAutomationId() }.ok();
+    let framework_id_bstr = unsafe { el.CachedFrameworkId() }.ok();
+    let mut uia_cls_buf = [0u8; 128];
+    let mut auto_id_buf = [0u8; 128];
+    let mut framework_id_buf = [0u8; 128];
+    let uia_cls = bstr_to_cow(uia_cls_bstr.as_ref(), &mut uia_cls_buf);
+    let auto_id = bstr_to_cow(auto_id_bstr.as_ref(), &mut auto_id_buf);
+    let framework_id = bstr_to_cow(framework_id_bstr.as_ref(), &mut framework_id_buf);
 
     out.chromium_a11y_state = classify_chromium_a11y_state(ctrl_type, &uia_cls, &framework_id);
     out.ctrl_type = ctrl_type.0;
     if crate::logger::is_enabled() {
-        out.uia_class = uia_cls.clone();
+        out.uia_class = uia_cls.as_ref().to_string();
     }
 
     let br_raw = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
@@ -342,7 +374,7 @@ pub(super) fn probe_uia_focused_element(
     if !skip_uia_caret && out.caret.is_none() {
         out.msaa_tried_focus_and_render = true;
         let candidate = extract_msaa_caret(input.focus_hwnd).or_else(|| {
-            input.chromium_render_hwnd.and_then(|rh| {
+            input.chromium_render_hwnd.get().and_then(|rh| {
                 let mc = extract_msaa_caret(rh);
                 if mc.is_some() {
                     msaa_render_caret = mc;
@@ -402,7 +434,8 @@ pub(super) fn probe_uia_focused_element(
     );
 
     // Detect cold-starting terminal where shell prompt hasn't printed on the cursor's line yet!
-    if is_terminal_cls {
+    // Skipped on CaretFollow ticks where we only need caret geometry (saves 2 cross-process COM RPCs).
+    if input.check_terminal_prompt && is_terminal_cls {
         let resolved_term_caret = if input.prefer_uia {
             out.caret.or(valid_gui_in_el).or(out.msaa_caret)
         } else {
@@ -430,7 +463,7 @@ pub(super) fn probe_uia_focused_element(
         && input.win32_class.starts_with("HwndWrapper[")
         && (ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_DocumentControlTypeId)
     {
-        wpf_caret = find_wpf_caret(uia, &el);
+        wpf_caret = find_wpf_caret(uia, wpf_caret_query, &el);
     }
     if wpf_caret.is_some() {
         out.caret = wpf_caret;
@@ -516,11 +549,7 @@ fn extract_range_rect(
         let backward_is_newline = expanded_backward
             && unsafe { cloned.GetText(4) }
                 .ok()
-                .map(|b| {
-                    let s = String::from_utf16_lossy(&b);
-                    s.ends_with('\n') || s.ends_with('\r')
-                })
-                .unwrap_or(false);
+                .is_some_and(|b| bstr_ends_with_newline(&b));
         if !backward_is_newline
             && let Ok(psa) = unsafe { cloned.GetBoundingRectangles() }
             && let Some(r) = safearray_rect(psa, expanded_backward, Some(3.2), None)
@@ -540,11 +569,7 @@ fn extract_range_rect(
     {
         let prev_is_newline = unsafe { cloned.GetText(4) }
             .ok()
-            .map(|b| {
-                let s = String::from_utf16_lossy(&b);
-                s.ends_with('\n') || s.ends_with('\r')
-            })
-            .unwrap_or(false);
+            .is_some_and(|b| bstr_ends_with_newline(&b));
         if !prev_is_newline
             && let Ok(psa) = unsafe { cloned.GetBoundingRectangles() }
             && let Some(r) = safearray_rect(psa, true, Some(3.5), None)
@@ -708,8 +733,7 @@ fn is_line_before_caret_empty(caret_range: &IUIAutomationTextRange) -> Option<bo
         return Some(true);
     }
     let bstr = unsafe { cloned.GetText(4) }.ok()?;
-    let s = String::from_utf16_lossy(&bstr);
-    Some(s.is_empty() || s.ends_with('\n') || s.ends_with('\r'))
+    Some(bstr.is_empty() || bstr_ends_with_newline(&bstr))
 }
 
 fn is_text_range_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
@@ -725,7 +749,7 @@ fn is_text_range_empty(caret_range: &IUIAutomationTextRange) -> Option<bool> {
         return None;
     }
     let bstr = unsafe { cloned.GetText(2) }.ok()?;
-    Some(String::from_utf16_lossy(&bstr).is_empty())
+    Some(bstr.is_empty())
 }
 
 /// Synthesizes a caret anchor inside a focused UIA `Edit` box when all real caret APIs
@@ -804,18 +828,27 @@ fn synthesize_edit_box_caret(
     rect.is_valid().then_some(rect)
 }
 
-fn find_wpf_caret(uia: &IUIAutomation, focused_el: &IUIAutomationElement) -> Option<ScreenRect> {
+fn find_wpf_caret(
+    uia: &IUIAutomation,
+    wpf_caret_query: &WpfCaretQueryCache,
+    focused_el: &IUIAutomationElement,
+) -> Option<ScreenRect> {
+    let (cache, cond) = wpf_caret_query
+        .get_or_init(|| unsafe {
+            let cache = uia.CreateCacheRequest().ok()?;
+            let raw_cond = uia.RawViewCondition().ok()?;
+            let _ = cache.SetTreeFilter(&raw_cond);
+            let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+            let val = VARIANT::from(BSTR::from("WpfCaret"));
+            let cond = uia
+                .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
+                .ok()?;
+            Some((cache, cond))
+        })
+        .as_ref()?;
     unsafe {
-        let cache = uia.CreateCacheRequest().ok()?;
-        let raw_cond = uia.RawViewCondition().ok()?;
-        let _ = cache.SetTreeFilter(&raw_cond);
-        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
-        let val = VARIANT::from(BSTR::from("WpfCaret"));
-        let cond = uia
-            .CreatePropertyCondition(UIA_ClassNamePropertyId, &val)
-            .ok()?;
         let caret_el = focused_el
-            .FindFirstBuildCache(TreeScope_Descendants, &cond, &cache)
+            .FindFirstBuildCache(TreeScope_Descendants, cond, cache)
             .ok()?;
         let rc = caret_el.CachedBoundingRectangle().ok()?;
         let h = rc.bottom.saturating_sub(rc.top);

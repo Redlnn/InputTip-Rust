@@ -39,6 +39,7 @@ pub(super) struct ShadowScratch {
     mask: Vec<f32>,
     horiz: Vec<f32>,
     kernel: Vec<f32>,
+    row_acc: Vec<f32>,
 }
 
 /// Premultiplied BGRA SrcOver pixel blend directly into a 32-bit top-down DIB.
@@ -48,31 +49,36 @@ pub(super) fn blend_over(dst: &mut u32, r: u8, g: u8, b: u8, a: f32) {
         return;
     }
     let src_a = a.min(1.0);
-    let sr = (r as f32 / 255.0) * src_a;
-    let sg = (g as f32 / 255.0) * src_a;
-    let sb = (b as f32 / 255.0) * src_a;
-
     if src_a >= 0.9995 {
         *dst = (255u32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         return;
     }
 
     let cur = *dst;
-    let da = ((cur >> 24) & 0xFF) as f32 / 255.0;
-    let dr = ((cur >> 16) & 0xFF) as f32 / 255.0;
-    let dg = ((cur >> 8) & 0xFF) as f32 / 255.0;
-    let db = (cur & 0xFF) as f32 / 255.0;
+    if cur == 0 {
+        let oa = (src_a * 255.0).round() as u32;
+        let or = ((r as f32) * src_a).round() as u32;
+        let og = ((g as f32) * src_a).round() as u32;
+        let ob = ((b as f32) * src_a).round() as u32;
+        *dst = (oa << 24) | (or.min(oa) << 16) | (og.min(oa) << 8) | ob.min(oa);
+        return;
+    }
+
+    let da = ((cur >> 24) & 0xFF) as f32;
+    let dr = ((cur >> 16) & 0xFF) as f32;
+    let dg = ((cur >> 8) & 0xFF) as f32;
+    let db = (cur & 0xFF) as f32;
 
     let inv = 1.0 - src_a;
-    let oa = (src_a + da * inv).clamp(0.0, 1.0);
-    let or = (sr + dr * inv).clamp(0.0, oa);
-    let og = (sg + dg * inv).clamp(0.0, oa);
-    let ob = (sb + db * inv).clamp(0.0, oa);
+    let oa = (src_a * 255.0 + da * inv).clamp(0.0, 255.0);
+    let or = ((r as f32) * src_a + dr * inv).clamp(0.0, oa);
+    let og = ((g as f32) * src_a + dg * inv).clamp(0.0, oa);
+    let ob = ((b as f32) * src_a + db * inv).clamp(0.0, oa);
 
-    *dst = (((oa * 255.0).round() as u32) << 24)
-        | (((or * 255.0).round() as u32) << 16)
-        | (((og * 255.0).round() as u32) << 8)
-        | ((ob * 255.0).round() as u32);
+    *dst = ((oa.round() as u32) << 24)
+        | ((or.round() as u32) << 16)
+        | ((og.round() as u32) << 8)
+        | (ob.round() as u32);
 }
 
 /// Signed distance to an axis-aligned rounded rectangle centered at `(cx, cy)` with
@@ -82,7 +88,9 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) 
     let r = r.min(hx).min(hy).max(0.0);
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
 }
 
 /// Signed distance to a closed triangle `(a, b, c)`. Negative inside, positive outside.
@@ -181,10 +189,23 @@ pub(super) fn draw_stroked_rrect(
     let x1 = (rect.right.ceil() as i32 + 1).min(surf.w);
     let y1 = (rect.bottom.ceil() as i32 + 1).min(surf.h);
 
+    // Strictly interior band where stroke coverage is guaranteed 0.0 (skips ~70% of pixels).
+    let eff_r = if radius <= 0.5 { 0.0 } else { radius };
+    let mid_y_min = rect.top + eff_r.max(stroke) + 1.0;
+    let mid_y_max = rect.bottom - eff_r.max(stroke) - 1.0;
+    let skip_x0 = (rect.left + stroke + 1.0).ceil() as i32;
+    let skip_x1 = (rect.right - stroke - 1.0).floor() as i32;
+
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let row = (y * surf.w) as usize;
-        for x in x0..x1 {
+        let can_skip_mid = py >= mid_y_min && py <= mid_y_max && skip_x0 < skip_x1;
+        let mut x = x0;
+        while x < x1 {
+            if can_skip_mid && x == skip_x0 {
+                x = skip_x1;
+                continue;
+            }
             let px = x as f32 + 0.5;
             let d = sd_rounded_box(px, py, cx, cy, hx, hy, mid_r).abs() - hs;
             let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -197,6 +218,7 @@ pub(super) fn draw_stroked_rrect(
                     cov * alpha,
                 );
             }
+            x += 1;
         }
     }
 }
@@ -274,7 +296,7 @@ pub(super) fn draw_soft_shadow(
         *v *= inv_ksum;
     }
 
-    // 3. Horizontal 1D Gaussian pass (only over rows touched by the caster mask).
+    // 3. Horizontal 1D Gaussian pass (only over rows and non-zero mask columns).
     scratch.horiz.clear();
     scratch.horiz.resize(total, 0.0);
     let hx0 = mx0.saturating_sub(kr);
@@ -285,41 +307,51 @@ pub(super) fn draw_soft_shadow(
         let src_row = &scratch.mask[row..row + w];
         let dst_row = &mut scratch.horiz[row..row + w];
         for (x, out_px) in dst_row.iter_mut().enumerate().take(hx1).skip(hx0) {
-            let mut acc = src_row[x] * kernel[0];
-            for (d, &kw) in kernel.iter().enumerate().skip(1) {
-                let left = if x >= d { src_row[x - d] } else { 0.0 };
-                let right = if x + d < w { src_row[x + d] } else { 0.0 };
-                acc += (left + right) * kw;
+            let sx0 = x.saturating_sub(kr).max(mx0);
+            let sx1 = (x + kr + 1).min(mx1);
+            let mut acc = 0.0f32;
+            for (sx, &sv) in src_row.iter().enumerate().take(sx1).skip(sx0) {
+                acc += sv * kernel[x.abs_diff(sx)];
             }
             *out_px = acc;
         }
     }
 
-    // 4. Vertical 1D Gaussian pass + direct premultiplied SrcOver composite.
+    // 4. Vertical 1D Gaussian pass inverted to `y -> sy -> contiguous x` for linear L1/SIMD access.
     let vy0 = my0.saturating_sub(kr);
     let vy1 = (my1 + kr).min(h);
+    let span = hx1.saturating_sub(hx0);
+    if span == 0 {
+        return;
+    }
     let card_x0 = rect.left.round() as i32;
     let card_y0 = rect.top.round() as i32;
     let card_x1 = rect.right.round() as i32;
     let card_y1 = rect.bottom.round() as i32;
     let horiz = &scratch.horiz;
+    if scratch.row_acc.len() < span {
+        scratch.row_acc.resize(span, 0.0);
+    }
+    let row_acc = &mut scratch.row_acc[..span];
 
     for y in vy0..vy1 {
+        row_acc.fill(0.0);
+        let sy0 = y.saturating_sub(kr).max(my0);
+        let sy1 = (y + kr + 1).min(my1);
+        for sy in sy0..sy1 {
+            let kw = kernel[y.abs_diff(sy)];
+            let src = &horiz[sy * w + hx0..sy * w + hx1];
+            for (acc, &v) in row_acc.iter_mut().zip(src.iter()) {
+                *acc += v * kw;
+            }
+        }
+
         let row = y * w;
         let in_card_y = skip_interior && (y as i32) >= card_y0 && (y as i32) < card_y1;
-        for x in hx0..hx1 {
+        for (i, &acc) in row_acc.iter().enumerate() {
+            let x = hx0 + i;
             if in_card_y && (x as i32) >= card_x0 && (x as i32) < card_x1 {
                 continue;
-            }
-            let mut acc = horiz[row + x] * kernel[0];
-            for (d, &kw) in kernel.iter().enumerate().skip(1) {
-                let up = if y >= d { horiz[(y - d) * w + x] } else { 0.0 };
-                let down = if y + d < h {
-                    horiz[(y + d) * w + x]
-                } else {
-                    0.0
-                };
-                acc += (up + down) * kw;
             }
             let a = max_alpha * acc;
             if a > 0.001 {

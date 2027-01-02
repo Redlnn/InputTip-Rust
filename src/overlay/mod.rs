@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::time::Instant;
-use text::{CachedTextFormat, TextDrawStyle, create_cpu_text_renderer, draw_badge_text};
+use text::{TextDrawStyle, TextFormatCache, create_cpu_text_renderer, draw_badge_text};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteTextRenderer,
@@ -55,12 +55,12 @@ struct DibSurface {
 }
 
 impl DibSurface {
-    fn new(label: &str) -> Result<Self, String> {
+    fn new() -> Option<Self> {
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
-            return Err(format!("CreateCompatibleDC ({label}) failed"));
+            return None;
         }
-        Ok(Self {
+        Some(Self {
             dc,
             dib: HBITMAP::default(),
             old_obj: HGDIOBJ::default(),
@@ -84,13 +84,11 @@ impl DibSurface {
         }
     }
 
-    fn ensure(&mut self, w: i32, h: i32) -> Result<SurfaceMut<'_>, String> {
+    fn ensure(&mut self, w: i32, h: i32) -> Option<SurfaceMut<'_>> {
         if w <= 0 || h <= 0 {
-            return Err(format!("invalid DIB dimensions {w}x{h}"));
+            return None;
         }
-        let pixel_count = (w as usize)
-            .checked_mul(h as usize)
-            .ok_or_else(|| format!("DIB pixel count overflow for {w}x{h}"))?;
+        let pixel_count = (w as usize).checked_mul(h as usize)?;
 
         if self.w != w || self.h != h || self.dib.is_invalid() || self.bits.is_null() {
             self.release_dib();
@@ -112,12 +110,12 @@ impl DibSurface {
             let dib = unsafe {
                 CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
             }
-            .map_err(|e| e.to_string())?;
+            .ok()?;
             if bits.is_null() {
                 unsafe {
                     let _ = DeleteObject(dib.into());
                 }
-                return Err("CreateDIBSection returned null bits".into());
+                return None;
             }
 
             let old_obj = unsafe { SelectObject(self.dc, dib.into()) };
@@ -125,7 +123,7 @@ impl DibSurface {
                 unsafe {
                     let _ = DeleteObject(dib.into());
                 }
-                return Err("SelectObject failed for DIB section".into());
+                return None;
             }
 
             self.old_obj = old_obj;
@@ -135,7 +133,7 @@ impl DibSurface {
             self.h = h;
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, pixel_count) };
-        Ok(SurfaceMut { buf, w, h })
+        Some(SurfaceMut { buf, w, h })
     }
 
     fn is_ready(&self) -> bool {
@@ -149,7 +147,6 @@ impl DibSurface {
         }
     }
 
-    #[cfg(test)]
     fn as_slice(&self) -> &[u32] {
         unsafe { std::slice::from_raw_parts(self.bits, (self.w as usize) * (self.h as usize)) }
     }
@@ -227,6 +224,18 @@ impl CachedMonitorMetrics {
     }
 }
 
+const BADGE_CACHE_SLOTS: usize = 6;
+
+struct CachedBadgeBitmap {
+    key: RenderKey,
+    surf_w: i32,
+    surf_h: i32,
+    card_w: i32,
+    card_h: i32,
+    shadow_pad: i32,
+    pixels: Vec<u32>,
+}
+
 pub struct BadgeOverlay {
     hwnd: HWND,
     // Lazily created ONLY for sharp (non-rounded) system-material badges (Win8 preset),
@@ -234,7 +243,7 @@ pub struct BadgeOverlay {
     shadow_hwnd: Option<HWND>,
     dwrite_factory: IDWriteFactory,
     text_renderer: IDWriteTextRenderer,
-    cached_text_format: Option<CachedTextFormat>,
+    text_format_cache: TextFormatCache,
     alpha_scratch: Vec<u8>,
     shadow_scratch: ShadowScratch,
 
@@ -242,11 +251,13 @@ pub struct BadgeOverlay {
     shadow_surface: Option<DibSurface>,
     ext_shadow_pad: i32,
     ext_shadow_active: bool,
+    ext_shadow_key: Option<(i32, i32, u32)>,
 
     shadow_pad: i32,
     card_w: i32,
     card_h: i32,
-    cached_key: Option<RenderKey>,
+    active_key: Option<RenderKey>,
+    badge_cache: Vec<CachedBadgeBitmap>,
     cached_dark_mode: Option<bool>,
     cached_monitor: Option<CachedMonitorMetrics>,
     applied_backdrop: Option<(BackdropMaterial, bool, bool)>,
@@ -254,6 +265,7 @@ pub struct BadgeOverlay {
     dwm_native_border: bool,
     last_status: Option<InputStatus>,
     last_dpi: u32,
+    last_committed: Option<(i32, i32, u8)>,
 
     target_x: i32,
     target_y: i32,
@@ -280,9 +292,9 @@ unsafe extern "system" fn overlay_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn create_overlay_hwnd() -> Result<HWND, String> {
+fn create_overlay_hwnd() -> Option<HWND> {
     unsafe {
-        let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let hinstance = GetModuleHandleW(None).ok()?;
         let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
@@ -302,7 +314,7 @@ fn create_overlay_hwnd() -> Result<HWND, String> {
             Some(hinstance.into()),
             None,
         )
-        .map_err(|e| e.to_string())
+        .ok()
     }
 }
 
@@ -335,8 +347,8 @@ fn reset_dwm_to_solid(hwnd: HWND) {
 }
 
 impl BadgeOverlay {
-    pub fn new() -> Result<Self, String> {
-        let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+    pub fn new() -> Option<Self> {
+        let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(overlay_wnd_proc),
             hInstance: hinstance.into(),
@@ -348,43 +360,40 @@ impl BadgeOverlay {
         }
 
         let hwnd = create_overlay_hwnd()?;
-        let init_cpu_gfx =
-            || -> Result<(IDWriteFactory, IDWriteTextRenderer, DibSurface), String> {
-                // Pure-CPU DirectWrite only (ZERO d2d1.dll / d3d11.dll / dxgi.dll / GPU driver!)
-                let dwrite_factory: IDWriteFactory =
-                    unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-                        .map_err(|e| e.to_string())?;
-                let text_renderer = create_cpu_text_renderer(&dwrite_factory);
-                let main_surface = DibSurface::new("main")?;
-                Ok((dwrite_factory, text_renderer, main_surface))
-            };
-
-        let (dwrite_factory, text_renderer, main_surface) = match init_cpu_gfx() {
-            Ok(v) => v,
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(e);
-            }
+        let init_cpu_gfx = || -> Option<(IDWriteFactory, IDWriteTextRenderer, DibSurface)> {
+            // Pure-CPU DirectWrite only (ZERO d2d1.dll / d3d11.dll / dxgi.dll / GPU driver!)
+            let dwrite_factory: IDWriteFactory =
+                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+            let text_renderer = create_cpu_text_renderer(&dwrite_factory);
+            let main_surface = DibSurface::new()?;
+            Some((dwrite_factory, text_renderer, main_surface))
         };
 
-        Ok(Self {
+        let Some((dwrite_factory, text_renderer, main_surface)) = init_cpu_gfx() else {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return None;
+        };
+
+        Some(Self {
             hwnd,
             shadow_hwnd: None,
             dwrite_factory,
             text_renderer,
-            cached_text_format: None,
+            text_format_cache: TextFormatCache::default(),
             alpha_scratch: Vec::new(),
             shadow_scratch: ShadowScratch::default(),
             main_surface,
             shadow_surface: None,
             ext_shadow_pad: 0,
             ext_shadow_active: false,
+            ext_shadow_key: None,
             shadow_pad: 8,
             card_w: 32,
             card_h: 32,
-            cached_key: None,
+            active_key: None,
+            badge_cache: Vec::with_capacity(BADGE_CACHE_SLOTS),
             cached_dark_mode: None,
             cached_monitor: None,
             applied_backdrop: None,
@@ -392,6 +401,7 @@ impl BadgeOverlay {
             dwm_native_border: false,
             last_status: None,
             last_dpi: 96,
+            last_committed: None,
             target_x: 0,
             target_y: 0,
             current_y_offset: 0,
@@ -421,27 +431,57 @@ impl BadgeOverlay {
     }
 
     /// Renders a soft outer-only SDF drop shadow for sharp (non-rounded) system-material badges
-    /// (Win8 preset), leaving the inner card pixels at exact 0x00000000 so Win11 Mica interior
-    /// transparency is completely untouched.
-    fn render_external_shadow(
-        &mut self,
-        card_w: i32,
-        card_h: i32,
-        dpi_scale: f32,
-    ) -> Result<(), String> {
+    /// (Win8 preset), cached by `(card_w, card_h, dpi)` so switching glyphs skips re-blurring.
+    fn sync_external_shadow(&mut self, key: &RenderKey, card_w: i32, card_h: i32) -> bool {
+        let corner_ratio = (key.corner_radius_milli as f32 / 1000.0).clamp(0.0, 1.0);
+        let needs_ext_shadow =
+            key.system_material_active && (corner_ratio <= 0.05 || !key.dwm_native_border);
+        if !needs_ext_shadow {
+            if self.shadow_shown
+                && let Some(sh_hwnd) = self.shadow_hwnd
+            {
+                unsafe {
+                    let _ = ShowWindow(sh_hwnd, SW_HIDE);
+                }
+                self.shadow_shown = false;
+            }
+            self.ext_shadow_active = false;
+            return true;
+        }
+
+        let sh_key = (card_w, card_h, key.dpi);
+        if self.ext_shadow_key == Some(sh_key)
+            && self.shadow_hwnd.is_some()
+            && self.shadow_surface.as_ref().is_some_and(DibSurface::is_ready)
+        {
+            self.ext_shadow_active = true;
+            return true;
+        }
+
+        let dpi_scale = key.dpi as f32 / 96.0;
         let sigma = 5.6 * dpi_scale;
         let y_off = 1.8 * dpi_scale;
         let pad = (sigma * 2.8 + y_off + 1.0).ceil() as i32;
         let sw = card_w + pad * 2;
         let sh = card_h + pad * 2;
         if self.shadow_hwnd.is_none() {
-            self.shadow_hwnd = Some(create_overlay_hwnd()?);
+            let Some(hwnd) = create_overlay_hwnd() else {
+                return false;
+            };
+            self.shadow_hwnd = Some(hwnd);
         }
         let shadow_surface = match self.shadow_surface {
             Some(ref mut s) => s,
-            None => self.shadow_surface.insert(DibSurface::new("shadow")?),
+            None => {
+                let Some(s) = DibSurface::new() else {
+                    return false;
+                };
+                self.shadow_surface.insert(s)
+            }
         };
-        let mut surf = shadow_surface.ensure(sw, sh)?;
+        let Some(mut surf) = shadow_surface.ensure(sw, sh) else {
+            return false;
+        };
         self.ext_shadow_pad = pad;
         surf.buf.fill(0);
 
@@ -461,7 +501,9 @@ impl BadgeOverlay {
             0.10,
             true,
         );
-        Ok(())
+        self.ext_shadow_key = Some(sh_key);
+        self.ext_shadow_active = true;
+        true
     }
 
     fn sync_dwm_backdrop(
@@ -561,7 +603,7 @@ impl BadgeOverlay {
         }
     }
 
-    fn render_surface(&mut self, key: &RenderKey, visual: &BadgeVisualStyle) -> Result<(), String> {
+    fn render_surface(&mut self, key: &RenderKey, visual: &BadgeVisualStyle) -> bool {
         let dpi_scale = key.dpi as f32 / 96.0;
         let badge_h_logical = (key.badge_height_deci as f32 / 10.0).clamp(18.0, 64.0);
         let box_factor = dpi_scale * (badge_h_logical / 32.0);
@@ -585,7 +627,9 @@ impl BadgeOverlay {
         self.card_h = card_h;
 
         {
-            let mut surf = self.main_surface.ensure(surf_w, surf_h)?;
+            let Some(mut surf) = self.main_surface.ensure(surf_w, surf_h) else {
+                return false;
+            };
             surf.buf.fill(0);
 
             let card = RectF::new(
@@ -689,38 +733,21 @@ impl BadgeOverlay {
                     dpi_scale,
                     fg: key.fg,
                 };
-                draw_badge_text(
+                if !draw_badge_text(
                     &self.dwrite_factory,
                     &self.text_renderer,
-                    &mut self.cached_text_format,
+                    &mut self.text_format_cache,
                     &mut self.alpha_scratch,
                     &mut surf,
                     card,
                     &text_style,
-                )?;
-            }
-        }
-
-        // Sharp system-material badges (Win8 preset) lack native rounded DWM drop shadows
-        // and use our companion outer shadow window.
-        let needs_ext_shadow =
-            key.system_material_active && (corner_ratio <= 0.05 || !key.dwm_native_border);
-        if needs_ext_shadow {
-            self.render_external_shadow(card_w, card_h, dpi_scale)?;
-            self.ext_shadow_active = true;
-        } else {
-            if self.shadow_shown
-                && let Some(sh_hwnd) = self.shadow_hwnd
-            {
-                unsafe {
-                    let _ = ShowWindow(sh_hwnd, SW_HIDE);
+                ) {
+                    return false;
                 }
-                self.shadow_shown = false;
             }
-            self.ext_shadow_active = false;
         }
 
-        Ok(())
+        self.sync_external_shadow(key, card_w, card_h)
     }
 
     fn query_monitor_metrics(cx: i32, cy: i32) -> Option<CachedMonitorMetrics> {
@@ -817,12 +844,7 @@ impl BadgeOverlay {
         (card_x - self.shadow_pad, card_y - self.shadow_pad)
     }
 
-    fn ensure_rendered_for(
-        &mut self,
-        status: InputStatus,
-        dpi: u32,
-        cfg: &AppConfig,
-    ) -> Result<(), String> {
+    fn ensure_rendered_for(&mut self, status: InputStatus, dpi: u32, cfg: &AppConfig) -> bool {
         let is_dark = self.system_dark_mode();
         self.sync_dwm_backdrop(cfg.effective_backdrop(), cfg.corner_radius > 0.05, is_dark);
 
@@ -857,16 +879,59 @@ impl BadgeOverlay {
             corner_radius_milli: (cfg.corner_radius * 1000.0).round() as u32,
         };
 
-        if self.cached_key.as_ref() != Some(&key) {
-            if let Err(err) = self.render_surface(&key, &visual) {
-                self.cached_key = None;
-                return Err(err);
+        if self.active_key.as_ref() != Some(&key) {
+            if let Some(hit_idx) = self.badge_cache.iter().position(|c| c.key == key) {
+                if hit_idx != 0 {
+                    let entry = self.badge_cache.remove(hit_idx);
+                    self.badge_cache.insert(0, entry);
+                }
+                let (surf_w, surf_h, card_w, card_h, shadow_pad) = {
+                    let e = &self.badge_cache[0];
+                    (e.surf_w, e.surf_h, e.card_w, e.card_h, e.shadow_pad)
+                };
+                self.shadow_pad = shadow_pad;
+                self.card_w = card_w;
+                self.card_h = card_h;
+                let Some(surf) = self.main_surface.ensure(surf_w, surf_h) else {
+                    self.active_key = None;
+                    return false;
+                };
+                surf.buf.copy_from_slice(&self.badge_cache[0].pixels);
+                if !self.sync_external_shadow(&key, card_w, card_h) {
+                    self.active_key = None;
+                    return false;
+                }
+            } else {
+                if !self.render_surface(&key, &visual) {
+                    self.active_key = None;
+                    return false;
+                }
+                let mut recycled = if self.badge_cache.len() >= BADGE_CACHE_SLOTS {
+                    self.badge_cache.pop().map(|e| e.pixels).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                recycled.clear();
+                recycled.extend_from_slice(self.main_surface.as_slice());
+                self.badge_cache.insert(
+                    0,
+                    CachedBadgeBitmap {
+                        key: key.clone(),
+                        surf_w: self.main_surface.w,
+                        surf_h: self.main_surface.h,
+                        card_w: self.card_w,
+                        card_h: self.card_h,
+                        shadow_pad: self.shadow_pad,
+                        pixels: recycled,
+                    },
+                );
             }
-            self.cached_key = Some(key);
+            self.active_key = Some(key);
+            self.last_committed = None;
         }
         self.last_status = Some(status);
         self.last_dpi = dpi;
-        Ok(())
+        true
     }
 
     pub fn show_at(
@@ -879,7 +944,7 @@ impl BadgeOverlay {
         no_float: bool,
     ) {
         let (dpi, work_rect) = self.resolve_monitor_dpi_and_bounds(caret, full_monitor_clamp);
-        if self.ensure_rendered_for(status, dpi, cfg).is_err() {
+        if !self.ensure_rendered_for(status, dpi, cfg) {
             return;
         }
 
@@ -965,7 +1030,7 @@ impl BadgeOverlay {
         let mut rerendered = false;
         if dpi != self.last_dpi
             && let Some(status) = self.last_status
-            && self.ensure_rendered_for(status, dpi, cfg).is_ok()
+            && self.ensure_rendered_for(status, dpi, cfg)
         {
             rerendered = true;
         }
@@ -991,7 +1056,7 @@ impl BadgeOverlay {
         let mut rerendered = false;
         if dpi != self.last_dpi
             && let Some(status) = self.last_status
-            && self.ensure_rendered_for(status, dpi, cfg).is_ok()
+            && self.ensure_rendered_for(status, dpi, cfg)
         {
             let dpi_scale = dpi as f32 / 96.0;
             self.float_px = if self.no_float {
@@ -1020,12 +1085,15 @@ impl BadgeOverlay {
 
     /// Lightweight pure-coordinate translation that lets DWM shift the already-uploaded
     /// layered surface directly without re-uploading the 32-bit DIB bitmap.
-    fn move_window_only(&self, y_offset: i32) {
+    fn move_window_only(&mut self, y_offset: i32) {
         if !self.is_shown {
             return;
         }
         let x = self.target_x;
         let y = self.target_y + y_offset;
+        if let Some((_, _, a)) = self.last_committed {
+            self.last_committed = Some((x, y, a));
+        }
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
         unsafe {
             if self.ext_shadow_active
@@ -1105,6 +1173,7 @@ impl BadgeOverlay {
         self.is_shown = false;
         self.shadow_shown = false;
         self.current_alpha = 0.0;
+        self.last_committed = None;
         self.phase = AnimPhase::Hidden;
     }
 
@@ -1181,6 +1250,11 @@ impl BadgeOverlay {
             x: self.target_x,
             y: self.target_y + y_offset,
         };
+        let frame_sig = (dst_pt.x, dst_pt.y, byte_alpha);
+        if !ensure_topmost && self.is_shown && self.last_committed == Some(frame_sig) {
+            return;
+        }
+        self.last_committed = Some(frame_sig);
         let size = self.main_surface.size();
         let src_pt = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -1279,11 +1353,11 @@ mod tests {
 
     #[test]
     fn dib_surface_rejects_non_positive_dimensions() {
-        let mut dib = DibSurface::new("test").expect("DibSurface::new");
-        assert!(dib.ensure(0, 10).is_err());
-        assert!(dib.ensure(10, 0).is_err());
-        assert!(dib.ensure(-8, 16).is_err());
-        assert!(dib.ensure(16, -8).is_err());
+        let mut dib = DibSurface::new().expect("DibSurface::new");
+        assert!(dib.ensure(0, 10).is_none());
+        assert!(dib.ensure(10, 0).is_none());
+        assert!(dib.ensure(-8, 16).is_none());
+        assert!(dib.ensure(16, -8).is_none());
         assert!(!dib.is_ready());
     }
 
@@ -1365,9 +1439,10 @@ mod tests {
             aspect_ratio_milli: 1000,
             corner_radius_milli: 0,
         };
-        overlay
-            .render_surface(&win8_key, &win8_visual)
-            .expect("render Win8 sharp system material + CapsLock arrow");
+        assert!(
+            overlay.render_surface(&win8_key, &win8_visual),
+            "render Win8 sharp system material + CapsLock arrow"
+        );
         assert!(overlay.ext_shadow_active);
         assert!(overlay.ext_shadow_pad >= 8);
         let sh_surf = overlay
@@ -1430,9 +1505,10 @@ mod tests {
             aspect_ratio_milli: 1300,
             corner_radius_milli: 1000,
         };
-        overlay
-            .render_surface(&mac_key, &mac_visual)
-            .expect("render macOS solid pill + DirectWrite CJK glyph");
+        assert!(
+            overlay.render_surface(&mac_key, &mac_visual),
+            "render macOS solid pill + DirectWrite CJK glyph"
+        );
         assert!(!overlay.ext_shadow_active);
 
         let mbuf = overlay.main_surface.as_slice();

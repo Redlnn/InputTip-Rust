@@ -13,10 +13,11 @@ use monitor::build_live_ime_monitor_card;
 use nsh_core::prelude::*;
 use nsh_shadcn as ui;
 use rule_editor::build_custom_ime_rules_card;
+use std::sync::Arc;
 
 pub(crate) fn build_input_method_page(
     store: ConfigStore,
-    live_ime: Signal<LiveImeSnapshot>,
+    live_ime: Signal<Arc<LiveImeSnapshot>>,
     monitor_paused: Signal<bool>,
     monitor_pinned: Signal<bool>,
     ime_test_text: Signal<String>,
@@ -134,7 +135,7 @@ fn build_ime_mode_card(store: ConfigStore) -> AnyElement {
     )
 }
 
-fn build_builtin_ime_table_card(live_ime: Signal<LiveImeSnapshot>) -> AnyElement {
+fn build_builtin_ime_table_card(live_ime: Signal<Arc<LiveImeSnapshot>>) -> AnyElement {
     let rows: Vec<AnyElement> = BUILTIN_IME_PROFILES
         .iter()
         .map(|profile| {

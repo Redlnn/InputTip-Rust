@@ -431,6 +431,32 @@ fn is_transient_win_io_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+fn legacy_fallback_to_mouse_applies(text: &str) -> bool {
+    if !text.contains("fallback_to_mouse") {
+        return false;
+    }
+    let mut has_anchor_target = false;
+    let mut fallback_true = false;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            break;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "anchor_target" => has_anchor_target = true,
+            "fallback_to_mouse" => fallback_true = val.trim() == "true",
+            _ => {}
+        }
+    }
+    !has_anchor_target && fallback_true
+}
+
 impl AppConfig {
     pub fn effective_backdrop(&self) -> BackdropMaterial {
         self.backdrop.effective_for(system_backdrop_support())
@@ -601,17 +627,8 @@ impl AppConfig {
     }
 
     pub fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
-        #[derive(Deserialize)]
-        struct LegacyCompat {
-            anchor_target: Option<AnchorTarget>,
-            #[serde(default)]
-            fallback_to_mouse: bool,
-        }
         let mut cfg: Self = toml::from_str(text)?;
-        if let Ok(legacy) = toml::from_str::<LegacyCompat>(text)
-            && legacy.anchor_target.is_none()
-            && legacy.fallback_to_mouse
-        {
+        if cfg.anchor_target == AnchorTarget::CaretOnly && legacy_fallback_to_mouse_applies(text) {
             cfg.anchor_target = AnchorTarget::CaretOrMouse;
         }
         cfg.sanitize();
